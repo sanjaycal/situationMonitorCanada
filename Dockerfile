@@ -55,7 +55,7 @@ RUN set -eux; \
 WORKDIR /src/backend
 COPY backend/package.blood backend/package.lock ./
 COPY backend/*.blood ./
-RUN blood build -o situation-monitor
+RUN blood pkg fetch && blood build -o situation-monitor
 
 # ----------------------------------------------------------------------- runtime
 FROM ubuntu:24.04 AS runtime
