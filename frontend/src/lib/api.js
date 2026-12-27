@@ -99,7 +99,8 @@ export const api = {
   pollBorders: (eid, ed, url) =>
     getBinary(apiPath(url, `/api/elections/${enc(eid)}/polls/${enc(ed)}/borders`)),
 
-  // Natural Earth base map (static): land fill with lake holes cut out
+  // Government of Canada base map (static, NRCan Atlas of Canada 1:1M): land
+  // fill with lake holes cut out
   // (kind 7), solid land fill with lakes included (kind 7), ocean coastline
   // (kind 8), lake/Great Lakes shores (kind 8), province/territory borders
   // (kind 9), major rivers (kind 10, lines), highways & major roads (kind 11,
@@ -114,7 +115,7 @@ export const api = {
   // Optional highway/major-road label anchors (JSON: { count, labels: [...] }).
   roadLabels: (url) => getJSON(apiPath(url, '/api/base/road-labels'), 'default'),
 
-  // Accurate city shorelines / hydrography (Addendum 22, OSM): manifest +
+  // Accurate city shorelines / hydrography (official provincial sources): manifest +
   // per-city SMCG buffers (kind 13 water fill, 14 shoreline, 15 rivers).
   // Derived artifacts with long cache headers: browser default cache.
   cityWaterManifest: () => getJSON('/api/base/city-water', 'default'),

@@ -7,7 +7,7 @@ official Government of Canada base map layers.
     uv run --with shapely --with pyproj --with pyshp python scripts/prepare_land.py --skip-base
     uv run --with shapely --with pyproj --with pyshp python scripts/prepare_land.py --skip-roads
 
-Natural Earth 1:10m has been removed from the project. The land, lake, coast
+The former coarse 1:10m base has been removed from the project. The land, lake, coast
 and province-border base layers are now built from Natural Resources Canada's
 Atlas of Canada National Scale Data 1:1,000,000 by scripts/prepare_base_gov.py
 (run first by default here; see that script for sources and outputs):

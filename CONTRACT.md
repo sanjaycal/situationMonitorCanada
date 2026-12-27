@@ -2232,3 +2232,18 @@ data and runtime base map:
   Great Lakes/coasts/Arctic/province borders, election land clipping,
   Toronto Dufferin/Springhurst land solid, city overlays still aligned,
   boot payload sizes/timings, credits/docs/status, QA pass.
+
+## Addendum 25: government-only base & city hydrography (completed)
+
+The Natural Earth 1:10m base was replaced with NRCan Atlas of Canada 1:1,000,000
+(Official GoC, OGL-Canada) layers (`prepare_base_gov.py`, rewritten
+`prepare_land.py`; rivers NRCan 1:1M & roads StatCan NRN unchanged). City
+hydrography was replaced with official provincial sources via rewritten
+`prepare_city_water.py`: Ontario Hydro Network (OGL-Ontario) for Toronto,
+Waterloo and Ontario side of Ottawa; BC Freshwater Atlas + TRIM EBM Ocean
+(OGL-BC) for Vancouver/Victoria; Alberta Base Hydrography (OGL-Alberta) for
+Calgary/Edmonton; Québec GRHQ (CC-BY 4.0) for Montréal and Québec side of
+Ottawa. US-side waters omitted (outside Canada is base background); BC water
+clipped against US Census TIGERweb land. OSM/NE removed from data, APIs,
+credits and docs. WebGL city-water buffers + manifest regenerated from the
+official JSON by `prepare_city_water_buffers.mjs`; compressed siblings fresh.

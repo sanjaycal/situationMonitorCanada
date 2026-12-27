@@ -9,7 +9,7 @@
     oncollapse
   } = $props()
 
-  const href = $derived(safeHref(sourceUrl) ?? 'https://www.naturalearthdata.com/')
+  const href = $derived(safeHref(sourceUrl) ?? 'https://open.canada.ca/data/en/dataset/6a8e6c9f-72a7-4bae-8613-40d39c8a1520')
 
   const rows = $derived([
     {
@@ -17,7 +17,7 @@
       label: 'Land',
       color: '#e8e4d8',
       state: 'on',
-      detail: 'Natural Earth 1:10m land fill'
+      detail: 'NRCan Atlas of Canada 1:1M land fill'
     },
     {
       key: 'lakes',
@@ -91,8 +91,8 @@
   <div class="pbody">
     <section class="block">
       <div class="kicker"><span class="micro">base map</span><span class="rule" aria-hidden="true"></span></div>
-      <h2 class="btitle">Canada</h2>
-      <p class="bsub">Natural Earth 1:10m · no layers enabled</p>
+      <h2 class="btitle">NRCan Atlas 1:1M</h2>
+      <p class="bsub">Natural Resources Canada · Atlas 1:1M · no layers enabled</p>
       <p class="bnote">
         No layers enabled. Enable layers under <span class="mono">SYSTEM → MAP</span> to show
         election results, weather alerts or current temperatures.
@@ -122,15 +122,15 @@
     <footer class="source">
       <div class="micro">source</div>
       <p>
-        Natural Earth 1:10m land, lakes &amp; borders (public domain) · Natural Resources Canada
-        Atlas of Canada rivers · Statistics Canada NRN roads &amp; highway labels (Open Government
-        Licence – Canada).
+        Natural Resources Canada Atlas of Canada 1:1M (Landmass, Waterbodies, Islands,
+        BoundaryLines; Rivers) · Statistics Canada National Road Network (roads &amp; highway
+        labels), Open Government Licence – Canada.
         <a
           href={href}
           target="_blank"
           rel="noopener noreferrer"
-          title="Natural Earth (opens in a new tab)"
-          aria-label="Natural Earth website (opens in a new tab)">↗</a
+          title="Natural Resources Canada — Atlas of Canada 1:1M dataset (opens in a new tab)"
+          aria-label="Natural Resources Canada dataset (opens in a new tab)">↗</a
         >
       </p>
     </footer>

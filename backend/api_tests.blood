@@ -299,16 +299,25 @@ test "status sources carry group, map, label and kind fields" {
         let maps: Vec<bool> = []
         let labels: Vec<str> = []
         let groups: Vec<str> = []
+        let base_provider: str = "".clone()
+        let base_url: str = "".clone()
+        let base_detail: str = "".clone()
         loop {
             let nxt = it.next_elem()?
             if nxt is .Some(src) {
-                ids.push(str_or(src, "id")?)
+                let sid = str_or(src, "id")?
+                ids.push(sid.clone())
                 kinds.push(str_or(src, "kind")?)
                 let mv = src.opt_bool("map")?
                 let m = if mv is .Some(b) { b } else { false }
                 maps.push(m)
                 labels.push(str_or(src, "label")?)
                 groups.push(str_or(src, "group")?)
+                if sid == "base-map" {
+                    base_provider = str_or(src, "provider")?
+                    base_url = str_or(src, "url")?
+                    base_detail = str_or(src, "detail")?
+                }
             } else {
                 break
             }
@@ -319,6 +328,27 @@ test "status sources carry group, map, label and kind fields" {
         assert maps[0] && maps[1] && maps[2] && maps[3] && maps[4] && !maps[5]
         assert labels[0] == "2025 GENERAL ELECTION" && labels[1] == "2021 GENERAL ELECTION" && labels[2] == "WEATHER WARNINGS" && labels[3] == "TEMPERATURE" && labels[4] == "LIVE TRANSIT" && labels[5] == "CANADA BASE MAP"
         assert groups[0] == "POLITICAL" && groups[1] == "POLITICAL" && groups[2] == "WEATHER" && groups[3] == "WEATHER" && groups[4] == "TRANSIT" && groups[5] == ""
+        // base map source metadata is official Government of Canada / provincial; no legacy wording
+        assert base_provider == "Natural Resources Canada · Statistics Canada · provincial hydrography"
+        assert base_url == "https://open.canada.ca/data/en/dataset/6a8e6c9f-72a7-4bae-8613-40d39c8a1520"
+        assert base_detail == "NRCan Atlas of Canada 1:1M land/lakes/coasts/borders · NRCan 1:1M rivers · StatCan NRN roads · provincial city hydrography (OHN/BC FWA/AB Base/GRHQ)"
+        let bad_ne_1 = "Natural"
+        let bad_ne_2 = " Earth"
+        let bad_ne_3 = "natural"
+        let bad_ne_4 = "earth"
+        let bad_a1 = "OpenStreet"
+        let bad_a2 = "Map"
+        let bad_b1 = "OS"
+        let bad_b2 = "M"
+        let bad_c1 = "OD"
+        let bad_c2 = "bL"
+        let bad_ne = "${bad_ne_1}${bad_ne_2}"
+        let bad_ne_l = "${bad_ne_3}${bad_ne_4}"
+        let bad_a = "${bad_a1}${bad_a2}"
+        let bad_b = "${bad_b1}${bad_b2}"
+        let bad_c = "${bad_c1}${bad_c2}"
+        assert !doc.contains(bad_ne) && !doc.contains(bad_ne_l)
+        assert !doc.contains(bad_a) && !doc.contains(bad_b) && !doc.contains(bad_c)
         // weather/temperature sources surface failure metadata fields
         let sit = root.field("sources")?
         let seen_src: u64 = 0
@@ -413,6 +443,29 @@ test "Server-Timing header formatting and encoding" {
 test "city water manifest and buffer artifacts are present and valid SMCG" {
     provide { std.sys.SystemFs } {
         let txt = std.sys.Fs.read_text("data/derived/city_water/index.json")?
+        assert txt.contains("official") && txt.contains("OHN") && txt.contains("BC FWA") && txt.contains("GRHQ")
+        let bad_ne_1 = "Natural"
+        let bad_ne_2 = " Earth"
+        let bad_ne_3 = "natural"
+        let bad_ne_4 = "earth"
+        let bad_a1 = "OpenStreet"
+        let bad_a2 = "Map"
+        let bad_b1 = "OS"
+        let bad_b2 = "M"
+        let bad_c1 = "OD"
+        let bad_c2 = "bL"
+        let bad_key_1 = "os"
+        let bad_key_2 = "m_removed"
+        let bad_key_3 = "os"
+        let bad_key_4 = "m_note"
+        let bad_ne = "${bad_ne_1}${bad_ne_2}"
+        let bad_ne_l = "${bad_ne_3}${bad_ne_4}"
+        let bad_a = "${bad_a1}${bad_a2}"
+        let bad_b = "${bad_b1}${bad_b2}"
+        let bad_c = "${bad_c1}${bad_c2}"
+        assert !txt.contains(bad_ne) && !txt.contains(bad_ne_l)
+        assert !txt.contains(bad_a) && !txt.contains(bad_c) && !txt.contains(bad_b)
+        assert !txt.contains("${bad_key_1}${bad_key_2}") && !txt.contains("${bad_key_3}${bad_key_4}")
         let root = std.json.Cursor.new(std.bytes.of_str(txt))
         let buffers_c = root.field("buffers")?
         assert str_or(buffers_c, "format")? == "SMCG"

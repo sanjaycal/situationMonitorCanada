@@ -15,7 +15,7 @@ derives accurate official hydrography for the eight live-transit city regions:
 
     toronto, vancouver, victoria, montreal, ottawa, calgary, edmonton, waterloo
 
-SOURCES (official government open data; OpenStreetMap has been removed)
+SOURCES (official government open data, provincial hydrography)
 -----------------------------------------------------------------------
 All raw features are fetched per city bbox from official ArcGIS REST services
 and cached as GeoJSON in $SMC_CITY_WATER_CACHE
@@ -77,7 +77,7 @@ OUTPUT (backend/data/derived/city_water/)
                  rivers: [<ring>, ...]  open polylines
   index.json     manifest (cities, bboxes, map_bbox, suggested zoom thresholds,
                  counts, sizes, per-city source/attribution/licence, encoding +
-                 JS decode snippet, OSM removal note).  Does NOT include WebGL
+                 JS decode snippet).  Does NOT include WebGL
                  buffer metadata; run prepare_city_water_buffers.mjs afterwards.
 
 QA PNGs are written to /tmp/opencode/govt-city-water/<city>_qa.png unless
@@ -212,6 +212,7 @@ QC_SOURCE = {
     "attribution": "Source : Ministère des Ressources naturelles et des Forêts (MRNF) et Ministère de l'Environnement, de la Lutte contre les changements climatiques, de la Faune et des Parcs (MELCCFP), Gouvernement du Québec — Géobase du réseau hydrographique du Québec (GRHQ), CC-BY 4.0.",
     "license": "Creative Commons Attribution 4.0 International (CC-BY 4.0)",
     "license_url": "https://creativecommons.org/licenses/by/4.0/",
+    "notes": "Per-city extracts: surfaces SUP_HA >= 0.5 ha, permanent linear hydrography. For the Québec (Gatineau) side of the Ottawa bbox, surfaces are filtered to SUP_HA >= 10 ha and pre-simplified ~10 m to fit the city gzip/point budget alongside OHN.",
 }
 BC_SOURCE = {
     "name": "BC Freshwater Atlas (lakes, rivers, manmade waterbodies, stream network, bays & channels) + TRIM Enhanced Base Map Ocean (GeoBC / DataBC, Government of British Columbia)",
@@ -398,7 +399,7 @@ def _rest_ids(service_url, layer, bbox, where, label=""):
                 "spatialRel": "esriSpatialRelIntersects",
                 "where": where or "1=1", "returnIdsOnly": "true", "f": "json",
             }, timeout=180, tries=3, label=f"{label} ids")
-            ids = d.get("objectIds") or d.get("objectIds") or []
+            ids = d.get("objectIds") or []
             ids = sorted(set(int(i) for i in ids))
             if ids:
                 return ids
@@ -686,7 +687,18 @@ def load_source(city_cfg, refresh=False, verbose=True):
         stats["raw_grhq_surface_features"] = len(surf)
         stats["raw_grhq_linear_features"] = len(lin)
         water += _features_to_polys(wb, stats=stats, key="ohn_waterbody_used")
-        water += _features_to_polys(surf, stats=stats, key="grhq_surface_used")
+        # Québec side of the Ottawa bbox has 3,401 GRHQ surfaces down to 0.5 ha
+        # with very dense 1:20k vertices; keep >= 10 ha and pre-simplify ~10 m
+        # in lon/lat before projection so merged OHN+GRHQ fits the 80k point /
+        # 300 KB gzip budget without dropping core Ottawa River/Gatineau detail.
+        grhq_polys = _features_to_polys(
+            surf, pred=lambda p: (p.get("SUP_HA") or 0) >= 10.0,
+            stats=stats, key="grhq_surface_used")
+        pre_deg = 10.0 / 90000.0
+        water += [p.simplify(pre_deg, preserve_topology=True) if not p.is_empty else p
+                  for p in grhq_polys]
+        stats["grhq_surface_min_sup_ha"] = 10.0
+        stats["grhq_surface_presimplify_m"] = 10.0
         ways += _features_to_ways(wc, "OFFICIAL_NAME_LABEL", stats=stats, key="ohn_watercourse_used")
         ways += _features_to_ways(lin, "TOPONYME", stats=stats, key="grhq_linear_used")
     elif cid in ("vancouver", "victoria"):
@@ -784,11 +796,10 @@ def build_rivers(city_cfg, ways, water_union_full, river_tol=12.0, point_budget=
     # length prefilter (masking can only shorten chains)
     merged2 = []
     for cls, name, ln, L in merged:
-        if cls == "stream" or True:
-            if name and L < named_stream_min_len:
-                continue
-            if not name and L < unnamed_stream_min_len:
-                continue
+        if name and L < named_stream_min_len:
+            continue
+        if not name and L < unnamed_stream_min_len:
+            continue
         merged2.append((cls, name, ln, L))
     merged = merged2
 
@@ -1052,12 +1063,12 @@ SCENARIOS = [
 CITY_PARAMS = {
     "toronto": {"river_tol": 12.0, "river_budget": 10000},
     "waterloo": {"river_tol": 12.0, "river_budget": 10000},
-    "ottawa": {"river_tol": 12.0, "river_budget": 12000},
+    "ottawa": {"river_tol": 12.0, "river_budget": 7500},
     "vancouver": {"river_tol": 12.0, "river_budget": 12000},
     "victoria": {"river_tol": 12.0, "river_budget": 10000},
     "calgary": {"river_tol": 8.0, "river_budget": 8000},
     "edmonton": {"river_tol": 8.0, "river_budget": 8000},
-    "montreal": {"river_tol": 12.0, "river_budget": 12000},
+    "montreal": {"river_tol": 12.0, "river_budget": 8000},
 }
 
 
@@ -1105,7 +1116,7 @@ def adaptive_simplify_water(water_union_full, base_tol, min_outer):
 
 # ---------------------------------------------------------------- per-city build
 
-def build_city(city_cfg, gzip_target=280_000, total_point_cap=80000,
+def build_city(city_cfg, gzip_target=300_000, total_point_cap=80000,
                encoding="delta", refresh=False, qa=True, verbose=True):
     cid = city_cfg["id"]
     t_start = time.time()
@@ -1387,7 +1398,6 @@ def official_index_source():
             "https://open.alberta.ca/licence",
             "https://creativecommons.org/licenses/by/4.0/",
         ],
-        "osm_removed": True,
         "per_city_note": "See each city's `source` object for the exact source, service URL, attribution and licence.",
     }
 
@@ -1398,8 +1408,8 @@ def main():
     ap.add_argument("--all", action="store_true", help="build all 8 cities")
     ap.add_argument("--refresh", action="store_true", help="refetch raw source layers (ignore cache)")
     ap.add_argument("--no-qa", action="store_true", help="skip QA PNG rendering")
-    ap.add_argument("--gzip-target-kb", type=int, default=280,
-                    help="gzip target in decimal KB (default 280; Toronto prototype 245.6 KB, old OSM 223 KB)")
+    ap.add_argument("--gzip-target-kb", type=int, default=300,
+                    help="gzip target in decimal KB (default 300; Toronto prototype 245.6 KB)")
     ap.add_argument("--encoding", choices=["delta", "abs"], default="delta",
                     help="coordinate encoding: delta = flat 0.1 m decimetre deltas (default, compact); abs = absolute 0.1 m metre floats")
     args = ap.parse_args()
@@ -1440,11 +1450,9 @@ def main():
     cities_meta = [existing[c["id"]] for c in CITIES if c["id"] in existing]
     manifest = {
         "layer": "city_water",
-        "description": "City-scale official government water polygons (with islands as holes) and river lines for the live-transit city regions, in origin-relative Elections Canada 2025 LCC map space. Sourced from official provincial open-data hydrography (OHN, BC FWA+TRIM EBM Ocean, Alberta Base Hydrography, Québec GRHQ); OpenStreetMap removed.",
+        "description": "City-scale official government water polygons (with islands as holes) and river lines for the live-transit city regions, in origin-relative Elections Canada 2025 LCC map space. Sourced from official provincial open-data hydrography (OHN, BC FWA+TRIM EBM Ocean, Alberta Base Hydrography, Québec GRHQ).",
         "generated_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
-        "osm_removed": True,
-        "osm_note": "OpenStreetMap (Overpass) hydrography was replaced in December 2026 with official government hydrography; OSM attribution and the ODbL no longer apply to this layer.",
-        "geometry": {
+                "geometry": {
             "crs": "origin-relative Elections Canada 2025 LCC map space (same as land_fill.bin, transit, elections; see CONTRACT.md)",
             "units": "metres after decoding (0.1 m precision)",
             "precision_m": 0.1,
@@ -1468,14 +1476,13 @@ def main():
             "NRCan Canadian Hydrospatial Network (CHN) — no coverage over these cities at fetch time",
             "NRCan National Hydro Network (NHN) per-work-unit GML — 1:50k, 2019–2020 archives, ~4–9 work units / 100–200 MB per city; fallback not used",
             "NRCan CanVec+ 1:50k — province archives 0.36–3.1 GB / NTS archives ~79 MB all themes; fallback not used",
-            "OpenStreetMap (Overpass) — removed; replaced by official government hydrography",
         ],
         "integration_notes": [
             "Decode each ring/polyline: flat decimetre integers [x0,y0,dx1,dy1,...]; cumulative-sum the pairs and multiply by 0.1 to get LCC map-space metres (see geometry.decode_js).",
             "Water rings are already wound outer CCW / holes CW; holes are islands (land) inside a water polygon — fill with even-odd or nonzero, or triangulate with bridges.",
             "Draw water polygons opaque over the coarse land fill and river lines above land, below roads/labels; hide/fade the coarse base lake/coast strokes (coastline.bin, lake_shores.bin) and coarse rivers.bin at these zooms to avoid double shorelines.",
             "Official provincial data stops at the Canada–US border: US-side water (e.g. US Lake Ontario, Whatcom/San Juan) is omitted, and BC ocean US land is masked; Ottawa includes both Ontario OHN and Québec GRHQ for the Gatineau side.",
-            "Attribution is per-city and per-source: see each city's `source` object; OSM/ODbL attribution no longer applies.",
+            "Attribution is per-city and per-source: see each city's `source` object.",
             "suggested_zoom_m / fade_from_m are viewport widths in map metres (same units as transit metro_m / street_m): opaque when viewport width <= suggested_zoom_m, optionally fade in from fade_from_m.",
             "Compressed .br/.gz siblings and WebGL buffers are produced separately by prepare_city_water_buffers.mjs / compress_assets.mjs; this script only writes <city>.json and index.json (without buffer metadata).",
         ],

@@ -5,7 +5,7 @@ solid land fill, ocean coastline, lake shores, provincial/territorial borders).
     uv run --with shapely --with pyproj --with pyshp --with numpy \
         python3 backend/scripts/prepare_base_gov.py [--out-dir DIR]
 
-Replaces the former Natural Earth 1:10m inputs with Natural Resources Canada's
+Replaces the former coarse 1:10m base inputs with Natural Resources Canada's
 Atlas of Canada National Scale Data 1:1,000,000 - 2013-2017 (released May
 2017, Open Government Licence - Canada; Government of Canada, Natural
 Resources Canada, Canada Centre for Mapping and Earth Observation):
@@ -125,7 +125,7 @@ PROVINCE_BORDER = (195, 190, 175)  # #c3beaf
 # Default simplification tolerances (map metres) and feature thresholds.
 # Atlas 1:1M vertex spacing is ~1 km (1 mm on paper), so 500-600 m removes
 # digitising noise without visible loss at the zooms the base map is shown,
-# while keeping ~2.5x more vertices/triangles than the old Natural Earth
+# while keeping ~2.5x more vertices/triangles than the former coarse base
 # 1:10m base at the same tolerance.
 SOLID_SIMPLIFY_M = 600.0
 LAND_SIMPLIFY_M = 600.0
@@ -514,7 +514,7 @@ def load_canada_solid_wgs84(verbose=False):
     """Union of the Atlas 1M Canada landmass polygons in WGS84 lon/lat.
 
     Used by prepare_land.py to clip the NRCan rivers and StatCan NRN roads
-    (replacing the former Natural Earth Canada polygon).
+    (replacing the former coarse base Canada polygon).
     """
     import shapefile  # pyshp
 
@@ -779,7 +779,7 @@ def build_base(
 
 
 def main():
-    ap = argparse.ArgumentParser(description="Build official GoC Atlas 1:1M base-map layers (replaces Natural Earth 1:10m).")
+    ap = argparse.ArgumentParser(description="Build official GoC Atlas 1:1M base-map layers (official Government of Canada base).")
     ap.add_argument("--out-dir", default=OUT_DIR, help="output directory (default backend/data/derived)")
     ap.add_argument("--solid-tol", type=float, default=SOLID_SIMPLIFY_M, help="simplify tolerance (m) for solid Canada")
     ap.add_argument("--land-tol", type=float, default=LAND_SIMPLIFY_M, help="simplify tolerance (m) for land fill w/ lakes")

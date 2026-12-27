@@ -75,11 +75,16 @@
         'Live feeds and static GTFS are fetched only by the backend (short TTL caches; static GTFS cached ~24 h). The browser never calls the transit agencies directly. Per-agency attribution, data sources and licences are listed in the rows below. Transit data is only requested when the transit layer is enabled and the map is zoomed into a city.'
     },
     'base-map': {
-      licence: 'Public domain',
-      what: 'Natural Earth 1:10m admin-0 countries, lakes and admin-1 states/provinces: land fill with lake holes cut out, coastlines and lake shores, and internal provincial/territorial borders.',
-      links: [],
+      licence: 'Open Government Licence – Canada',
+      what: 'Natural Resources Canada — Atlas of Canada National Scale Data 1:1,000,000 (Landmass, Waterbodies, Islands, BoundaryLines): land fill with lake holes cut out, coastlines and lake shores, islands and internal provincial/territorial borders, combined with NRCan Atlas 1:1M rivers and Statistics Canada National Road Network roads & highway labels.',
+      links: [
+        {
+          href: 'https://natural-resources.canada.ca/maps-tools-and-publications/maps/atlas-canada',
+          label: 'Atlas of Canada ↗'
+        }
+      ],
       notes:
-        'Stored with the backend and projected to the Elections Canada Lambert Conformal Conic (GRS80) map space; no runtime fetch. Ridings and polling divisions are clipped to this real land mask.'
+        'Official Government of Canada base map stored with the backend and projected to the Elections Canada Lambert Conformal Conic (GRS80) map space; no runtime fetch. Ridings and polling divisions are clipped to this real land mask.'
     },
     'base-map-rivers': {
       licence: 'Open Government Licence – Canada',
@@ -96,7 +101,7 @@
     }
   }
 
-  const BASE_LAND_DETAIL = '1:10m land, lakes and provincial borders'
+  const BASE_LAND_DETAIL = 'Atlas of Canada 1:1M — landmass, waterbodies, islands & boundaries'
 
   // Built-in fallback rows: shown immediately while /api/status loads and kept
   // if it fails, so the credits page always renders a complete source list.
@@ -149,9 +154,9 @@
     {
       id: 'base-map',
       name: 'Canada base map',
-      provider: 'Natural Earth',
-      url: 'https://www.naturalearthdata.com/',
-      detail: '1:10m land, lakes and provincial borders',
+      provider: 'Natural Resources Canada · Statistics Canada',
+      url: 'https://open.canada.ca/data/en/dataset/6a8e6c9f-72a7-4bae-8613-40d39c8a1520',
+      detail: 'Atlas of Canada 1:1M land, water, islands, boundaries · rivers · NRN roads',
       updated: null,
       ready: true
     }
@@ -212,25 +217,90 @@
     }
   ]
 
-  // Addendum 22: OpenStreetMap city hydrography attribution fallback (used
-  // until /api/base/city-water manifest metadata arrives or if unavailable).
+  // Official provincial city hydrography attribution fallback (used until the
+  // /api/base/city-water manifest metadata arrives or if unavailable). Mirrors
+  // the manifest's per-city official sources, licences and covered cities.
   const FALLBACK_CITY_WATER = {
-    attribution: '© OpenStreetMap contributors',
-    license: 'Open Database License (ODbL) 1.0',
-    license_url: 'https://opendatacommons.org/licenses/odbl/1-0/',
-    copyright_url: 'https://www.openstreetmap.org/copyright',
-    name: 'OpenStreetMap (water polygons, coastline, waterways)',
+    grouped: [
+      {
+        province: 'ON',
+        sourceName: 'Ontario Hydro Network (OHN) — Waterbody + Watercourse (Land Information Ontario / Geospatial Ontario, Government of Ontario)',
+        attribution: "Contains information licensed under the Open Government Licence – Ontario. © King's Printer for Ontario.",
+        license: 'Open Government Licence – Ontario',
+        url: 'https://geohub.lio.gov.on.ca/datasets/mnrf::ontario-hydro-network-ohn-waterbody',
+        cities: ['Toronto', 'Kitchener–Waterloo', 'Ottawa (Ontario side)']
+      },
+      {
+        province: 'BC',
+        sourceName: 'BC Freshwater Atlas (lakes, rivers, manmade waterbodies, stream network, bays & channels) + TRIM Enhanced Base Map Ocean (GeoBC / DataBC, Government of British Columbia)',
+        attribution: 'Contains information licensed under the Open Government Licence – British Columbia.',
+        license: 'Open Government Licence – British Columbia',
+        url: 'https://catalogue.data.gov.bc.ca/dataset/freshwater-atlas',
+        cities: ['Vancouver', 'Victoria']
+      },
+      {
+        province: 'AB',
+        sourceName: 'Alberta Base Features Hydrography — Base Waterbody Polygon (20K) + Stream (20K) (Alberta Environment and Protected Areas, Government of Alberta)',
+        attribution: 'Contains information licensed under the Open Government Licence – Alberta.',
+        license: 'Open Government Licence – Alberta',
+        url: 'https://geospatial.alberta.ca/titan/rest/services/base/base_water_feature_gcs_nad83/MapServer',
+        cities: ['Calgary', 'Edmonton']
+      },
+      {
+        province: 'QC',
+        sourceName: "Géobase du réseau hydrographique du Québec (GRHQ) — surfaces et réseau linéaire (Ministère des Ressources naturelles et des Forêts / Ministère de l'Environnement, de la Lutte contre les changements climatiques, de la Faune et des Parcs, Gouvernement du Québec)",
+        attribution: "Source : Ministère des Ressources naturelles et des Forêts (MRNF) et Ministère de l'Environnement, de la Lutte contre les changements climatiques, de la Faune et des Parcs (MELCCFP), Gouvernement du Québec — GRHQ, CC-BY 4.0.",
+        license: 'Creative Commons Attribution 4.0 International (CC-BY 4.0)',
+        url: 'https://www.donneesquebec.ca/recherche/dataset/grhq',
+        cities: ['Montréal', 'Ottawa (Québec side)']
+      }
+    ],
     cities: [
-      { id: 'toronto', name: 'Toronto' },
-      { id: 'vancouver', name: 'Vancouver' },
-      { id: 'victoria', name: 'Victoria' },
-      { id: 'montreal', name: 'Montréal' },
-      { id: 'ottawa', name: 'Ottawa' },
-      { id: 'calgary', name: 'Calgary' },
-      { id: 'edmonton', name: 'Edmonton' },
-      { id: 'waterloo', name: 'Kitchener–Waterloo' }
+      { id: 'toronto', name: 'Toronto', province: 'ON' },
+      { id: 'vancouver', name: 'Vancouver', province: 'BC' },
+      { id: 'victoria', name: 'Victoria', province: 'BC' },
+      { id: 'montreal', name: 'Montréal', province: 'QC' },
+      { id: 'ottawa', name: 'Ottawa', province: 'ON' },
+      { id: 'calgary', name: 'Calgary', province: 'AB' },
+      { id: 'edmonton', name: 'Edmonton', province: 'AB' },
+      { id: 'waterloo', name: 'Kitchener–Waterloo', province: 'ON' }
     ]
   }
+
+  // Known official provincial hydrography licences: canonical manifest names,
+  // short labels and licence URLs (used for links and the licence cell).
+  const CITY_WATER_LICENCES = [
+    {
+      match: /ontario/i,
+      name: 'Open Government Licence – Ontario',
+      label: 'OGL–Ontario',
+      url: 'https://www.ontario.ca/page/open-government-licence-ontario'
+    },
+    {
+      match: /british columbia/i,
+      name: 'Open Government Licence – British Columbia',
+      label: 'OGL–British Columbia',
+      url: 'https://www2.gov.bc.ca/gov/content/data/open-data/open-government-licence-bc'
+    },
+    {
+      match: /alberta/i,
+      name: 'Open Government Licence – Alberta',
+      label: 'OGL–Alberta',
+      url: 'https://open.alberta.ca/licence'
+    },
+    {
+      match: /cc-by|creative commons/i,
+      name: 'Creative Commons Attribution 4.0 International (CC-BY 4.0)',
+      label: 'CC-BY 4.0 (Québec)',
+      url: 'https://creativecommons.org/licenses/by/4.0/'
+    }
+  ]
+  const CITY_WATER_SOURCE_LABELS = [
+    [/geohub\.lio\.gov\.on\.ca/, 'Ontario GeoHub — OHN'],
+    [/donneesquebec\.ca/, 'Données Québec — GRHQ'],
+    [/data\.gov\.bc\.ca/, 'BC Freshwater Atlas'],
+    [/geospatial\.alberta\.ca/, 'Alberta Base Hydrography']
+  ]
 
   let liveStatus = $state(null)
   let statusError = $state('')
@@ -286,9 +356,10 @@
 
   // Data sources are built from /api/status `sources` (name, provider, detail,
   // updated, link) with per-id editorial copy; unknown ids get a fallback. The
-  // backend's combined `base-map` source covers three credited datasets, so it
-  // expands into Natural Earth (land/lakes/borders), NRCan rivers and
-  // Statistics Canada NRN roads & highway labels.
+  // backend's combined `base-map` source covers the Government of Canada base
+  // datasets, so it expands into NRCan Atlas of Canada 1:1M (land, water,
+  // islands, boundaries), NRCan rivers, Statistics Canada NRN roads & highway
+  // labels and the official provincial city hydrography row.
   function makeTransitCityRow(city) {
     const modes = Array.isArray(city.modes) ? city.modes.join(', ') : ''
     const sources = Array.isArray(city.source_urls) ? city.source_urls.filter((u) => safeHref(u)) : []
@@ -321,35 +392,105 @@
     )
   }
 
+  function cityWaterLinkLabel(href) {
+    for (const [re, label] of CITY_WATER_SOURCE_LABELS) if (re.test(href)) return label + ' ↗'
+    return linkLabel(href)
+  }
+
+  /** Per-source groups from the live manifest's per-city `source` objects
+   *  (falling back to the static official provincial descriptions). */
+  function cityWaterGroups(m) {
+    const fallback = FALLBACK_CITY_WATER.grouped
+    const cities = Array.isArray(m?.cities) ? m.cities : []
+    const groups = new Map()
+    for (const c of cities) {
+      if (!c || !c.id) continue
+      const src = c.source && typeof c.source === 'object' ? c.source : null
+      const prov = String(c.province || '').toUpperCase()
+      const fb = fallback.find((g) => g.province === prov) || null
+      const name = src?.name || fb?.sourceName || ''
+      const license = src?.license || fb?.license || ''
+      const key = `${prov}|${name}|${license}`
+      if (!groups.has(key)) {
+        const urls = []
+        for (const u of [src?.url, ...(Array.isArray(src?.urls) ? src.urls : [])]) {
+          if (typeof u === 'string' && u.startsWith('https://') && !urls.includes(u)) urls.push(u)
+        }
+        if (!urls.length && fb?.url) urls.push(fb.url)
+        groups.set(key, {
+          province: prov,
+          sourceName: name,
+          attribution: src?.attribution || fb?.attribution || '',
+          license,
+          urls,
+          cities: []
+        })
+      }
+      const g = groups.get(key)
+      const cityName = c.name || c.id
+      if (!g.cities.includes(cityName)) g.cities.push(cityName)
+    }
+    return groups.size
+      ? [...groups.values()]
+      : fallback.map((g) => ({ ...g, urls: [g.url] }))
+  }
+
+  function cityWaterLinks(groups) {
+    const links = []
+    const seen = new Set()
+    const add = (href, label) => {
+      const safe = safeHref(href)
+      if (!safe || seen.has(safe)) return
+      seen.add(safe)
+      links.push({ href: safe, label })
+    }
+    for (const g of groups) for (const u of g.urls || []) add(u, cityWaterLinkLabel(u))
+    const licText = groups.map((g) => String(g.license || '')).join(' ; ')
+    for (const item of CITY_WATER_LICENCES) {
+      if (item.match.test(licText)) add(item.url, item.label + ' ↗')
+    }
+    if (!links.length) {
+      for (const g of FALLBACK_CITY_WATER.grouped) add(g.url, cityWaterLinkLabel(g.url))
+      for (const item of CITY_WATER_LICENCES) add(item.url, item.label + ' ↗')
+    }
+    return links
+  }
+
+  function cityWaterLicenceText(groups) {
+    const licText = groups.map((g) => String(g.license || '')).join(' ; ')
+    const names = CITY_WATER_LICENCES.filter((item) => item.match.test(licText)).map((item) => item.name)
+    if (names.length) return names.join(' · ')
+    return [...new Set(groups.map((g) => String(g.license || '').trim()).filter(Boolean))].join(' · ') || 'Open data licences'
+  }
+
   function makeCityWaterRow() {
     const m = cityWaterManifest
-    const src = (m && typeof m.source === 'object' && m.source) || {}
-    const fallback = FALLBACK_CITY_WATER
-    const attribution = src.attribution || fallback.attribution
-    const licence = src.license || fallback.license
-    const list = Array.isArray(m?.cities) && m.cities.length ? m.cities : fallback.cities
+    const groups = cityWaterGroups(m)
+    const list = Array.isArray(m?.cities) && m.cities.length ? m.cities : FALLBACK_CITY_WATER.cities
     const names = list.map((c) => c?.name || c?.id).filter(Boolean)
-    const copyright = safeHref(src.copyright_url) || fallback.copyright_url
-    const licenceUrl = safeHref(src.license_url) || fallback.license_url
+    const provs = [...new Set(groups.map((g) => g.province).filter(Boolean))]
+    const licence = cityWaterLicenceText(groups)
+    const attributions = [...new Set(groups.map((g) => String(g.attribution || '').trim()).filter(Boolean))]
+    const links = cityWaterLinks(groups)
+    const sourceList = groups
+      .map(
+        (g) =>
+          `${g.cities.join(', ')}${g.province ? ` (${g.province})` : ''}: ${g.sourceName} — ${g.license}`
+      )
+      .join(' · ')
+    const what = `Official provincial hydrography for accurate city-scale water polygons with islands triangulated as opaque land fill (#e8e4d8), shoreline lines and river lines — ${sourceList}. Extracted from official open-data services and pre-triangulated offline by the backend.`
+    const notes = `${attributions.join(' ')} Official government hydrography only — no crowd-sourced map data. Fetched only by the backend at build/prepare time; the browser requests just the manifest and pre-built buffers (water fill, island land fill, shoreline and rivers), and only once zoomed into a covered city — never at country zoom. Ottawa merges the Ontario Hydro Network (Ontario side) with Québec GRHQ (Québec side); US-side waters are omitted (outside-Canada base background) and BC water is clipped against US Census TIGERweb land. Loaded cities stay drawn while their region intersects the view, including when zooming out past fade_from_m. The overlay hides when LAKES is switched off; the RIVERS toggle controls the city river lines.`
     return makeRow(
       {
-        id: 'city-water-osm',
+        id: 'city-hydrography',
         name: 'City shorelines & water bodies',
-        provider: 'OpenStreetMap contributors',
-        url: copyright,
-        detail: `${attribution} · ${licence} · ${list.length} cities`,
+        provider: 'Provincial governments — Ontario · British Columbia · Alberta · Québec',
+        url: '',
+        detail: `${provs.length ? provs.join(' · ') : 'ON · BC · AB · QC'} · ${names.length} cities · official provincial hydrography`,
         updated: m?.generated_at || null,
         ready: true
       },
-      {
-        licence,
-        what: `Accurate city-scale water polygons with their islands triangulated as opaque land fill (#e8e4d8) and river lines for ${names.join(', ')} — ${attribution}, extracted from OpenStreetMap and pre-triangulated offline by the backend. Rendered as a lazy base-map overlay only when zoomed into a covered city region.`,
-        links: [
-          { href: copyright, label: 'OpenStreetMap copyright ↗' },
-          { href: licenceUrl, label: 'ODbL 1.0 licence ↗' }
-        ],
-        notes: `Map data ${attribution}, available under the ${licence}. Fetched only by the backend at build/prepare time; the browser requests just the manifest and pre-built buffers (water fill, island land fill, shoreline and rivers), and only once zoomed into a covered city — never at country zoom. Loaded cities stay drawn while their region intersects the view, including when zooming back out. NRCan national hydrography archives were impractical (GB-scale), so OSM was used for consistent, city-accurate shorelines. The overlay hides when LAKES is switched off; the RIVERS toggle controls the city river lines.`
-      }
+      { licence, what, links, notes }
     )
   }
 
@@ -372,7 +513,13 @@
       const ready = s.ready !== false
       return [
         makeRow(
-          { ...s, provider: s.provider || 'Natural Earth', detail: BASE_LAND_DETAIL },
+          {
+            ...s,
+            name: 'Canada base map',
+            provider: 'Natural Resources Canada',
+            url: 'https://open.canada.ca/data/en/dataset/6a8e6c9f-72a7-4bae-8613-40d39c8a1520',
+            detail: BASE_LAND_DETAIL
+          },
           SOURCE_COPY['base-map']
         ),
         makeRow(
@@ -599,10 +746,11 @@
         <div class="note-row">
           <div class="note-name">Hosting</div>
           <div class="note-desc">
-            Static data (election results, geometry, and the base map from Natural Earth, Natural
-            Resources Canada and Statistics Canada) is hosted by this backend so the app does not
-            rely on source providers at runtime. Only weather alerts and current temperatures are
-            refreshed live by the backend.
+            Static data (election results, geometry, the official Government of Canada base map
+            from Natural Resources Canada and Statistics Canada, and official provincial city
+            hydrography) is hosted by this backend so the app does not rely on source providers at
+            runtime. Only weather alerts, current temperatures and transit feeds are refreshed live
+            by the backend.
           </div>
         </div>
         <div class="note-row">
@@ -648,16 +796,19 @@
         <div class="sw-row">
           <div class="sw-name">Base map credit</div>
           <div class="sw-desc">
-            Natural Earth 1:10m (public domain) land &amp; lakes · Natural Resources Canada Atlas
-            rivers · Statistics Canada NRN roads &amp; labels, projected to the Elections Canada
-            Lambert Conformal Conic (GRS80) map space.
+            Natural Resources Canada Atlas of Canada 1:1M (Landmass, Waterbodies, Islands,
+            BoundaryLines; Rivers) · Statistics Canada NRN roads &amp; labels, Open Government
+            Licence – Canada; official provincial hydrography for city water (OHN · BC Freshwater
+            Atlas + TRIM · Alberta Base Features Hydrography · Québec GRHQ), projected to the
+            Elections Canada Lambert Conformal Conic (GRS80) map space.
           </div>
         </div>
         <div class="sw-row">
           <div class="sw-name">Scope</div>
           <div class="sw-desc">
             A local dashboard for situational awareness — not an official Elections Canada,
-            Environment and Climate Change Canada or Natural Earth product.
+            Environment and Climate Change Canada, Natural Resources Canada, Statistics Canada or
+            provincial government product.
           </div>
         </div>
       </div>

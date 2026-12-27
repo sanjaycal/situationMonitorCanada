@@ -390,7 +390,7 @@
             sub = 'Live GTFS-RT · live transit'
           }
         } else if (kind === 'basemap') {
-          sub = `${s.provider ?? 'Natural Earth'} · base map — no dataset`
+          sub = 'Natural Resources Canada · Atlas 1:1M — no dataset'
         } else {
           sub = s.detail ? `${s.provider ?? ''} · ${s.detail}` : (s.provider ?? '')
         }
@@ -466,12 +466,11 @@
     if (hasWeatherLayer) parts.push('Environment Canada weather alerts')
     if (hasTransitLayer) parts.push('live transit vehicles, stops and service alerts')
     return parts.length
-      ? `Map of Canada: ${parts.join(' + ')} over a Natural Earth land base map`
-      : 'Map of Canada: Natural Earth land base map, no dataset layer'
+      ? `Map of Canada: ${parts.join(' + ')} over the NRCan Atlas of Canada 1:1M land base map`
+      : 'Map of Canada: NRCan Atlas of Canada 1:1M land base map, no dataset layer'
   })
-  const baseSourceUrl = $derived(
-    (statusDoc?.sources ?? []).find((s) => s.id === BASE_MAP_ID)?.url ?? null
-  )
+  const BASE_MAP_URL = 'https://open.canada.ca/data/en/dataset/6a8e6c9f-72a7-4bae-8613-40d39c8a1520'
+  const baseSourceUrl = $derived(BASE_MAP_URL)
   const pageTitle = $derived(
     isCreditsPage ? 'Credits & Sources — Situation Monitor Canada' : 'Situation Monitor Canada'
   )
@@ -4844,7 +4843,7 @@
       {:else if newestKind === 'unknown'}
         <SourcePanel
           title={sourceInfo()?.label || sourceInfo()?.name || newestLayer || 'Map source'}
-          message="This layer is enabled, but this frontend has no dedicated view for its kind yet. The Natural Earth land base map is shown."
+          message="This layer is enabled, but this frontend has no dedicated view for its kind yet. The Government of Canada base map (NRCan Atlas of Canada 1:1M) is shown."
           width={leftW}
           oncollapse={toggleLeft}
         />

@@ -1,5 +1,5 @@
 // WebGL2 map renderer: one data map at a time (election OR weather) drawn
-// over a Natural Earth Canada land base map.
+// over a Government of Canada (NRCan Atlas of Canada 1:1M) land base map.
 //
 // Every geometry layer is a pre-triangulated SMCG buffer from the backend:
 // 16-byte header + 12-byte vertices (f32 x, f32 y, u8 r g b a). Buffers are
@@ -96,7 +96,7 @@ export class ElectionMap {
     this.layers = {}
     this.raw = {}
     this._lineWidthMax = 1
-    // Addendum 22: accurate city hydrography overlay (OSM), keyed per city.
+    // Accurate city hydrography overlay (official provincial sources), keyed per city.
     // `cityWaterLoaded` holds city ids with at least one uploaded buffer and
     // `cityWaterVisible` the subset currently intersecting the viewport.
     this.cityWaterLoaded = new Set()
@@ -344,7 +344,7 @@ export class ElectionMap {
     this._setRaw('provinceBorder', buffer, 'LINES')
   }
 
-  /** Upload the complete core Natural Earth base map in one call (kept for
+  /** Upload the complete core Government of Canada base map in one call (kept for
    *  callers that already hold every buffer; the app applies them
    *  progressively as they arrive). */
   setBaseGeometry(landFillBuffer, landSolidBuffer, coastlineBuffer, lakeShoresBuffer, provinceBorderBuffer) {
@@ -1116,11 +1116,11 @@ export class ElectionMap {
     this._draw('coastline', 0, 0, 0)
     if (lakesOn) this._draw('lakeShores', 0, 0, 0)
 
-    // 7b. Accurate city hydrography (Addenda 22–23, OSM), above the coarse
+    // 7b. Accurate city hydrography (Addenda 22–23, official provincial), above the coarse
     //     coastline/lake shores/roads/rivers so the opaque water fill covers
     //     the coarse lines over water. Island holes in the water polygons are
     //     then painted with the accurate land fill (kind 16, #e8e4d8) so they
-    //     read as land instead of the underlying coarse Natural Earth layer,
+    //     read as land instead of the underlying coarse national base layer,
     //     followed by shoreline lines and city river lines. LAKES off hides
     //     the whole overlay (solid-land toggle keeps working); RIVERS controls
     //     the city river lines (shoreline stays). Weather stays above it.

@@ -21,11 +21,16 @@ and the in-app `/credits` page for the full, current list and links):
   real-time surface observations: Open Government Licence – Canada.
 - **Provincial temperature networks** — MELCCFP Réseau de surveillance du climat du
   Québec (RSCQ) via Données Québec; Manitoba Agriculture AgriMaps: as published by their owners.
-- **Provincial hydrography** for accurate city water overlays — Ontario Hydro Network
-  (OGL–Ontario), BC Freshwater Atlas / TRIM (OGL–BC), Alberta Base Waterbody / Stream
-  (OGL–Alberta), Québec GRHQ (CC-BY 4.0). (While a transition is in progress the city
-  overlay may still use OpenStreetMap water polygons — © OpenStreetMap contributors,
-  Open Database License ODbL 1.0 — as noted in `/credits`.)
+- **Provincial hydrography** for accurate city water overlays — Ontario: Ontario Hydro
+  Network (OHN), Land Information Ontario / Geospatial Ontario, Open Government Licence –
+  Ontario; British Columbia: BC Freshwater Atlas + TRIM Enhanced Base Map Ocean
+  (GeoBC / DataBC), Open Government Licence – British Columbia (US-side land from the US
+  Census TIGERweb Washington State polygon, public domain, used only to clip BC water);
+  Alberta: Alberta Base Features Hydrography — Base Waterbody Polygon (20K) + Stream
+  (20K), Alberta Environment and Protected Areas, Open Government Licence – Alberta;
+  Québec: Géobase du réseau hydrographique du Québec (GRHQ), MRNF / MELCCFP, CC-BY 4.0.
+  Ottawa merges OHN (Ontario side) with GRHQ (Québec side); US-side waters are omitted
+  (outside-Canada background). Listed per source on `/credits`.
 - **Transit agencies** — GTFS schedules and GTFS-Realtime feeds from TTC / City of
   Toronto, BC Transit, Calgary Transit / City of Calgary, Edmonton Transit Service /
   City of Edmonton, Grand River Transit / Region of Waterloo, TransLink, OC Transpo,

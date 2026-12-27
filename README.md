@@ -70,12 +70,19 @@ poll-by-poll files and 2013-representation-order boundary shapefiles in the same
 - **Accurate city shorelines & water bodies (Addenda 22–23).** The coarse national base
   map (official NRCan Atlas 1:1M, simplified ~600 m) still merges Toronto's harbour and
   islands into land and is too coarse for every city at street zoom. When you zoom in
-  (viewport width ≤ ~220 km) the base map lazily fetches an OpenStreetMap hydrography
-  manifest, then for each covered city whose region intersects the view (viewport ≤ its
-  `fade_from_m`) fetches water-fill, island land-fill, shoreline and river buffers in
+  (viewport width ≤ ~220 km) the base map lazily fetches the official provincial
+  hydrography manifest, then for each covered city whose region intersects the view
+  (viewport ≤ its `fade_from_m`) fetches water-fill, island land-fill, shoreline and river
+  buffers in
   parallel (cached for the session; fetching never happens at country zoom). Covered
   cities: Toronto, Vancouver, Victoria, Montréal, Ottawa, Calgary, Edmonton and
-  Kitchener–Waterloo. The opaque water fill (`--bg`) is drawn above the coarse
+  Kitchener–Waterloo, sourced from official provincial open data — Ontario Hydro Network
+  (OGL–Ontario) for Toronto, Kitchener–Waterloo and the Ontario side of Ottawa; BC
+  Freshwater Atlas + TRIM Enhanced Base Map Ocean (OGL–BC) for Vancouver and Victoria
+  (US-side waters omitted; BC water clipped against US Census TIGERweb land); Alberta
+  Base Features Hydrography (OGL–Alberta) for Calgary and Edmonton; Québec GRHQ (CC-BY
+  4.0) for Montréal and the Québec side of Ottawa (Ottawa merges OHN + GRHQ). The opaque
+  water fill (`--bg`) is drawn above the coarse
   coastline/lake shores and coarse roads/rivers; each water polygon's hole rings (islands)
   are painted with an opaque **land fill** (`<city>.land.bin`, SMCG kind 16, `#e8e4d8`)
   right after the water fill so islands read as land instead of the underlying coarse
@@ -216,9 +223,9 @@ backend/data/
             derived/land_fill.bin, land_fill_solid.bin, coastline.bin,
                     lake_shores.bin, province_borders.bin   base map buffers
             derived/rivers.bin, roads.bin, road_labels.json   official rivers/roads + labels
-            derived/city_water/       OSM city shorelines/water: index.json manifest + per-city
-                                      <city>.fill.bin / .land.bin / .shore.bin / .rivers.bin
-                                      (+ .br/.gz)
+            derived/city_water/       official provincial city hydrography: index.json manifest
+                                      + per-city <city>.fill.bin / .land.bin / .shore.bin /
+                                      .rivers.bin (+ .br/.gz)
             weather/             live alert cache (alerts.json, fill.bin, borders.bin)
             temperature/         live temperature cache (doc.json, fill.bin, fill_low.bin)
             transit/<city>/      static GTFS cache per live city (extracted stops.txt,
@@ -383,7 +390,7 @@ Elections are addressed by year id `<eid>` = `2025` or `2021`.
 | `GET /api/base/geometry/coastline` / `lake-shores` / `provinces/borders` | outer coastline, lake outlines (kind 8), internal province borders (kind 9) |
 | `GET /api/base/geometry/rivers` / `roads` | NRCan Atlas 1:1M rivers (blue, kind 10; aligned to riding boundaries where a river forms one) and Statistics Canada NRN highways/arterials (grey, kind 11), clipped to Canada |
 | `GET /api/base/road-labels` | JSON label anchors along major roads (`text`, map-space `x`/`y`, `angle`, `length`) for the ROAD LABELS overlay |
-| `GET /api/base/city-water` | manifest for the accurate city hydrography overlay: per-city `map_bbox`, `suggested_zoom_m` / `fade_from_m`, buffer metadata (`fill`/`land`/`shore`/`rivers`) and OSM attribution/licence (ODbL 1.0) |
+| `GET /api/base/city-water` | manifest for the accurate city hydrography overlay: per-city `map_bbox`, `suggested_zoom_m` / `fade_from_m`, buffer metadata (`fill`/`land`/`shore`/`rivers`), per-city official provincial `source` (name, dataset URL, attribution, licence/licence URL) and aggregate provincial attribution/licence list |
 | `GET /api/base/city-water/<city>/fill` / `land` / `shore` / `rivers` | SMCG binary buffers: water-fill triangles kind 13 (`#f4f3ee`), island land-fill triangles kind 16 (`#e8e4d8`, triangulated from the water polygons' hole rings), shoreline lines kind 14 (`#6f7c76`), river lines kind 15 (blue) — precompressed `.br`/`.gz` siblings, cacheable for ~1 h |
 | `GET /api/weather/alerts` (`?refresh=1`) | active alerts **summary list** (id, type, names, region, province, status, issued/expires, bbox/center, colour, `detail_url` — no full text/rings); refreshes live when older than 10 min |
 | `GET /api/weather/alerts/<id>` | full single alert: summary fields + `text_en`, `text_fr` and projected `rings` (fetched lazily when an alert is selected; 404 unknown id) |
@@ -492,20 +499,34 @@ NRCan Atlas 1:1M base map are projected into the same space by the backend tooli
     separate API with no GTFS-RT alerts feed).
   - **Quebec City** — RTC publishes only static GTFS (no public real-time data), so it is
     intentionally omitted.
-- **City shorelines & water bodies** — [OpenStreetMap](https://www.openstreetmap.org/)
-  contributors, water polygons (island holes triangulated as accurate land fill) and
-  waterway lines extracted via the
-  Overpass API and pre-triangulated offline by the backend for Toronto, Vancouver,
-  Victoria, Montréal, Ottawa, Calgary, Edmonton and Kitchener–Waterloo (map data
-  © OpenStreetMap contributors, Open Database License ODbL 1.0,
-  <https://www.openstreetmap.org/copyright>). Natural Resources Canada national
-  hydrography archives were impractical (GB-scale downloads per province/layer), so OSM
-  was chosen for consistent, city-accurate shorelines; the browser only fetches the
-  backend's manifest and pre-built buffers, lazily when zoomed into a covered city. Listed
-  on `/credits`.
+- **City shorelines & water bodies** — official provincial hydrography, water polygons
+  (island holes triangulated as accurate land fill) and waterway lines extracted from
+  official open-data services and pre-triangulated offline by the backend for Toronto,
+  Vancouver, Victoria, Montréal, Ottawa, Calgary, Edmonton and Kitchener–Waterloo:
+  - **Ontario** — Ontario Hydro Network (OHN), Land Information Ontario / Geospatial
+    Ontario, Government of Ontario (`geohub.lio.gov.on.ca`): Toronto, Kitchener–Waterloo
+    and the Ontario side of Ottawa; Open Government Licence – Ontario.
+  - **British Columbia** — BC Freshwater Atlas (lakes, rivers, manmade waterbodies,
+    stream network, bays & channels) + TRIM Enhanced Base Map Ocean (GeoBC / DataBC,
+    Government of British Columbia, `catalogue.data.gov.bc.ca`): Vancouver and Victoria;
+    Open Government Licence – British Columbia. TRIM EBM Ocean covers Canadian and
+    US waters, so US-side land is clipped out using the US Census TIGERweb Washington
+    State polygon (public domain) and cross-border US waters are omitted (outside-Canada
+    background).
+  - **Alberta** — Alberta Base Features Hydrography, Base Waterbody Polygon (20K) +
+    Stream (20K) (Alberta Environment and Protected Areas, Government of Alberta,
+    `geospatial.alberta.ca`): Calgary and Edmonton; Open Government Licence – Alberta.
+  - **Québec** — Géobase du réseau hydrographique du Québec (GRHQ), surfaces et réseau
+    linéaire (MRNF / MELCCFP, Gouvernement du Québec, `donneesquebec.ca`): Montréal and
+    the Québec side of Ottawa; CC-BY 4.0.
+  - **Ottawa** merges the Ontario Hydro Network (Ontario side) with Québec GRHQ (Québec
+    side). US-side waters are omitted/outside-Canada background throughout. The browser
+    only fetches the backend's manifest and pre-built buffers, lazily when zoomed into a
+    covered city. Per-source attribution, licences and links are listed on `/credits`.
 - Official sources are stored/prepared with the backend: derived rivers/roads/labels, city
   water and all election/base layers live in `backend/data/derived/`; the running app never
-  fetches NRCan, Statistics Canada, Elections Canada or OpenStreetMap.
+  fetches Natural Resources Canada, Statistics Canada, Elections Canada or the provincial
+  hydrography services at runtime.
 - **Triangulation** — election/base-map prep uses vendored
   [Mapbox earcut](https://github.com/mapbox/earcut) (ISC, `backend/scripts/vendor/`); the
   runtime weather triangulator is Blood code implementing ear clipping.
@@ -630,7 +651,8 @@ allow disk space for that cache.
   the existing doc/data methods. `/api/status` worker state (`worker.running`,
   `worker.roles.transit/refresh`) is shown as a small line on `/credits`.
 - **Deeper zoom / city water**: see Addenda 21–23 notes above; `MAX_SCALE_FACTOR = 3200`
-  and the lazy OSM city-water overlay live in `frontend/src/lib/map.js` + `App.svelte`.
+  and the lazy official-provincial city-water overlay live in `frontend/src/lib/map.js` +
+  `App.svelte`.
 
 ## Licence
 
