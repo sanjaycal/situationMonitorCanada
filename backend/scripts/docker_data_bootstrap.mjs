@@ -91,6 +91,12 @@ function normalizeUrl(u) {
   if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') {
     fail('SMC_DATA_URL must be http(s):// or gs://')
   }
+  // The GCS console "storage.cloud.google.com" URL redirects browsers to a
+  // Google login page; the direct API host serves public objects (and accepts
+  // metadata-server bearer tokens for private ones).
+  if (parsed.hostname === 'storage.cloud.google.com') {
+    return { url: `https://storage.googleapis.com${parsed.pathname}${parsed.search}`, gcs: true }
+  }
   return { url: parsed.toString(), gcs: parsed.hostname === 'storage.googleapis.com' }
 }
 
@@ -111,9 +117,9 @@ async function metadataToken() {
 async function download(url, dest, isGcs) {
   const doFetch = async (headers) => {
     const res = await fetch(url, { redirect: 'follow', headers })
-    if (!res.ok || !res.body) return { res }
+    if (!res.ok || !res.body) return { res, contentType: res.headers.get('content-type') || '' }
     await pipeline(Readable.fromWeb(res.body), fs.createWriteStream(dest))
-    return { res }
+    return { res, contentType: res.headers.get('content-type') || '' }
   }
   let out = await doFetch({})
   if ((out.res.status === 401 || out.res.status === 403) && isGcs) {
@@ -129,6 +135,22 @@ async function download(url, dest, isGcs) {
       detail = txt ? ' — ' + txt.slice(0, 180).replace(/\s+/g, ' ') : ''
     } catch {}
     throw new Error(`HTTP ${out.res.status}${detail}`)
+  }
+  // Fail fast with a useful message if the URL returned HTML (e.g. a Google
+  // login redirect) or anything else that isn't a gzip archive.
+  const fd = fs.openSync(dest, 'r')
+  const magic = Buffer.alloc(2)
+  try {
+    fs.readSync(fd, magic, 0, 2, 0)
+  } finally {
+    fs.closeSync(fd)
+  }
+  if (magic[0] !== 0x1f || magic[1] !== 0x8b) {
+    const ct = out.contentType || 'unknown content-type'
+    const hint = /text\/html/i.test(ct)
+      ? ' (got an HTML page — likely a Google login redirect; use https://storage.googleapis.com/<bucket>/<object> or gs://…)'
+      : ''
+    throw new Error(`downloaded content is not a gzip archive (Content-Type: ${ct})${hint}; check SMC_DATA_URL`)
   }
 }
 
@@ -171,15 +193,13 @@ async function main() {
 
   const { url, gcs } = normalizeUrl(rawUrl)
 
-  if (!force && have && marker) {
-    const sameHash = expectSha ? marker.sha256 === expectSha : marker.url_sha256 === urlHash(rawUrl)
-    if (sameHash) {
-      log('prepared data already present and matches marker; skipping download')
-      return
-    }
-  }
-  if (!force && have && !marker) {
-    log('prepared data already present (mounted volume); skipping download (set SMC_DATA_FORCE=1 to replace)')
+  // Runtime rule: if prepared data is already present (baked into the image
+  // or mounted), never re-download unless explicitly forced — Cloud Run cold
+  // starts must not pull the archive again. Build-time usage starts with an
+  // empty data dir, so it always downloads when SMC_DATA_URL is set.
+  if (!force && have) {
+    const why = marker ? 'baked or previously pulled' : 'mounted volume'
+    log(`prepared data already present (${why}); skipping download (set SMC_DATA_FORCE=1 to replace)`)
     return
   }
 

@@ -612,9 +612,15 @@ during the Docker build:
    data-free image.
 
 You can also skip baking data and mount a prepared `backend/data` directory at
-`/app/backend/data` — or let the container pull at startup by setting
-`SMC_DATA_URL` (and optional `SMC_DATA_SHA256` / `SMC_DATA_FORCE=1`) at runtime;
-the entrypoint runs the same bootstrap script before starting the server and
+`/app/backend/data` — or let a data-less container pull at startup by setting
+`SMC_DATA_URL` (and optional `SMC_DATA_SHA256`) at runtime. The runtime bootstrap
+only downloads when prepared data is missing (baked or mounted data is never
+re-pulled, even if `SMC_DATA_URL` is set — use `SMC_DATA_FORCE=1` to replace it).
+`storage.cloud.google.com/...` URLs are normalised to the direct
+`storage.googleapis.com` API host; downloaded content is checked to be a gzip
+archive. On Cloud Run with the data baked into the image, you do **not** need
+`SMC_DATA_URL`/`SMC_DATA_SHA256` env vars (only the API-key secrets). The
+entrypoint runs the same bootstrap script before starting the server and
 workers:
 
 ```sh
