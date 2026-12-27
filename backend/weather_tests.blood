@@ -1,0 +1,300 @@
+namespace backend
+
+const SAMPLE_FEED: str = r#"{"type":"FeatureCollection","features":[
+{"type":"Feature","id":"w1","geometry":{"type":"Polygon","coordinates":[[[-100.0,50.0],[-99.0,50.0],[-99.0,51.0],[-100.0,51.0],[-100.0,50.0]]]},"properties":{"alert_code":"WRN","alert_type":"warning","alert_name_en":"wind warning","alert_short_name_en":"Wind","alert_name_fr":"avertissement de vent","alert_short_name_fr":"Vent","feature_name_en":"Region B","province":"ON","status_en":"continued","publication_datetime":"2026-12-25T10:00:00.000Z","expiration_datetime":"2026-12-26T10:00:00.000Z","alert_text_en":"line1\nline2 \"quoted\" \\ slash","alert_text_fr":"texte français","feature_id":"f1"}},
+{"type":"Feature","id":"ended1","geometry":{"type":"Polygon","coordinates":[[[-100.0,50.0],[-99.0,50.0],[-99.0,51.0],[-100.0,51.0],[-100.0,50.0]]]},"properties":{"alert_code":"SPS","alert_type":"statement","feature_name_en":"Ended","province":"ON","status_en":"ended","expiration_datetime":"2026-12-26T10:00:00.000Z","feature_id":"f2"}},
+{"type":"Feature","id":"w2","geometry":{"type":"MultiPolygon","coordinates":[[[[-80.0,45.0],[-79.5,45.0],[-79.5,45.5],[-80.0,45.5],[-80.0,45.0]]],[[[-78.0,46.0],[-77.5,46.0],[-77.5,46.5],[-78.0,46.5],[-78.0,46.0]]]]},"properties":{"alert_code":"WTC","alert_type":"watch","alert_name_en":"severe thunderstorm watch","alert_short_name_en":"Thunderstorm","feature_name_en":"Region C","province":"QC","status_en":"issued","publication_datetime":"2026-12-25T11:00:00.000Z","expiration_datetime":"2026-12-25T23:00:00.000Z","alert_text_en":"watch text","feature_id":"f3"}},
+{"type":"Feature","id":"expired1","geometry":{"type":"Polygon","coordinates":[[[-100.0,50.0],[-99.0,50.0],[-99.0,51.0],[-100.0,51.0],[-100.0,50.0]]]},"properties":{"alert_type":"warning","feature_name_en":"Old","province":"ON","status_en":"issued","expiration_datetime":"2026-12-24T00:00:00.000Z"}},
+{"type":"Feature","id":"s1","geometry":{"type":"Polygon","coordinates":[[[-70.0,45.0],[-69.0,45.0],[-69.0,46.0],[-70.0,46.0],[-70.0,45.0]]]},"properties":{"alert_code":"SPS","alert_type":"statement","feature_name_en":"Region A","province":"AB","status_en":"issued","expiration_datetime":"2026-12-27T00:00:00.000Z","alert_text_en":"statement one"}},
+{"type":"Feature","id":"s2","geometry":{"type":"Polygon","coordinates":[[[-75.0,45.0],[-74.5,45.0],[-74.5,45.5],[-75.0,45.5],[-75.0,45.0]]]},"properties":{"alert_code":"SPS","alert_type":"statement","feature_name_en":"Region D","province":"QC","status_en":"issued","expiration_datetime":"2026-12-27T00:00:00.000Z"}},
+{"type":"Feature","id":"unk1","geometry":{"type":"Polygon","coordinates":[[[-125.0,53.0],[-124.5,53.0],[-124.5,53.5],[-125.0,53.5],[-125.0,53.0]]]},"properties":{"alert_code":"XXX","alert_type":"special","alert_name_en":"odd one","feature_name_en":"Region E","province":"BC","status_en":"issued"}},
+{"type":"Feature","id":"p1","geometry":{"type":"Point","coordinates":[-100.0,50.0]},"properties":{"alert_type":"warning","feature_name_en":"Point","province":"ON","status_en":"issued"}},
+{"type":"Feature","id":"nogeom","properties":{"alert_type":"warning","feature_name_en":"NoGeom","province":"ON","status_en":"issued"}}
+]}"#
+
+test "alert style tables match the contract colours" {
+    assert fill_hex_of(0) == "#d64a2b" && border_hex_of(0) == "#9f2d16"
+    assert fill_hex_of(1) == "#e0a020" && border_hex_of(1) == "#a06a08"
+    assert fill_hex_of(2) == "#3a7cc4" && border_hex_of(2) == "#255c9c"
+    assert fill_hex_of(3) == "#788796" && border_hex_of(3) == "#4f5d6b"
+    assert kind_of("warning") == 0
+    assert kind_of("watch") == 1
+    assert kind_of("advisory") == 2
+    assert kind_of("statement") == 3
+    assert kind_of("bogus") == 3
+    let c = fill_rgb_of(0)
+    assert c.r == 214 && c.g == 74 && c.b == 43
+    let b = border_rgb_of(2)
+    assert b.r == 37 && b.g == 92 && b.b == 156
+}
+
+test "process_alerts filters, sorts, counts and encodes alerts" {
+    let now_ns = std.time.parse_rfc3339("2026-12-25T19:00:00Z")?.ns
+    let raw = std.bytes.of_str(SAMPLE_FEED)
+    let p = process_alerts(raw, now_ns)?
+    assert p.total == 5
+    assert p.counts[0] == 1 && p.counts[1] == 1 && p.counts[2] == 0 && p.counts[3] == 3
+    if p.expires_soonest is .Some(es) {
+        assert es == "2026-12-25T23:00:00.000Z"
+    } else {
+        assert false
+    }
+    assert p.fetched_at == "2026-12-25T19:00:00Z"
+    assert p.fetched_at_epoch == 1798225200
+
+    // Geometry: one square per alert (multi-polygon alert has two) -> 6 triangles
+    // per square, 4 border segments per ring.
+    let hf = parse_smcg_header(p.fill) ?? SmcgHeader { version: 0, kind: 0, count: 0 }
+    assert hf.version == 1 && hf.kind == 5
+    assert hf.count == 36
+    assert p.fill.len() == 16 + hf.count.to_u64() * 12
+    assert p.fill[24 + 3] == 96
+    let hb = parse_smcg_header(p.borders) ?? SmcgHeader { version: 0, kind: 0, count: 0 }
+    assert hb.version == 1 && hb.kind == 6
+    assert hb.count == 48
+    assert p.borders.len() == 16 + hb.count.to_u64() * 12
+    assert p.borders[24 + 3] == 255
+
+    // Document structure.
+    let bytes = std.bytes.of_str(p.doc)
+    let root = std.json.Cursor.new(bytes)
+    assert str_or(root, "source")? == WEATHER_SOURCE
+    assert str_or(root, "source_url")? == WEATHER_SOURCE_URL
+    assert str_or(root, "api_url")? == WEATHER_API_URL
+    assert str_or(root, "fetched_at")? == "2026-12-25T19:00:00Z"
+    assert u64_or(root, "fetched_at_epoch")? == 1798225200
+    assert str_or(root, "expires_soonest")? == "2026-12-25T23:00:00.000Z"
+    assert u64_or(root, "total")? == 5
+    if root.opt_bool("stale")? is .Some(st) {
+        assert !st
+    } else {
+        assert false
+    }
+    assert str_or(root, "fill_url")? == "/api/weather/geometry/fill"
+    assert str_or(root, "borders_url")? == "/api/weather/geometry/borders"
+    let counts_c = root.field("counts")?
+    assert u64_or(counts_c, "warning")? == 1
+    assert u64_or(counts_c, "watch")? == 1
+    assert u64_or(counts_c, "advisory")? == 0
+    assert u64_or(counts_c, "statement")? == 3
+    let prov_c = root.field("provinces")?
+    assert u64_or(prov_c, "ON")? == 1
+    assert u64_or(prov_c, "QC")? == 2
+    assert u64_or(prov_c, "AB")? == 1
+    assert u64_or(prov_c, "BC")? == 1
+    let colors_c = root.field("colors")?
+    assert str_or(colors_c.field("warning")?, "fill")? == "#d64a2b"
+    assert str_or(colors_c.field("watch")?, "border")? == "#a06a08"
+
+    // Alerts are sorted by severity rank, province, region, id.
+    let it = root.field("alerts")?
+    let n1 = it.next_elem()?
+    if n1 is .Some(a) {
+        assert str_or(a, "id")? == "w1"
+        assert str_or(a, "type")? == "warning"
+        assert str_or(a, "region")? == "Region B"
+        assert str_or(a, "color")? == "#d64a2b"
+        assert str_or(a, "text_en")? == "line1\nline2 \"quoted\" \\ slash"
+        assert str_or(a, "name_fr")? == "avertissement de vent"
+        let ring_it = a.field("rings")?
+        let r1 = ring_it.next_elem()?
+        if r1 is .Some(ring) {
+            let pts = ring
+            let lcc = Lcc.new()
+            let sw = project(lcc, -100.0, 50.0)
+            let p1 = pts.next_elem()?
+            if p1 is .Some(pt) {
+                assert (pt.index(0)?).as_f64()? == round2(sw.x)
+                assert (pt.index(1)?).as_f64()? == round2(sw.y)
+            } else {
+                assert false
+            }
+        } else {
+            assert false
+        }
+    } else {
+        assert false
+    }
+    let n2 = it.next_elem()?
+    if n2 is .Some(a) {
+        assert str_or(a, "id")? == "w2"
+        assert str_or(a, "type")? == "watch"
+        assert str_or(a, "province")? == "QC"
+    } else {
+        assert false
+    }
+    let n3 = it.next_elem()?
+    if n3 is .Some(a) {
+        assert str_or(a, "id")? == "s1"
+        assert str_or(a, "province")? == "AB"
+    } else {
+        assert false
+    }
+    let n4 = it.next_elem()?
+    if n4 is .Some(a) {
+        assert str_or(a, "id")? == "s2"
+    } else {
+        assert false
+    }
+    let n5 = it.next_elem()?
+    if n5 is .Some(a) {
+        assert str_or(a, "id")? == "unk1"
+        assert str_or(a, "type")? == "special"
+        assert str_or(a, "color")? == "#788796"
+    } else {
+        assert false
+    }
+    assert (it.next_elem()?).is_none()
+}
+
+test "alerts carry open rounded rings, bbox and center in map space" {
+    let now_ns = std.time.parse_rfc3339("2026-12-25T19:00:00Z")?.ns
+    let raw = std.bytes.of_str(SAMPLE_FEED)
+    let p = process_alerts(raw, now_ns)?
+    let bytes = std.bytes.of_str(p.doc)
+    let root = std.json.Cursor.new(bytes)
+    let it = root.field("alerts")?
+    let first = it.next_elem()?
+    if first is .Some(a) {
+        // Compare against direct projection of the four lon/lat corners.
+        let lcc = Lcc.new()
+        let c1 = project(lcc, -100.0, 50.0)
+        let c2 = project(lcc, -99.0, 50.0)
+        let c3 = project(lcc, -99.0, 51.0)
+        let c4 = project(lcc, -100.0, 51.0)
+        let raw_minx = std.f64.min(std.f64.min(c1.x, c2.x), std.f64.min(c3.x, c4.x))
+        let raw_miny = std.f64.min(std.f64.min(c1.y, c2.y), std.f64.min(c3.y, c4.y))
+        let raw_maxx = std.f64.max(std.f64.max(c1.x, c2.x), std.f64.max(c3.x, c4.x))
+        let raw_maxy = std.f64.max(std.f64.max(c1.y, c2.y), std.f64.max(c3.y, c4.y))
+        let bbox_c = a.field("bbox")?
+        let b0 = (bbox_c.index(0)?).as_f64()?
+        let b1 = (bbox_c.index(1)?).as_f64()?
+        let b2 = (bbox_c.index(2)?).as_f64()?
+        let b3 = (bbox_c.index(3)?).as_f64()?
+        assert b0 == round2(raw_minx)
+        assert b1 == round2(raw_miny)
+        assert b2 == round2(raw_maxx)
+        assert b3 == round2(raw_maxy)
+        let center_c = a.field("center")?
+        assert (center_c.index(0)?).as_f64()? == round2((raw_minx + raw_maxx) / 2.0)
+        assert (center_c.index(1)?).as_f64()? == round2((raw_miny + raw_maxy) / 2.0)
+        let rings_c = a.field("rings")?
+        let r1 = rings_c.next_elem()?
+        if r1 is .Some(ring) {
+            // Open ring: 4 points (first not repeated), first is the SW corner.
+            let ri = ring
+            let count: u64 = 0
+            let first_x: f64 = 0.0
+            let first_y: f64 = 0.0
+            loop {
+                let nxt = ri.next_elem()?
+                if nxt is .Some(pt) {
+                    if count == 0 {
+                        first_x = (pt.index(0)?).as_f64()?
+                        first_y = (pt.index(1)?).as_f64()?
+                    }
+                    count += 1
+                } else {
+                    break
+                }
+            }
+            assert count == 4
+            assert first_x == round2(c1.x) && first_y == round2(c1.y)
+        } else {
+            assert false
+        }
+    } else {
+        assert false
+    }
+}
+
+test "cached weather alerts load and feed point picking" {
+    provide { std.sys.SystemFs } {
+        let cache = load_cache_from_disk()
+        assert cache.loaded
+        assert cache.total > 0
+        assert cache.shapes.len() == cache.total
+        assert cache.fill.len() >= 16 && cache.borders.len() >= 16
+        assert cache.fetched_at.len() > 0
+        let none = pick_alerts(cache, 0.0, 2650000.0)
+        assert none.len() == 0
+    }
+}
+
+test "alert collation treats accents like their base letters" {
+    assert collate_cmp("Îles-de-la-Madeleine", "Ivujivik") == .Less
+    assert collate_cmp("Ivujivik", "Îles-de-la-Madeleine") == .Greater
+    assert collate_cmp("Église", "Falaise") == .Less
+    assert collate_cmp("Église", "Eglise") == .Greater
+    assert collate_cmp("churchill", "York") == .Less
+    assert collate_cmp("Avalon", "Avalon") == .Equal
+}
+
+test "weather summary list strips detail fields and detail lookup returns full alert" {
+    let now_ns = std.time.parse_rfc3339("2026-12-25T19:00:00Z")?.ns
+    let raw = std.bytes.of_str(SAMPLE_FEED)
+    let p = process_alerts(raw, now_ns)?
+    let parsed = parse_cache_doc(p.doc)?
+    let cache = parsed ?? WeatherCache.empty()
+    assert cache.loaded && cache.total == 5 && cache.details.len() == 5
+    // Summary list: top-level fields kept, alert w1 stripped + detail_url.
+    let sbytes = std.bytes.of_str(cache.summary_doc)
+    let sroot = std.json.Cursor.new(sbytes)
+    assert u64_or(sroot, "total")? == 5
+    assert u64_or(sroot, "fetched_at_epoch")? == 1798225200
+    let it = sroot.field("alerts")?
+    let seen: u64 = 0
+    loop {
+        let nxt = it.next_elem()?
+        if nxt is .Some(a) {
+            let id = str_or(a, "id")?
+            assert str_or(a, "detail_url")? == "/api/weather/alerts/${id}"
+            assert a.get_field("text_en")? is .None
+            assert a.get_field("text_fr")? is .None
+            assert a.get_field("rings")? is .None
+            assert a.get_field("bbox")? is .Some(_)
+            assert a.get_field("center")? is .Some(_)
+            assert a.get_field("color")? is .Some(_)
+            seen += 1
+        } else {
+            break
+        }
+    }
+    assert seen == 5
+    // Detail lookup: full alert with text + rings + detail_url.
+    let d_opt = find_alert_detail(cache, "w1")
+    if d_opt is .Some(dj) {
+        let droot = std.json.Cursor.new(std.bytes.of_str(dj))
+        assert str_or(droot, "id")? == "w1"
+        assert str_or(droot, "text_en")? == "line1\nline2 \"quoted\" \\ slash"
+        assert str_or(droot, "text_fr")? == "texte français"
+        assert str_or(droot, "detail_url")? == "/api/weather/alerts/w1"
+        assert droot.get_field("rings")? is .Some(_)
+        let ring_it = droot.field("rings")?
+        if (ring_it.next_elem()?).is_some() { } else { assert false }
+    } else {
+        assert false
+    }
+    assert find_alert_detail(cache, "no-such-alert") is .None
+    assert find_alert_detail(WeatherCache.empty(), "w1") is .None
+}
+
+test "weather failure marker adds stale/error/notices while preserving alerts" {
+    let doc = r#"{"total":1,"stale":false,"fetched_at":"2026-12-25T10:00:00Z","alerts":[{"id":"w1"}]}"#
+    let marked = weather_doc_mark_failure(doc, "weather refresh failed: upstream feed unavailable")
+    let root = std.json.Cursor.new(std.bytes.of_str(marked))
+    if root.opt_bool("stale")? is .Some(v) { assert v } else { assert false }
+    assert str_or(root, "error")? == "weather refresh failed: upstream feed unavailable"
+    assert u64_or(root, "total")? == 1
+    assert root.get_field("notices")? is .Some(_)
+    let it = root.field("alerts")?
+    let a = it.index(0)?
+    assert str_or(a, "id")? == "w1"
+    let cache = WeatherCache.empty()
+    let out = weather_fail(mut cache, "boom", 1234)
+    if out is .Failed { message } { assert message == "boom" } else { assert false }
+    assert cache.refresh_failed && cache.last_error == "boom" && cache.last_failure_epoch == 1234
+    let normal = r#"{"stale":false,"total":0}"#
+    let nroot = std.json.Cursor.new(std.bytes.of_str(normal))
+    if nroot.opt_bool("stale")? is .Some(v) { assert !v } else { assert false }
+}

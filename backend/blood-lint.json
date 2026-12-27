@@ -1,0 +1,3 @@
+{
+  "allow": ["needless_clone", "swappable_str_params", "clone_in_loop"]
+}

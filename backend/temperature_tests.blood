@@ -1,0 +1,807 @@
+namespace backend
+
+const SWOB_PAGE_1: str = r#"{"type":"FeatureCollection","numberReturned":5,"features":[
+{"type":"Feature","geometry":{"type":"Point","coordinates":[-75.7,45.4,70]},"properties":{"tc_id-value":"OTT","stn_nam-value":"OTTAWA","air_temp":-5.2,"date_tm-value":"2026-12-26T00:00:00.000Z"}},
+{"type":"Feature","geometry":{"type":"Point","coordinates":[-114.0,51.0,1000]},"properties":{"tc_id-value":"YYC","stn_nam-value":"CALGARY","air_temp":null,"date_tm-value":"2026-12-26T00:10:00.000Z"}},
+{"type":"Feature","geometry":{"type":"Point","coordinates":[-79.4,43.7,100]},"properties":{"tc_id-value":"YYZ","stn_nam-value":"TORONTO","air_temp":1.4,"date_tm-value":"2026-12-26T00:05:00.000Z"}},
+{"type":"Feature","geometry":{"type":"Point","coordinates":[-80.0,25.0,5]},"properties":{"tc_id-value":"OUT","stn_nam-value":"MIAMI","air_temp":25.0,"date_tm-value":"2026-12-26T00:00:00.000Z"}},
+{"type":"Feature","geometry":{"type":"Point","coordinates":[-100.0,55.0,300]},"properties":{"tc_id-value":"BAD","stn_nam-value":"HOT","air_temp":99.0,"date_tm-value":"2026-12-26T00:00:00.000Z"}}
+]}"#
+
+const SWOB_PAGE_2: str = r#"{"type":"FeatureCollection","numberReturned":4,"features":[
+{"type":"Feature","geometry":{"type":"Point","coordinates":[-114.0,51.0,1000]},"properties":{"tc_id-value":"YYC","stn_nam-value":"CALGARY","air_temp":-12.4,"date_tm-value":"2026-12-26T00:12:00.000Z"}},
+{"type":"Feature","geometry":{"type":"Point","coordinates":[-75.7,45.4,70]},"properties":{"tc_id-value":"OTT","stn_nam-value":"OTTAWA","air_temp":-6.0,"date_tm-value":"2026-12-25T23:58:00.000Z"}},
+{"type":"Feature","geometry":{"type":"Point","coordinates":[-114.0,51.0,1000]},"properties":{"tc_id-value":"YYC","stn_nam-value":"CALGARY","air_temp":null,"date_tm-value":"2026-12-26T00:30:00.000Z"}},
+{"type":"Feature","geometry":{"type":"Point","coordinates":[-100.0,55.0,300]},"properties":{"tc_id-value":"WPG","stn_nam-value":"WINNIPEG","air_temp":-20.0,"date_tm-value":"2026-12-26T00:00:00.000Z"}}
+]}"#
+
+
+
+priv fn msc_only(move pages: Vec<Vec<u8>>) -> TempInputs {
+    TempInputs { msc_pages: pages, msc_ok: true, qc_csv: "", qc_ok: false, mb_csv: "", mb_ok: false }
+}
+
+priv fn grid_color(fill: [u8], i: u64, j: u64) -> Rgb {
+    let tri = (j * TEMP_GRID_COLS + i) * 6
+    let off = 16 + tri * 12
+    Rgb { r: fill[off + 8], g: fill[off + 9], b: fill[off + 10] }
+}
+
+test "temperature ramp endpoints and stops" {
+    let black = temp_scale_color(-60.0)
+    assert black.r == 0 && black.g == 0 && black.b == 0
+    let colder = temp_scale_color(-80.0)
+    assert colder.r == 0 && colder.g == 0 && colder.b == 0
+    let green = temp_scale_color(0.0)
+    assert green.r == 47 && green.g == 161 && green.b == 74
+    let white = temp_scale_color(50.0)
+    assert white.r == 255 && white.g == 255 && white.b == 255
+    let hotter = temp_scale_color(60.0)
+    assert hotter.r == 255 && hotter.g == 255 && hotter.b == 255
+    let purple = temp_scale_color(-45.0)
+    assert purple.r == 74 && purple.g == 26 && purple.b == 138
+    let yellow = temp_scale_color(15.0)
+    assert yellow.r == 240 && yellow.g == 208 && yellow.b == 32
+    let red = temp_scale_color(30.0)
+    assert red.r == 220 && red.g == 42 && red.b == 30
+    // linear interpolation midway between -30 (#7a3fd0) and -15 (#2f6fd0)
+    let mid = temp_scale_color(-22.5)
+    assert mid.r == 85 && mid.g == 87 && mid.b == 208
+    assert TEMP_STOP_T[0] == -60.0 && TEMP_STOP_T[8] == 50.0
+    assert TEMP_STOP_HEX[0] == "#000000" && TEMP_STOP_HEX[4] == "#2fa14a" && TEMP_STOP_HEX[8] == "#ffffff"
+}
+
+test "one-decimal formatting" {
+    assert fmt_1dp(-7.2) == "-7.2"
+    assert fmt_1dp(0.3) == "0.3"
+    assert fmt_1dp(-34.5) == "-34.5"
+    assert fmt_1dp(12.8) == "12.8"
+    assert fmt_1dp(0.0) == "0.0"
+    assert round1(-9.05) == -9.0
+    assert round1(1.44999) == 1.4
+}
+
+test "process_swob dedupes, filters, computes stats and builds the grid" {
+    let now_ns = std.time.parse_rfc3339("2026-12-26T01:00:00Z")?.ns
+    let pages: Vec<Vec<u8>> = []
+    pages.push(std.bytes.of_str(SWOB_PAGE_1))
+    pages.push(std.bytes.of_str(SWOB_PAGE_2))
+    let parsed = process_temperature(msc_only(pages), now_ns)
+    let dummy = ProcessedTemp { doc: "", fill: [], fill_low: [], fetched_at: "", fetched_at_epoch: 0, count: 0, min: 0.0, max: 0.0, mean: 0.0 }
+    let p = parsed ?? dummy
+    assert p.count == 4
+    assert p.min == -20.0 && p.max == 1.4 && p.mean == -9.0
+    assert p.fetched_at == "2026-12-26T01:00:00Z"
+    assert p.fetched_at_epoch > 0
+
+    // SMCG kind 12: 180x180 cells * 2 triangles * 3 verts
+    let hdr = parse_smcg_header(p.fill) ?? SmcgHeader { version: 0, kind: 0, count: 0 }
+    assert hdr.version == 1 && hdr.kind == 12
+    assert hdr.count == 194_400
+    assert p.fill.len() == 16 + 12 * hdr.count.to_u64()
+    assert p.fill[24 + 3] == 255
+    assert read_f32_le(p.fill, 16) == std.f32.from_bits(std.f32.to_bits(TEMP_EXTENT_MINX.to_f32()))
+
+    let bytes = std.bytes.of_str(p.doc)
+    let root = std.json.Cursor.new(bytes)
+    assert str_or(root, "source")? == TEMP_SOURCE
+    assert str_or(root, "source_url")? == TEMP_SOURCE_URL
+    assert str_or(root, "api_url")? == TEMP_API_URL
+    assert str_or(root, "unit")? == "°C"
+    assert u64_or(root, "count")? == 4
+    assert str_or(root, "fill_url")? == "/api/temperature/geometry/fill"
+    let min_opt = root.opt_f64("min")?
+    let max_opt = root.opt_f64("max")?
+    let mean_opt = root.opt_f64("mean")?
+    if min_opt is .Some(v) && max_opt is .Some(w) && mean_opt is .Some(m) {
+        assert v == -20.0 && w == 1.4 && m == -9.0
+    } else {
+        assert false
+    }
+    if root.opt_bool("stale")? is .Some(st) {
+        assert !st
+    } else {
+        assert false
+    }
+
+    let scale_c = root.field("scale")?
+    let smin = scale_c.opt_f64("min")?
+    let smax = scale_c.opt_f64("max")?
+    if smin is .Some(a) && smax is .Some(b) {
+        assert a == -60.0 && b == 50.0
+    } else {
+        assert false
+    }
+    let stops_c = scale_c.field("stops")?
+    let sit = stops_c
+    let stop_i: u64 = 0
+    loop {
+        let nxt = sit.next_elem()?
+        if nxt is .Some(stop) {
+            let t_opt = stop.opt_f64("t")?
+            let col = str_or(stop, "color")?
+            if stop_i == 0 {
+                assert col == "#000000"
+                if t_opt is .Some(tv) { assert tv == -60.0 } else { assert false }
+            }
+            if stop_i == 4 {
+                assert col == "#2fa14a"
+                if t_opt is .Some(tv) { assert tv == 0.0 } else { assert false }
+            }
+            if stop_i == 8 {
+                assert col == "#ffffff"
+                if t_opt is .Some(tv) { assert tv == 50.0 } else { assert false }
+            }
+            stop_i += 1
+        } else {
+            break
+        }
+    }
+    assert stop_i == 9
+
+    let grid_c = root.field("grid")?
+    assert u64_or(grid_c, "cols")? == 180 && u64_or(grid_c, "rows")? == 180
+    let bbox_c = grid_c.field("bbox")?
+    assert (bbox_c.index(0)?).as_f64()? == -2680477.51
+    assert (bbox_c.index(3)?).as_f64()? == 2712065.85
+
+    // stations sorted by temp desc: YYZ 1.4, OTT -5.2, YYC -12.4, WPG -20.0
+    let st_it = root.field("stations")?
+    // providers array: MSC ok with 4 stations, QC/MB failed/absent
+    let prov_it = root.field("providers")?
+    let p1 = prov_it.next_elem()?
+    if p1 is .Some(pv) {
+        assert str_or(pv, "id")? == "MSC"
+        assert str_or(pv, "name")? == "ECCC MSC SWOB real-time"
+        assert u64_or(pv, "count")? == 4
+        if pv.opt_bool("ok")? is .Some(okv) { assert okv } else { assert false }
+    } else {
+        assert false
+    }
+    let p2 = prov_it.next_elem()?
+    if p2 is .Some(pv) {
+        assert str_or(pv, "id")? == "QC"
+        assert str_or(pv, "name")? == "MELCCFP RSCQ (Québec)"
+        assert u64_or(pv, "count")? == 0
+        if pv.opt_bool("ok")? is .Some(okv) { assert !okv } else { assert false }
+    } else {
+        assert false
+    }
+    let p3 = prov_it.next_elem()?
+    if p3 is .Some(pv) {
+        assert str_or(pv, "id")? == "MB"
+        assert str_or(pv, "name")? == "Manitoba Agriculture (AgriMaps)"
+        assert u64_or(pv, "count")? == 0
+        if pv.opt_bool("ok")? is .Some(okv) { assert !okv } else { assert false }
+    } else {
+        assert false
+    }
+    assert (prov_it.next_elem()?).is_none()
+    let n1 = st_it.next_elem()?
+    if n1 is .Some(s) {
+        assert str_or(s, "id")? == "YYZ"
+        assert str_or(s, "observed")? == "2026-12-26T00:05:00.000Z"
+        assert str_or(s, "source")? == "MSC"
+    } else {
+        assert false
+    }
+    let n2 = st_it.next_elem()?
+    if n2 is .Some(s) {
+        assert str_or(s, "id")? == "OTT"
+        if s.opt_f64("temp")? is .Some(tv) { assert tv == -5.2 } else { assert false }
+    } else {
+        assert false
+    }
+    let n3 = st_it.next_elem()?
+    if n3 is .Some(s) {
+        assert str_or(s, "id")? == "YYC"
+        if s.opt_f64("temp")? is .Some(tv) { assert tv == -12.4 } else { assert false }
+    } else {
+        assert false
+    }
+    let n4 = st_it.next_elem()?
+    if n4 is .Some(s) {
+        assert str_or(s, "id")? == "WPG"
+    } else {
+        assert false
+    }
+    assert (st_it.next_elem()?).is_none()
+}
+
+test "process_swob returns none without valid stations" {
+    let now_ns = std.time.parse_rfc3339("2026-12-26T01:00:00Z")?.ns
+    let pages: Vec<Vec<u8>> = []
+    let empty = std.bytes.of_str(r#"{"type":"FeatureCollection","features":[]}"#)
+    pages.push(empty)
+    assert process_temperature(msc_only(pages), now_ns) is .None
+}
+
+test "temperature cache on disk is valid after a live refresh" {
+    provide { std.sys.SystemFs } {
+        let cache = load_temperature_cache()
+        assert cache.loaded
+        assert cache.count > 0
+        assert cache.fetched_at.len() > 0
+        let hdr = parse_smcg_header(cache.fill) ?? SmcgHeader { version: 0, kind: 0, count: 0 }
+        assert hdr.version == 1 && hdr.kind == 12 && hdr.count == 194_400
+        assert cache.fill.len() == 16 + 12 * hdr.count.to_u64()
+        // doc parses and stations are sorted by temp desc
+        let doc = std.sys.Fs.read_text("data/temperature/doc.json")?
+        let parsed = parse_temperature_doc(doc)?
+        let pc = parsed ?? TemperatureCache.empty()
+        assert pc.loaded && pc.count == cache.count
+        let bytes = std.bytes.of_str(doc)
+        let root = std.json.Cursor.new(bytes)
+        let st_it = root.field("stations")?
+        let prev_temp = 0.0
+        let seen: u64 = 0
+        let sorted_ok = true
+        loop {
+            let nxt = st_it.next_elem()?
+            if nxt is .Some(s) {
+                let t_opt = s.opt_f64("temp")?
+                if t_opt is .Some(tv) {
+                    if seen > 0 && tv > prev_temp {
+                        sorted_ok = false
+                    }
+                    prev_temp = tv
+                }
+                seen += 1
+            } else {
+                break
+            }
+        }
+        assert seen == cache.count
+        assert sorted_ok
+        // providers array present in the cached doc with all three entries
+        let prov_it = root.field("providers")?
+        let prov_ids: Vec<str> = []
+        loop {
+            let nxt = prov_it.next_elem()?
+            if nxt is .Some(pv) {
+                prov_ids.push(str_or(pv, "id")?)
+            } else {
+                break
+            }
+        }
+        assert prov_ids.len() == 3
+        assert prov_ids[0] == "MSC" && prov_ids[1] == "QC" && prov_ids[2] == "MB"
+    }
+}
+
+const SWOB_NORTH: str = r#"{"type":"FeatureCollection","numberReturned":6,"features":[
+{"type":"Feature","geometry":{"type":"Point","coordinates":[-85.9,79.99,10]},"properties":{"tc_id-value":"EUREKA","stn_nam-value":"EUREKA","air_temp":-50.0,"date_tm-value":"2026-12-26T00:00:00.000Z"}},
+{"type":"Feature","geometry":{"type":"Point","coordinates":[-94.97,74.72,67]},"properties":{"tc_id-value":"RESOLUTE","stn_nam-value":"RESOLUTE","air_temp":-35.0,"date_tm-value":"2026-12-26T00:00:00.000Z"}},
+{"type":"Feature","geometry":{"type":"Point","coordinates":[-68.52,63.75,34]},"properties":{"tc_id-value":"IQALUIT","stn_nam-value":"IQALUIT","air_temp":-25.0,"date_tm-value":"2026-12-26T00:00:00.000Z"}},
+{"type":"Feature","geometry":{"type":"Point","coordinates":[-114.37,62.47,206]},"properties":{"tc_id-value":"YELLOWKNIFE","stn_nam-value":"YELLOWKNIFE","air_temp":-10.0,"date_tm-value":"2026-12-26T00:00:00.000Z"}},
+{"type":"Feature","geometry":{"type":"Point","coordinates":[-79.38,43.65,76]},"properties":{"tc_id-value":"TORONTO","stn_nam-value":"TORONTO","air_temp":12.0,"date_tm-value":"2026-12-26T00:00:00.000Z"}},
+{"type":"Feature","geometry":{"type":"Point","coordinates":[-123.12,49.28,70]},"properties":{"tc_id-value":"VANCOUVER","stn_nam-value":"VANCOUVER","air_temp":9.0,"date_tm-value":"2026-12-26T00:00:00.000Z"}}
+]}"#
+
+test "voronoi blend uses only the 3 nearest stations with 1/d^3 weights" {
+    // exact station hit returns that station's temperature
+    let sx1: [f64; 3] = [0.0, 100_000.0, 0.0]
+    let sy1: [f64; 3] = [0.0, 0.0, 100_000.0]
+    let st1: [f64; 3] = [-40.0, 20.0, 5.0]
+    assert blend_temperature(0.0, 0.0, sx1, sy1, st1) == -40.0
+
+    // midpoint of two stations: equal distances -> simple average
+    let sx2: [f64; 2] = [0.0, 100_000.0]
+    let sy2: [f64; 2] = [0.0, 0.0]
+    let st2: [f64; 2] = [-40.0, 20.0]
+    let mid = blend_temperature(50_000.0, 0.0, sx2, sy2, st2)
+    assert (mid + 10.0).abs() < 1e-9
+    // off-midpoint still blends only the two nearest, close to the nearer one
+    let q1 = blend_temperature(40_000.0, 0.0, sx2, sy2, st2)
+    // dA=40km (w=1/40^3=1.5625e-5), dB=60km (w=1/60^3=4.6296e-6) -> (-40*1.5625 + 20*0.46296)/2.02546 = -26.285...
+    assert (q1 + 26.2857).abs() < 0.01
+
+    // 1/d^3 weighting: A at d=2000 (-40), B at d=1000 (20), far C at 98km (10)
+    let sx3: [f64; 3] = [0.0, 0.0, 0.0]
+    let sy3: [f64; 3] = [0.0, 1000.0, 100_000.0]
+    let st3: [f64; 3] = [-40.0, 20.0, 10.0]
+    let v3 = blend_temperature(0.0, 2000.0, sx3, sy3, st3)
+    // A weight 1/8, B weight 1, C weight ~1e-15 -> (-5 + 20) / 1.125 = 13.3333...
+    assert (v3 - 13.3333333).abs() < 1e-5
+
+    // remote from all stations: the nearest one dominates via 1/d^3 (never the mean)
+    let sx4: [f64; 3] = [0.0, 1_000_000.0, 2_000_000.0]
+    let sy4: [f64; 3] = [0.0, 0.0, 0.0]
+    let st4: [f64; 3] = [-50.0, 0.0, 40.0]
+    let remote = blend_temperature(-100_000.0, 0.0, sx4, sy4, st4)
+    // weights 1, 1/11^3, 1/21^3 -> (-50 + tiny)/(1 + tiny) ~ -49.96, not the mean (-3.3)
+    assert remote < -49.5 && remote > -50.01
+
+    // clamping to [-60, 60]
+    let sx5: [f64; 1] = [0.0]
+    let sy5: [f64; 1] = [0.0]
+    let st5: [f64; 1] = [80.0]
+    assert blend_temperature(10.0, 10.0, sx5, sy5, st5) == 60.0
+    let st6: [f64; 1] = [-90.0]
+    assert blend_temperature(10.0, 10.0, sx5, sy5, st6) == -60.0
+}
+
+test "far-north grid vertices follow the nearest Arctic station, not the national mean" {
+    let now_ns = std.time.parse_rfc3339("2026-12-26T01:00:00Z")?.ns
+    let pages: Vec<Vec<u8>> = []
+    pages.push(std.bytes.of_str(SWOB_NORTH))
+    let parsed = process_temperature(msc_only(pages), now_ns)
+    let dummy = ProcessedTemp { doc: "", fill: [], fill_low: [], fetched_at: "", fetched_at_epoch: 0, count: 0, min: 0.0, max: 0.0, mean: 0.0 }
+    let p = parsed ?? dummy
+    assert p.count == 6
+    assert p.mean == -16.5
+    let lcc = Lcc.new()
+    let pe = project(lcc, -85.9, 79.99)
+    let pr = project(lcc, -94.97, 74.72)
+    let pi = project(lcc, -68.52, 63.75)
+    let py = project(lcc, -114.37, 62.47)
+    let pt = project(lcc, -79.38, 43.65)
+    let pv = project(lcc, -123.12, 49.28)
+    let sx: [f64; 6] = [pe.x, pr.x, pi.x, py.x, pt.x, pv.x]
+    let sy: [f64; 6] = [pe.y, pr.y, pi.y, py.y, pt.y, pv.y]
+    let st: [f64; 6] = [-50.0, -35.0, -25.0, -10.0, 12.0, 9.0]
+    let dx = (TEMP_EXTENT_MAXX - TEMP_EXTENT_MINX) / TEMP_GRID_COLS.to_f64()
+    let dy = (TEMP_EXTENT_MAXY - TEMP_EXTENT_MINY) / TEMP_GRID_ROWS.to_f64()
+
+    // Eureka vertex: nearest station dominates (~ -50 °C), dark purple not the teal/blue mean tint.
+    let ei_f = ((pe.x - TEMP_EXTENT_MINX) / dx + 0.5).floor()
+    let ej_f = ((pe.y - TEMP_EXTENT_MINY) / dy + 0.5).floor()
+    let ei = if ei_f < 0.0 { 0 } else if ei_f > 179.0 { 179 } else { ei_f.to_u64() }
+    let ej = if ej_f < 0.0 { 0 } else if ej_f > 179.0 { 179 } else { ej_f.to_u64() }
+    let gx = TEMP_EXTENT_MINX + dx * ei.to_f64()
+    let gy = TEMP_EXTENT_MINY + dy * ej.to_f64()
+    let t_eureka = blend_temperature(gx, gy, sx, sy, st)
+    assert t_eureka < -49.0 && t_eureka > -51.0
+    let c_eureka = grid_color(p.fill, ei, ej)
+    let exp_eureka = temp_scale_color(t_eureka)
+    assert c_eureka.r == exp_eureka.r && c_eureka.g == exp_eureka.g && c_eureka.b == exp_eureka.b
+    let mean_color = temp_scale_color(p.mean)
+    assert c_eureka.g.to_i64() + 40 < mean_color.g.to_i64()
+    assert c_eureka.b.to_i64() + 40 < mean_color.b.to_i64()
+    // compare against the old IDW-with-20km-epsilon look: still clearly not the mean tint
+    assert t_eureka < p.mean - 25.0
+
+    // Resolute and Iqaluit grid vertices likewise track their nearest station.
+    let ri_f = ((pr.x - TEMP_EXTENT_MINX) / dx + 0.5).floor()
+    let rj_f = ((pr.y - TEMP_EXTENT_MINY) / dy + 0.5).floor()
+    let ri = if ri_f < 0.0 { 0 } else if ri_f > 179.0 { 179 } else { ri_f.to_u64() }
+    let rj = if rj_f < 0.0 { 0 } else if rj_f > 179.0 { 179 } else { rj_f.to_u64() }
+    let t_resolute = blend_temperature(TEMP_EXTENT_MINX + dx * ri.to_f64(), TEMP_EXTENT_MINY + dy * rj.to_f64(), sx, sy, st)
+    assert t_resolute < -34.0 && t_resolute > -36.0
+    let c_resolute = grid_color(p.fill, ri, rj)
+    let exp_resolute = temp_scale_color(t_resolute)
+    assert c_resolute.r == exp_resolute.r && c_resolute.g == exp_resolute.g && c_resolute.b == exp_resolute.b
+
+    let ii_f = ((pi.x - TEMP_EXTENT_MINX) / dx + 0.5).floor()
+    let ij_f = ((pi.y - TEMP_EXTENT_MINY) / dy + 0.5).floor()
+    let ii = if ii_f < 0.0 { 0 } else if ii_f > 179.0 { 179 } else { ii_f.to_u64() }
+    let ij = if ij_f < 0.0 { 0 } else if ij_f > 179.0 { 179 } else { ij_f.to_u64() }
+    let t_iqaluit = blend_temperature(TEMP_EXTENT_MINX + dx * ii.to_f64(), TEMP_EXTENT_MINY + dy * ij.to_f64(), sx, sy, st)
+    assert t_iqaluit < -24.0 && t_iqaluit > -26.0
+    let c_iqaluit = grid_color(p.fill, ii, ij)
+    let exp_iqaluit = temp_scale_color(t_iqaluit)
+    assert c_iqaluit.r == exp_iqaluit.r && c_iqaluit.g == exp_iqaluit.g && c_iqaluit.b == exp_iqaluit.b
+    assert t_iqaluit < p.mean - 5.0
+}
+
+test "civil date helpers and DST conversion (QC Ontario / MB Winnipeg rules)" {
+    // 2026: second Sunday of March = Mar 8, first Sunday of November = Nov 1
+    assert days_from_civil(1970, 1, 1) == 0
+    assert weekday_from_days(0) == 4
+    assert nth_sunday(2026, 3, 2) == 8
+    assert nth_sunday(2026, 11, 1) == 1
+    assert nth_sunday(2027, 3, 2) == 14
+    assert nth_sunday(2027, 11, 1) == 7
+    // QC (UTC-5 / -4): winter and summer
+    let qc_w = local_to_utc(2026, 12, 24, 21, 0, 0, 0)
+    if qc_w is .Some(v) { assert v.0 == "2026-12-25T02:00:00.000Z" } else { assert false }
+    let qc_s = local_to_utc(2026, 7, 15, 12, 0, 0, 0)
+    if qc_s is .Some(v) { assert v.0 == "2026-07-15T16:00:00.000Z" } else { assert false }
+    // QC DST boundaries (local wall clock): 01:00 EST = 06:00Z, 03:00 EDT = 07:00Z
+    let qc_b1 = local_to_utc(2026, 3, 8, 1, 59, 0, 0)
+    if qc_b1 is .Some(v) { assert v.0 == "2026-03-08T06:59:00.000Z" } else { assert false }
+    let qc_b2 = local_to_utc(2026, 3, 8, 3, 0, 0, 0)
+    if qc_b2 is .Some(v) { assert v.0 == "2026-03-08T07:00:00.000Z" } else { assert false }
+    let qc_b3 = local_to_utc(2026, 11, 1, 0, 30, 0, 0)
+    if qc_b3 is .Some(v) { assert v.0 == "2026-11-01T04:30:00.000Z" } else { assert false }
+    let qc_b4 = local_to_utc(2026, 11, 1, 2, 30, 0, 0)
+    if qc_b4 is .Some(v) { assert v.0 == "2026-11-01T07:30:00.000Z" } else { assert false }
+    // MB (UTC-6 / -5)
+    let mb_w = local_to_utc(2026, 12, 25, 21, 0, 0, 1)
+    if mb_w is .Some(v) { assert v.0 == "2026-12-26T03:00:00.000Z" } else { assert false }
+    let mb_s = local_to_utc(2026, 7, 15, 12, 0, 0, 1)
+    if mb_s is .Some(v) { assert v.0 == "2026-07-15T17:00:00.000Z" } else { assert false }
+    // invalid input
+    assert local_to_utc(2026, 13, 1, 0, 0, 0, 0) is .None
+    assert local_to_utc(2026, 1, 1, 24, 0, 0, 0) is .None
+}
+
+const QC_CSV_SAMPLE: str = r#"NO_STATION,NOM_STATION,DATE_RECUEILLIE,TINS,TINS_CS,TMOY,TMOY_CS,EXTRA,LONGITUDE,LATITUDE
+"QC001","Québec (Ville), Centre","2026-12-25T10:00:00",-5.5,1,-6.0,1,x,-71.2,46.8
+"QC001","Québec (Ville), Centre","2026-12-25T12:00:00",-4.0,1,-4.5,1,x,-71.2,46.8
+"QC002","Station TMOY","2026-12-25T11:00:00",,1,-5.0,1,x,-73.5,45.5
+"QC003","No temp","2026-12-25T12:00:00",,1,,1,x,-72.0,46.0
+"QC004","Null later","2026-12-25T09:00:00",-8.0,1,-8.0,1,x,-72.5,47.0
+"QC004","Null later","2026-12-25T13:00:00",,1,,1,x,-72.5,47.0
+"QC005","Baie ""du"" Nord, Site","2026-12-25T12:00:00",-3.0,1,-3.0,1,x,-70.0,48.0
+"QC006","Far away","2026-12-25T12:00:00",-3.0,1,-3.0,1,x,-70.0,10.0
+"# 
+
+const MB_CSV_SAMPLE: str = r#"DATE,TIME,StnNAME,StnID,Lat,Long,URL,AirTemp(Celsius),RH(%)
+12/25/2026,12:00,Alexander,544,49.8134,-100.3721,http://x,-6.0,80
+12/25/2026,14:30,Alexander,544,49.8134,-100.3721,http://x,-5.5,82
+12/25/2026,14:00,Alonsa,253,50.698,-99.068,http://x,,70
+12/25/2026,13:00,Altona,244,49.095,-97.528,http://x,-7.5,77
+07/15/2026,12:00,Brandon,999,49.85,-99.95,http://x,22.0,50
+"#
+
+test "QC CSV parser handles BOM, quotes, TINS/TMOY fallback and latest row" {
+    let lcc = Lcc.new()
+    let bom = std.bytes.to_str([0xEF, 0xBB, 0xBF])?
+    let csv = "${bom}${QC_CSV_SAMPLE}"
+    let stations = parse_qc_csv(csv, lcc)
+    assert stations.len() == 4
+    let by_id: Map<str, TempStation> = Map.new()
+    for s in move stations {
+        let sid = s.id.clone()
+        by_id.insert(sid, s)
+    }
+    let s1_opt = by_id.get_view("QC-QC001")
+    if s1_opt is .Some(s1) {
+        assert s1.name == "Québec (Ville), Centre"
+        assert s1.temp == -4.0
+        assert s1.observed == "2026-12-25T17:00:00.000Z"
+        assert s1.source == "QC"
+        assert s1.obs_ns == std.time.parse_rfc3339("2026-12-25T17:00:00Z")?.ns
+    } else {
+        assert false
+    }
+    let s2_opt = by_id.get_view("QC-QC002")
+    if s2_opt is .Some(s2) {
+        assert s2.temp == -5.0 && s2.observed == "2026-12-25T16:00:00.000Z"
+    } else {
+        assert false
+    }
+    let s4_opt = by_id.get_view("QC-QC004")
+    if s4_opt is .Some(s4) {
+        assert s4.temp == -8.0 && s4.observed == "2026-12-25T14:00:00.000Z"
+    } else {
+        assert false
+    }
+    let s5_opt = by_id.get_view("QC-QC005")
+    if s5_opt is .Some(s5) {
+        assert s5.name == "Baie \"du\" Nord, Site"
+        assert s5.temp == -3.0
+    } else {
+        assert false
+    }
+    assert by_id.get_view("QC-QC003") is .None
+    assert by_id.get_view("QC-QC006") is .None
+}
+
+test "MB CSV parser keeps latest row per station and skips blank temperatures" {
+    let lcc = Lcc.new()
+    let stations = parse_mb_csv(MB_CSV_SAMPLE, lcc)
+    assert stations.len() == 3
+    let by_id: Map<str, TempStation> = Map.new()
+    for s in move stations {
+        let sid = s.id.clone()
+        by_id.insert(sid, s)
+    }
+    let a_opt = by_id.get_view("MB-544")
+    if a_opt is .Some(a) {
+        assert a.name == "Alexander" && a.temp == -5.5
+        assert a.observed == "2026-12-25T20:30:00.000Z"
+        assert a.source == "MB"
+    } else {
+        assert false
+    }
+    let b_opt = by_id.get_view("MB-244")
+    if b_opt is .Some(b) {
+        assert b.temp == -7.5 && b.observed == "2026-12-25T19:00:00.000Z"
+    } else {
+        assert false
+    }
+    let c_opt = by_id.get_view("MB-999")
+    if c_opt is .Some(c) {
+        assert c.temp == 22.0 && c.observed == "2026-07-15T17:00:00.000Z"
+    } else {
+        assert false
+    }
+    assert by_id.get_view("MB-253") is .None
+}
+
+test "provider merge dedupes within 2 km by priority MSC > QC > MB and tracks providers" {
+    // MSC station in Ottawa; QC station ~0.6 km away (dropped), QC station ~200 km away (kept);
+    // MB station ~1 km from the kept QC station (dropped), MB far station kept.
+    let msc: Vec<Vec<u8>> = []
+    msc.push(std.bytes.of_str(r#"{"type":"FeatureCollection","features":[
+      {"type":"Feature","geometry":{"type":"Point","coordinates":[-75.7,45.42,70]},"properties":{"tc_id-value":"OTT","stn_nam-value":"OTTAWA","air_temp":-5.0,"date_tm-value":"2026-12-26T00:00:00.000Z"}}
+    ]}"#))
+    let qc = "NO_STATION,NOM_STATION,DATE_RECUEILLIE,TINS,TINS_CS,TMOY,TMOY_CS,LONGITUDE,LATITUDE\n"
+    qc.push("QC-NEAR,Près d'Ottawa,2026-12-25T19:00:00,-6.0,1,,,-75.705,45.425\n")
+    qc.push("QC-FAR,Québec,2026-12-25T19:00:00,-8.0,1,,,-71.2,46.8\n")
+    let mb = "DATE,TIME,StnNAME,StnID,Lat,Long,AirTemp(Celsius)\n"
+    mb.push("12/25/2026,18:00,Près Québec,900,46.805,-71.205,-9.0\n")
+    mb.push("12/25/2026,18:00,Winnipeg,901,49.9,-97.14,-12.0\n")
+    let inputs = TempInputs { msc_pages: msc, msc_ok: true, qc_csv: qc, qc_ok: true, mb_csv: mb, mb_ok: true }
+    let now_ns = std.time.parse_rfc3339("2026-12-26T01:00:00Z")?.ns
+    let parsed = process_temperature(inputs, now_ns)
+    let dummy = ProcessedTemp { doc: "", fill: [], fill_low: [], fetched_at: "", fetched_at_epoch: 0, count: 0, min: 0.0, max: 0.0, mean: 0.0 }
+    let p = parsed ?? dummy
+    assert p.count == 3 // OTT + QC-FAR + MB-901
+    let bytes = std.bytes.of_str(p.doc)
+    let root = std.json.Cursor.new(bytes)
+    let prov_it = root.field("providers")?
+    let counts: Vec<u64> = []
+    let oks: Vec<bool> = []
+    loop {
+        let nxt = prov_it.next_elem()?
+        if nxt is .Some(pv) {
+            assert u64_or(pv, "count")? == 1
+            if pv.opt_bool("ok")? is .Some(okv) { oks.push(okv) } else { oks.push(false) }
+            counts.push(u64_or(pv, "count")?)
+        } else {
+            break
+        }
+    }
+    assert counts.len() == 3 && counts[0] == 1 && counts[1] == 1 && counts[2] == 1
+    assert oks[0] && oks[1] && oks[2]
+    // station ids and sources: MB-901 -12, QC-FAR -8, OTT -5 (sorted temp desc)
+    let st_it = root.field("stations")?
+    let ids: Vec<str> = []
+    let sources: Vec<str> = []
+    loop {
+        let nxt = st_it.next_elem()?
+        if nxt is .Some(s) {
+            ids.push(str_or(s, "id")?)
+            sources.push(str_or(s, "source")?)
+        } else {
+            break
+        }
+    }
+    assert ids[0] == "OTT" && ids[1] == "QC-QC-FAR" && ids[2] == "MB-901"
+    assert sources[0] == "MSC" && sources[1] == "QC" && sources[2] == "MB"
+    assert p.mean == -8.3 // (-12 - 8 - 5)/3 = -8.333 -> -8.3
+}
+
+test "partial provider failure still succeeds; all providers failing returns none" {
+    let now_ns = std.time.parse_rfc3339("2026-12-26T01:00:00Z")?.ns
+    let qc = "NO_STATION,NOM_STATION,DATE_RECUEILLIE,TINS,TINS_CS,TMOY,TMOY_CS,LONGITUDE,LATITUDE\n"
+    qc.push("QC1,Québec,2026-12-25T19:00:00,-8.0,1,,,-71.2,46.8\n")
+    let inputs = TempInputs { msc_pages: [], msc_ok: false, qc_csv: qc, qc_ok: true, mb_csv: "", mb_ok: false }
+    let parsed = process_temperature(inputs, now_ns)
+    let dummy = ProcessedTemp { doc: "", fill: [], fill_low: [], fetched_at: "", fetched_at_epoch: 0, count: 0, min: 0.0, max: 0.0, mean: 0.0 }
+    let p = parsed ?? dummy
+    assert p.count == 1 && p.min == -8.0 && p.max == -8.0 && p.mean == -8.0
+    let bytes = std.bytes.of_str(p.doc)
+    let root = std.json.Cursor.new(bytes)
+    let prov_it = root.field("providers")?
+    let ok1 = prov_it.next_elem()?
+    if ok1 is .Some(pv) {
+        if pv.opt_bool("ok")? is .Some(b) { assert !b } else { assert false }
+        assert u64_or(pv, "count")? == 0
+    } else {
+        assert false
+    }
+    let ok2 = prov_it.next_elem()?
+    if ok2 is .Some(pv) {
+        if pv.opt_bool("ok")? is .Some(b) { assert b } else { assert false }
+        assert u64_or(pv, "count")? == 1
+    } else {
+        assert false
+    }
+    let ok3 = prov_it.next_elem()?
+    if ok3 is .Some(pv) {
+        if pv.opt_bool("ok")? is .Some(b) { assert !b } else { assert false }
+        assert u64_or(pv, "count")? == 0
+    } else {
+        assert false
+    }
+    // all providers failed / zero stations -> None
+    let none_inputs = TempInputs { msc_pages: [], msc_ok: false, qc_csv: "", qc_ok: true, mb_csv: "", mb_ok: true }
+    assert process_temperature(none_inputs, now_ns) is .None
+}
+
+test "merged MSC + QC + MB stations feed the Voronoi grid (provincial cells denser and accurate)" {
+    let now_ns = std.time.parse_rfc3339("2026-12-26T01:00:00Z")?.ns
+    // 1 MSC station (Ottawa), 1 QC station (Québec +5 °C), 1 MB station (Winnipeg -35 °C)
+    let msc: Vec<Vec<u8>> = []
+    msc.push(std.bytes.of_str(r#"{"type":"FeatureCollection","features":[
+      {"type":"Feature","geometry":{"type":"Point","coordinates":[-75.7,45.42,70]},"properties":{"tc_id-value":"OTT","stn_nam-value":"OTTAWA","air_temp":-5.0,"date_tm-value":"2026-12-26T00:00:00.000Z"}}
+    ]}"#))
+    let qc = "NO_STATION,NOM_STATION,DATE_RECUEILLIE,TINS,TINS_CS,TMOY,TMOY_CS,LONGITUDE,LATITUDE\n"
+    qc.push("QC-S1,Québec,2026-12-25T19:00:00,5.0,1,,,-71.2,46.8\n")
+    let mb = "DATE,TIME,StnNAME,StnID,Lat,Long,AirTemp(Celsius)\n"
+    mb.push("12/25/2026,18:00,Winnipeg,MB1,49.9,-97.14,-35.0\n")
+    let inputs = TempInputs { msc_pages: msc, msc_ok: true, qc_csv: qc, qc_ok: true, mb_csv: mb, mb_ok: true }
+    let parsed = process_temperature(inputs, now_ns)
+    let dummy = ProcessedTemp { doc: "", fill: [], fill_low: [], fetched_at: "", fetched_at_epoch: 0, count: 0, min: 0.0, max: 0.0, mean: 0.0 }
+    let p = parsed ?? dummy
+    assert p.count == 3
+    assert p.min == -35.0 && p.max == 5.0
+    assert p.mean == -11.7 // (-5 + 5 - 35) / 3 = -11.666... -> -11.7
+    assert p.fill.len() == 16 + 12 * 194_400
+    let lcc = Lcc.new()
+    let po = project(lcc, -75.7, 45.42)
+    let pq = project(lcc, -71.2, 46.8)
+    let pw = project(lcc, -97.14, 49.9)
+    let sx: [f64; 3] = [po.x, pq.x, pw.x]
+    let sy: [f64; 3] = [po.y, pq.y, pw.y]
+    let st: [f64; 3] = [-5.0, 5.0, -35.0]
+    let dx = (TEMP_EXTENT_MAXX - TEMP_EXTENT_MINX) / TEMP_GRID_COLS.to_f64()
+    let dy = (TEMP_EXTENT_MAXY - TEMP_EXTENT_MINY) / TEMP_GRID_ROWS.to_f64()
+
+    // QC station grid vertex: blended temperature tracks the QC station (+5 °C), not the mean (-11.7 °C).
+    let qi_f = ((pq.x - TEMP_EXTENT_MINX) / dx + 0.5).floor()
+    let qj_f = ((pq.y - TEMP_EXTENT_MINY) / dy + 0.5).floor()
+    let qi = if qi_f < 0.0 { 0 } else if qi_f > 179.0 { 179 } else { qi_f.to_u64() }
+    let qj = if qj_f < 0.0 { 0 } else if qj_f > 179.0 { 179 } else { qj_f.to_u64() }
+    let qgx = TEMP_EXTENT_MINX + dx * qi.to_f64()
+    let qgy = TEMP_EXTENT_MINY + dy * qj.to_f64()
+    let t_qc = blend_temperature(qgx, qgy, sx, sy, st)
+    assert (t_qc - 5.0).abs() < 0.2
+    let c_qc = grid_color(p.fill, qi, qj)
+    let exp_qc = temp_scale_color(t_qc)
+    assert c_qc.r == exp_qc.r && c_qc.g == exp_qc.g && c_qc.b == exp_qc.b
+    assert t_qc > p.mean + 15.0
+
+    // MB station grid vertex: blended temperature tracks the MB station (-35 °C).
+    let wi_f = ((pw.x - TEMP_EXTENT_MINX) / dx + 0.5).floor()
+    let wj_f = ((pw.y - TEMP_EXTENT_MINY) / dy + 0.5).floor()
+    let wi = if wi_f < 0.0 { 0 } else if wi_f > 179.0 { 179 } else { wi_f.to_u64() }
+    let wj = if wj_f < 0.0 { 0 } else if wj_f > 179.0 { 179 } else { wj_f.to_u64() }
+    let wgx = TEMP_EXTENT_MINX + dx * wi.to_f64()
+    let wgy = TEMP_EXTENT_MINY + dy * wj.to_f64()
+    let t_mb = blend_temperature(wgx, wgy, sx, sy, st)
+    assert (t_mb + 35.0).abs() < 0.2
+    let c_mb = grid_color(p.fill, wi, wj)
+    let exp_mb = temp_scale_color(t_mb)
+    assert c_mb.r == exp_mb.r && c_mb.g == exp_mb.g && c_mb.b == exp_mb.b
+    assert t_mb < p.mean - 15.0
+
+    // Doc carries per-station source tags for the merged stations
+    let bytes = std.bytes.of_str(p.doc)
+    let root = std.json.Cursor.new(bytes)
+    let st_it = root.field("stations")?
+    let sources: Vec<str> = []
+    loop {
+        let nxt = st_it.next_elem()?
+        if nxt is .Some(s) {
+            sources.push(str_or(s, "source")?)
+        } else {
+            break
+        }
+    }
+    assert sources.len() == 3
+    assert sources[0] == "QC" && sources[1] == "MSC" && sources[2] == "MB"
+}
+
+test "coarse fill_low grid is 45x45 SMCG kind 12 with blended vertex colours" {
+    let now_ns = std.time.parse_rfc3339("2026-12-26T01:00:00Z")?.ns
+    let pages: Vec<Vec<u8>> = []
+    pages.push(std.bytes.of_str(SWOB_NORTH))
+    let parsed = process_temperature(msc_only(pages), now_ns)
+    let dummy = ProcessedTemp { doc: "", fill: [], fill_low: [], fetched_at: "", fetched_at_epoch: 0, count: 0, min: 0.0, max: 0.0, mean: 0.0 }
+    let p = parsed ?? dummy
+    let h = parse_smcg_header(p.fill_low) ?? SmcgHeader { version: 0, kind: 0, count: 0 }
+    assert h.version == 1 && h.kind == 12 && h.count == 12_150
+    assert p.fill_low.len() == 16 + 12 * 12_150
+    assert p.fill_low[24 + 3] == 255
+    let lcc = Lcc.new()
+    let pe = project(lcc, -85.9, 79.99)
+    let pr = project(lcc, -94.97, 74.72)
+    let pi = project(lcc, -68.52, 63.75)
+    let py = project(lcc, -114.37, 62.47)
+    let pt = project(lcc, -79.38, 43.65)
+    let pv = project(lcc, -123.12, 49.28)
+    let sx: [f64; 6] = [pe.x, pr.x, pi.x, py.x, pt.x, pv.x]
+    let sy: [f64; 6] = [pe.y, pr.y, pi.y, py.y, pt.y, pv.y]
+    let st: [f64; 6] = [-50.0, -35.0, -25.0, -10.0, 12.0, 9.0]
+    let dx = (TEMP_EXTENT_MAXX - TEMP_EXTENT_MINX) / TEMP_LOW_COLS.to_f64()
+    let dy = (TEMP_EXTENT_MAXY - TEMP_EXTENT_MINY) / TEMP_LOW_ROWS.to_f64()
+    // Corners and interior coarse vertices match temp_scale_color(blend).
+    let is: [u64; 4] = [0, 22, 44, 10]
+    let js: [u64; 4] = [0, 35, 44, 20]
+    for k in 0..4 {
+        let i = is[k]
+        let j = js[k]
+        let x = TEMP_EXTENT_MINX + dx * i.to_f64()
+        let y = TEMP_EXTENT_MINY + dy * j.to_f64()
+        let t = blend_temperature(x, y, sx, sy, st)
+        let exp = temp_scale_color(t)
+        let off = 16 + ((j * TEMP_LOW_COLS + i) * 6) * 12
+        assert p.fill_low[off + 8] == exp.r && p.fill_low[off + 9] == exp.g && p.fill_low[off + 10] == exp.b
+    }
+}
+
+test "temperature summary, stations view and stale flag split" {
+    let now_ns = std.time.parse_rfc3339("2026-12-26T01:00:00Z")?.ns
+    let pages: Vec<Vec<u8>> = []
+    pages.push(std.bytes.of_str(SWOB_NORTH))
+    let parsed = process_temperature(msc_only(pages), now_ns)
+    let dummy = ProcessedTemp { doc: "", fill: [], fill_low: [], fetched_at: "", fetched_at_epoch: 0, count: 0, min: 0.0, max: 0.0, mean: 0.0 }
+    let p = parsed ?? dummy
+    let cache = parse_temperature_doc(p.doc)? ?? TemperatureCache.empty()
+    assert cache.loaded && cache.count == 6
+    // Summary doc: all top-level fields except stations, plus links/low dims.
+    let sbytes = std.bytes.of_str(cache.summary_fresh)
+    let root = std.json.Cursor.new(sbytes)
+    assert root.get_field("stations")? is .None
+    assert str_or(root, "stations_url")? == "/api/temperature/stations"
+    assert str_or(root, "fill_low_url")? == "/api/temperature/geometry/fill-low"
+    assert str_or(root, "source")? == TEMP_SOURCE
+    assert str_or(root, "unit")? == "°C"
+    assert u64_or(root, "count")? == 6
+    assert u64_or(root, "fetched_at_epoch")? == p.fetched_at_epoch
+    let grid_c = root.field("grid")?
+    assert u64_or(grid_c, "cols")? == 180 && u64_or(grid_c, "rows")? == 180
+    assert u64_or(grid_c, "low_cols")? == 45 && u64_or(grid_c, "low_rows")? == 45
+    assert grid_c.get_field("bbox")? is .Some(_)
+    assert root.get_field("providers")? is .Some(_)
+    assert root.get_field("scale")? is .Some(_)
+    if root.opt_bool("stale")? is .Some(st) { assert !st } else { assert false }
+    // Stale variant differs only in the stale flag.
+    let stroot = std.json.Cursor.new(std.bytes.of_str(cache.summary_stale))
+    if stroot.opt_bool("stale")? is .Some(st) { assert st } else { assert false }
+    // Stations doc: count, providers, stations (sorted temp desc).
+    let stbytes = std.bytes.of_str(cache.stations_doc)
+    let stroot = std.json.Cursor.new(stbytes)
+    assert u64_or(stroot, "count")? == 6
+    assert stroot.get_field("providers")? is .Some(_)
+    let st_it = stroot.field("stations")?
+    let seen: u64 = 0
+    let prev = 0.0
+    loop {
+        let nxt = st_it.next_elem()?
+        if nxt is .Some(s) {
+            let tv_opt = s.opt_f64("temp")?
+            if tv_opt is .Some(tv) {
+                if seen > 0 { assert tv <= prev }
+                prev = tv
+            }
+            assert str_or(s, "source")? == "MSC"
+            assert s.get_field("id")? is .Some(_)
+            assert s.get_field("observed")? is .Some(_)
+            assert s.get_field("x")? is .Some(_) && s.get_field("y")? is .Some(_)
+            seen += 1
+        } else {
+            break
+        }
+    }
+    assert seen == 6
+    // Stale semantics: TTL boundary at 300 s; summary_for picks the stale variant.
+    assert !temperature_is_stale(cache, p.fetched_at_epoch + 300)
+    assert temperature_is_stale(cache, p.fetched_at_epoch + 301)
+    let fresh_served = temperature_summary_for(cache, p.fetched_at_epoch + 300)
+    let stale_served = temperature_summary_for(cache, p.fetched_at_epoch + 301)
+    assert fresh_served.contains("\"stale\":false")
+    assert stale_served.contains("\"stale\":true")
+    assert !stale_served.contains("\"stations\":")
+}
+
+test "temperature failure views mark summaries and stations stale with error/notices" {
+    let doc = r#"{"fetched_at":"2026-12-25T10:00:00Z","fetched_at_epoch":123,"count":2,"mean":1.5,"stale":false,"grid":{"cols":1,"rows":1},"providers":[],"stations":[{"id":"s1"}]}"#
+    let views = temperature_failure_views(doc, "temperature refresh failed: no station data from providers")
+    if views is .Some(pair) {
+        for txt in [pair.0, pair.1] {
+            let root = std.json.Cursor.new(std.bytes.of_str(txt))
+            if root.opt_bool("stale")? is .Some(v) { assert v } else { assert false }
+            assert str_or(root, "error")? == "temperature refresh failed: no station data from providers"
+            assert root.get_field("notices")? is .Some(_)
+            assert u64_or(root, "count")? == 2
+            assert root.get_field("stations")? is .None
+        }
+    } else { assert false }
+    let st = temperature_stations_mark_failure(doc, "temperature refresh failed: no station data from providers")
+    let sroot = std.json.Cursor.new(std.bytes.of_str(st))
+    if sroot.opt_bool("stale")? is .Some(v) { assert v } else { assert false }
+    assert str_or(sroot, "error")? == "temperature refresh failed: no station data from providers"
+    let st_it = sroot.field("stations")?
+    let s0 = st_it.index(0)?
+    assert str_or(s0, "id")? == "s1"
+    let cache = TemperatureCache.empty()
+    let out = temperature_fail(mut cache, "boom", 99)
+    if out is .Failed { message } { assert message == "boom" } else { assert false }
+    assert cache.refresh_failed && cache.last_error == "boom" && cache.last_failure_epoch == 99
+}

@@ -1,0 +1,560 @@
+namespace backend
+
+// Background worker roles (separate processes from the HTTP server):
+//  - SMC_ROLE=worker  : transit artifact renderer (static GTFS + live snapshots)
+//  - SMC_ROLE=refresh : weather alerts + temperature refresh and ready artifacts
+
+const WORKER_TMP: str = "data/transit/tmp"
+
+fn worker_read_server_pid() -> Option<u64> needs { std.sys.Env, std.sys.Fs } {
+    let env_opt = std.sys.Env.var_non_empty("SMC_SERVER_PID")
+    if env_opt is .Some(s) {
+        let v: Option<u64> = try { .Some(std.num.parse_u64(s.trim())?) } catch { std.Malformed { .. } => .None, std.Overflow {} => .None }
+        if v is .Some(x) { return .Some(x) }
+    }
+    let txt_opt = tr_read_text_opt("${WORKER_TMP}/server.pid")
+    if txt_opt is .None { return .None }
+    let t: str = (txt_opt ?? "").trim().clone()
+    let v: Option<u64> = try { .Some(std.num.parse_u64(t)?) } catch { std.Malformed { .. } => .None, std.Overflow {} => .None }
+    v
+}
+
+fn worker_proc_alive(pid: u64) -> bool needs { std.sys.Fs } {
+    if pid == 0 { return false }
+    tr_file_exists("/proc/${pid}")
+}
+
+fn worker_read_pid_json(path: str) -> Option<(u64, u64)> needs { std.sys.Fs } {
+    let txt_opt = tr_read_text_opt(path)
+    if txt_opt is .None { return .None }
+    let parsed: Option<(u64, u64)> = try {
+        let root = std.json.Cursor.new(std.bytes.of_str(txt_opt ?? ""))
+        let p = root.opt_u64("pid")? ?? 0
+        let s = root.opt_u64("server_pid")? ?? 0
+        if p > 0 { .Some((p, s)) } else { .None }
+    } catch {
+        std.json.Bad { .. } => .None
+    }
+    parsed
+}
+
+fn worker_claim_role(role: str, server_pid: u64) -> bool needs { std.sys.Fs, std.sys.Process } {
+    tr_fs_dir(WORKER_TMP)
+    let pid_path = "${WORKER_TMP}/worker-${role}.pid"
+    let existing = worker_read_pid_json(pid_path)
+    if existing is .Some(pair) {
+        let old_pid = pair.0
+        let old_server = pair.1
+        if old_server == server_pid && worker_proc_alive(old_pid) {
+            return false
+        }
+        if worker_proc_alive(old_pid) {
+            let _ = try { std.sys.Process.kill(old_pid, 9)?; true } catch { err => { let _ = err; false } }
+        }
+        tr_fs_remove(pid_path)
+    }
+    let me = std.sys.Process.pid().to_u64()
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_u64("pid", me)
+    w.field_u64("server_pid", server_pid)
+    w.end_object()
+    tr_fs_write(pid_path, std.bytes.of_str(w.finish()))
+}
+
+fn worker_release_role(role: str) needs { std.sys.Fs, std.sys.Process } {
+    let pid_path = "${WORKER_TMP}/worker-${role}.pid"
+    let me = std.sys.Process.pid().to_u64()
+    let existing = worker_read_pid_json(pid_path)
+    if existing is .Some(pair) {
+        if pair.0 == me { tr_fs_remove(pid_path) }
+    }
+}
+
+fn worker_heartbeat(role: str, server_pid: u64) needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    tr_fs_dir(WORKER_TMP)
+    let now = tr_now_epoch()
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("role", role)
+    w.field_u64("pid", std.sys.Process.pid().to_u64())
+    w.field_u64("server_pid", server_pid)
+    w.field_u64("ts", now)
+    w.field_bool("ok", true)
+    w.field_str("last_error", "")
+    w.field_u64("last_failure_epoch", 0)
+    w.field_bool("stale", false)
+    w.end_object()
+    let _ = tr_fs_write("${WORKER_TMP}/heartbeat-${role}.json", std.bytes.of_str(w.finish()))
+}
+
+fn worker_heartbeat_refresh(server_pid: u64, weather: WeatherCache, temperature: TemperatureCache) needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    tr_fs_dir(WORKER_TMP)
+    let now = tr_now_epoch()
+    let w_stale = weather.refresh_failed
+    let t_stale = temperature.refresh_failed
+    let last_failure_epoch = if weather.last_failure_epoch > temperature.last_failure_epoch { weather.last_failure_epoch } else { temperature.last_failure_epoch }
+    let last_error = if weather.last_failure_epoch >= temperature.last_failure_epoch && !weather.last_error.is_empty() {
+        weather.last_error.clone()
+    } else if !temperature.last_error.is_empty() {
+        temperature.last_error.clone()
+    } else if !weather.last_error.is_empty() {
+        weather.last_error.clone()
+    } else {
+        "".clone()
+    }
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("role", "refresh")
+    w.field_u64("pid", std.sys.Process.pid().to_u64())
+    w.field_u64("server_pid", server_pid)
+    w.field_u64("ts", now)
+    w.field_bool("ok", true)
+    w.field_str("last_error", last_error)
+    w.field_u64("last_failure_epoch", last_failure_epoch)
+    w.field_bool("stale", w_stale || t_stale)
+    w.key("weather")
+    w.begin_object()
+    w.field_str("last_error", weather.last_error.clone())
+    w.field_u64("last_failure_epoch", weather.last_failure_epoch)
+    w.field_u64("last_attempt_epoch", weather.last_attempt_epoch)
+    w.field_bool("stale", w_stale)
+    w.end_object()
+    w.key("temperature")
+    w.begin_object()
+    w.field_str("last_error", temperature.last_error.clone())
+    w.field_u64("last_failure_epoch", temperature.last_failure_epoch)
+    w.field_u64("last_attempt_epoch", temperature.last_attempt_epoch)
+    w.field_bool("stale", t_stale)
+    w.end_object()
+    w.end_object()
+    let _ = tr_fs_write("${WORKER_TMP}/heartbeat-refresh.json", std.bytes.of_str(w.finish()))
+}
+
+fn worker_compress_files(paths: Vec<str>) -> bool needs { std.sys.Process } {
+    worker_compress_files_q(paths, 11)
+}
+
+fn worker_compress_files_q(paths: Vec<str>, quality: u64) -> bool needs { std.sys.Process } {
+    if paths.len() == 0 { return true }
+    let cmd = std.sys.command("node")
+    std.sys.arg(mut cmd, "scripts/compress_files.mjs")
+    std.sys.arg(mut cmd, "--quality=${quality}")
+    for i in 0..paths.len() { std.sys.arg(mut cmd, paths[i]) }
+    std.sys.timeout(mut cmd, 60_000_000_000)
+    let out_opt: Option<std.sys.Output> = try {
+        .Some(std.sys.Process.run_status(cmd)?)
+    } catch {
+        std.sys.IoError { .. } => .None
+    }
+    if out_opt is .None { return false }
+    let out = out_opt ?? std.sys.Output { status: .Unknown, stdout: "", stderr: "", timed_out: false, elapsed_ms: 0 }
+    let ok = false
+    match out.status {
+        .Code { code } => { if code == 0 { ok = true } },
+        _ => (),
+    }
+    ok
+}
+
+// ------------------------------------------------------------ transit worker
+
+pub fn transit_worker_main() -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Process, std.sys.Env } {
+    let spid_opt = worker_read_server_pid()
+    if spid_opt is .None { return 1 }
+    let server_pid = spid_opt ?? 0
+    if !worker_proc_alive(server_pid) { return 0 }
+    if !worker_claim_role("transit", server_pid) { return 0 }
+    worker_heartbeat("transit", server_pid)
+    let state0 = transit_state_with_keys("", "", "")
+    let state = transit_state_enable_env_keys(state0)
+    let w = tr_ready_worker_new(move state)
+    w.server_pid = server_pid
+    let _ = tr_ready_worker_init(mut w)
+    loop {
+        if !worker_proc_alive(server_pid) { break }
+        worker_heartbeat("transit", server_pid)
+        tr_ready_worker_process(mut w)
+        std.time.sleep(std.time.Duration { ns: 150_000_000 })
+    }
+    worker_release_role("transit")
+    0
+}
+
+// ------------------------------------------------------------ weather/temperature refresh worker
+
+pub struct WorkerReadyMeta {
+    pub exists: bool
+    pub generation: u64
+    pub dir: str
+    pub ready: bool
+    pub stale: bool
+    pub last_error: str
+    pub last_attempt_epoch: u64
+    pub last_failure_epoch: u64
+}
+
+fn worker_ready_meta_none() -> WorkerReadyMeta {
+    WorkerReadyMeta {
+        exists: false,
+        generation: 0,
+        dir: "",
+        ready: false,
+        stale: false,
+        last_error: "",
+        last_attempt_epoch: 0,
+        last_failure_epoch: 0,
+    }
+}
+
+fn worker_read_ready_meta(path: str) -> WorkerReadyMeta needs { std.sys.Fs } {
+    let txt_opt = tr_read_text_opt(path)
+    if txt_opt is .None { return worker_ready_meta_none() }
+    let parsed: Option<WorkerReadyMeta> = try {
+        let root = std.json.Cursor.new(std.bytes.of_str(txt_opt ?? ""))
+        let gen = root.opt_u64("generation")? ?? 0
+        let dir = root.opt_str("dir")? ?? ""
+        let r_opt = root.opt_bool("ready")?
+        let ready = if r_opt is .Some(v) { v } else { false }
+        let s_opt = root.opt_bool("stale")?
+        let stale = if s_opt is .Some(v) { v } else { false }
+        let err = root.opt_str("last_error")? ?? ""
+        let att = root.opt_u64("last_attempt_epoch")? ?? 0
+        let fail = root.opt_u64("last_failure_epoch")? ?? 0
+        .Some(WorkerReadyMeta {
+            exists: true,
+            generation: gen,
+            dir,
+            ready,
+            stale,
+            last_error: err,
+            last_attempt_epoch: att,
+            last_failure_epoch: fail,
+        })
+    } catch {
+        std.json.Bad { .. } => .None
+    }
+    if parsed is .Some(p) { p } else { worker_ready_meta_none() }
+}
+
+fn worker_cleanup_generation_dirs(root: str, current_gen: u64) needs { std.sys.Fs, std.sys.Clock } {
+    let entries_opt: Option<Vec<std.sys.DirEntry>> = try {
+        .Some(std.sys.Fs.list(root)?)
+    } catch {
+        std.sys.IoError { .. } => .None
+    }
+    if entries_opt is .None { return }
+    let entries = entries_opt ?? []
+    let gens: Vec<(u64, str)> = []
+    for i in 0..entries.len() {
+        let name = entries[i].name.clone()
+        if entries[i].kind != std.sys.FileKind.Dir || !name.starts_with("g") { continue }
+        let suffix = name[1..].clone()
+        let parsed: Option<u64> = try {
+            .Some(std.num.parse_u64(suffix)?)
+        } catch {
+            std.Malformed { .. } => .None,
+            std.Overflow {} => .None
+        }
+        if parsed is .Some(g) { gens.push((g, name)) }
+    }
+    gens.sort_by { a, b => if a.0 > b.0 { .Less } else if a.0 < b.0 { .Greater } else { .Equal } }
+    let now_ns = std.sys.Clock.wall().ns
+    let grace_ns: i64 = (SMC_READY_GENERATION_GRACE_SECONDS * 1_000_000_000).to_i64()
+    for i in 0..gens.len() {
+        let g = gens[i].0
+        if g == current_gen { continue }
+        if i < 4 { continue }
+        let path = "${root}/${gens[i].1}"
+        let st_opt: Option<std.sys.Stat> = try {
+            .Some(std.sys.Fs.stat(path.clone())?)
+        } catch {
+            std.sys.IoError { .. } => .None
+        }
+        let mut_old = false
+        if st_opt is .Some(st) {
+            let mt = st.modified.ns
+            if now_ns > mt && now_ns - mt > grace_ns { mut_old = true }
+        }
+        if mut_old { tr_fs_remove_tree(path) }
+    }
+}
+fn worker_weather_refresh_files() needs { std.sys.Process } {
+    let paths: Vec<str> = ["data/weather/fill.bin".clone(), "data/weather/borders.bin".clone()]
+    let _ = worker_compress_files_q(paths, 5)
+}
+
+fn worker_weather_cache_siblings_fresh() -> bool needs { std.sys.Fs } {
+    sibling_fresh("data/weather/fill.bin", "data/weather/fill.bin.br") &&
+        sibling_fresh("data/weather/fill.bin", "data/weather/fill.bin.gz") &&
+        sibling_fresh("data/weather/borders.bin", "data/weather/borders.bin.br") &&
+        sibling_fresh("data/weather/borders.bin", "data/weather/borders.bin.gz")
+}
+
+fn worker_publish_weather(cache: WeatherCache, gen: u64, server_pid: u64) -> bool needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    if smc_abort_requested(server_pid) { return false }
+    let dir = "data/ready/weather"
+    let out_dir = tr_ready_generation_dir(dir, gen)
+    tr_fs_dir(dir)
+    tr_fs_remove_tree(out_dir.clone())
+    tr_fs_dir(out_dir.clone())
+    tr_fs_dir("${out_dir}/alerts")
+    let summary_raw = if cache.refresh_failed {
+        weather_doc_mark_failure(cache.summary_doc.clone(), cache.last_error.clone())
+    } else {
+        cache.summary_doc.clone()
+    }
+    let br_paths: Vec<str> = []
+    let _ = tr_fs_write("${out_dir}/alerts.json", std.bytes.of_str(summary_raw))
+    br_paths.push("${out_dir}/alerts.json")
+    for i in 0..cache.details.len() {
+        let d = cache.details[i]
+        let hash = tr_hash_hex(d.id.clone())
+        let body = if cache.refresh_failed {
+            weather_doc_mark_failure(d.json.clone(), cache.last_error.clone())
+        } else {
+            d.json.clone()
+        }
+        let _ = tr_fs_write("${out_dir}/alerts/${hash}.json", std.bytes.of_str(body))
+        br_paths.push("${out_dir}/alerts/${hash}.json")
+    }
+    let _ = tr_fs_write("${out_dir}/fill.bin", cache.fill.clone())
+    let _ = tr_fs_write("${out_dir}/borders.bin", cache.borders.clone())
+    br_paths.push("${out_dir}/fill.bin")
+    br_paths.push("${out_dir}/borders.bin")
+    if smc_abort_requested(server_pid) { return false }
+    let compressed = worker_compress_files_q(br_paths.clone(), 5)
+    if smc_abort_requested(server_pid) { return false }
+    if !compressed { return false }
+    for i in 0..br_paths.len() {
+        let p = br_paths[i].clone()
+        if !tr_fs_file_nonempty("${p}.br") || !tr_fs_file_nonempty("${p}.gz") { return false }
+    }
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_u64("generation", gen)
+    w.field_str("dir", "g${gen}")
+    w.field_bool("ready", cache.loaded)
+    w.field_u64("total", cache.total)
+    w.field_str("fetched_at", cache.fetched_at.clone())
+    w.field_u64("fetched_at_epoch", cache.fetched_at_epoch)
+    w.field_u64("last_attempt_epoch", cache.last_attempt_epoch)
+    w.field_str("last_error", cache.last_error.clone())
+    w.field_u64("last_failure_epoch", cache.last_failure_epoch)
+    w.field_bool("stale", cache.refresh_failed)
+    w.end_object()
+    let wrote = tr_fs_write("${dir}/current.json", std.bytes.of_str(w.finish()))
+    if !wrote { return false }
+    worker_cleanup_generation_dirs(dir, gen)
+    true
+}
+
+fn worker_temp_fill_siblings_fresh() -> bool needs { std.sys.Fs } {
+    sibling_fresh("data/temperature/fill.bin", "data/temperature/fill.bin.br") &&
+        sibling_fresh("data/temperature/fill.bin", "data/temperature/fill.bin.gz") &&
+        sibling_fresh("data/temperature/fill_low.bin", "data/temperature/fill_low.bin.br") &&
+        sibling_fresh("data/temperature/fill_low.bin", "data/temperature/fill_low.bin.gz")
+}
+
+fn worker_ensure_temp_fill_siblings() needs { std.sys.Process } {
+    let paths: Vec<str> = ["data/temperature/fill.bin".clone(), "data/temperature/fill_low.bin".clone()]
+    let _ = worker_compress_files_q(paths, 5)
+}
+
+fn worker_publish_temperature(cache: TemperatureCache, gen: u64, server_pid: u64) -> bool needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    if smc_abort_requested(server_pid) { return false }
+    let dir = "data/ready/temperature"
+    let out_dir = tr_ready_generation_dir(dir, gen)
+    tr_fs_dir(dir)
+    tr_fs_remove_tree(out_dir.clone())
+    tr_fs_dir(out_dir.clone())
+    let fresh: str = cache.summary_fresh.clone()
+    let stale: str = cache.summary_stale.clone()
+    let stations: str = cache.stations_doc.clone()
+    if cache.refresh_failed {
+        let fv = temperature_failure_views(cache.doc.clone(), cache.last_error.clone())
+        if fv is .Some(pair) {
+            fresh = pair.0
+            stale = pair.1
+        }
+        stations = temperature_stations_mark_failure(cache.stations_doc.clone(), cache.last_error.clone())
+    }
+    let json_paths: Vec<str> = []
+    let _ = tr_fs_write("${out_dir}/summary-fresh.json", std.bytes.of_str(fresh))
+    json_paths.push("${out_dir}/summary-fresh.json")
+    let _ = tr_fs_write("${out_dir}/summary-stale.json", std.bytes.of_str(stale))
+    json_paths.push("${out_dir}/summary-stale.json")
+    let _ = tr_fs_write("${out_dir}/stations.json", std.bytes.of_str(stations))
+    json_paths.push("${out_dir}/stations.json")
+    if !worker_temp_fill_siblings_fresh() {
+        if smc_abort_requested(server_pid) { return false }
+        worker_ensure_temp_fill_siblings()
+    }
+    // Reuse the freshly compressed cache geometry via hardlinks (immutable once
+    // written atomically above; next refresh replaces cache inodes, not links).
+    let mut_fills_linked = true
+    for name in ["fill.bin", "fill.bin.br", "fill.bin.gz", "fill_low.bin", "fill_low.bin.br", "fill_low.bin.gz"] {
+        if !tr_file_exists("data/temperature/${name}") {
+            mut_fills_linked = false
+        } else if !tr_fs_link_or_copy("data/temperature/${name}", "${out_dir}/${name}") {
+            mut_fills_linked = false
+        }
+    }
+    let mut_ok = true
+    if mut_fills_linked {
+        if smc_abort_requested(server_pid) { return false }
+        if !worker_compress_files_q(json_paths.clone(), 5) { mut_ok = false }
+    } else {
+        let _ = tr_fs_write("${out_dir}/fill.bin", cache.fill.clone())
+        let _ = tr_fs_write("${out_dir}/fill_low.bin", cache.fill_low.clone())
+        json_paths.push("${out_dir}/fill.bin")
+        json_paths.push("${out_dir}/fill_low.bin")
+        if smc_abort_requested(server_pid) { return false }
+        if !worker_compress_files_q(json_paths.clone(), 5) { mut_ok = false }
+    }
+    if smc_abort_requested(server_pid) { return false }
+    if !mut_ok { return false }
+    for i in 0..json_paths.len() {
+        let p = json_paths[i].clone()
+        if !tr_fs_file_nonempty("${p}.br") || !tr_fs_file_nonempty("${p}.gz") { return false }
+    }
+    for name in ["fill.bin", "fill.bin.br", "fill.bin.gz", "fill_low.bin", "fill_low.bin.br", "fill_low.bin.gz"] {
+        if !tr_fs_file_nonempty("${out_dir}/${name}") { return false }
+    }
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_u64("generation", gen)
+    w.field_str("dir", "g${gen}")
+    w.field_bool("ready", cache.loaded)
+    w.field_str("fetched_at", cache.fetched_at.clone())
+    w.field_u64("fetched_at_epoch", cache.fetched_at_epoch)
+    w.field_u64("count", cache.count)
+    w.field_f64("mean", cache.mean)
+    w.field_u64("last_attempt_epoch", cache.last_attempt_epoch)
+    w.field_str("last_error", cache.last_error.clone())
+    w.field_u64("last_failure_epoch", cache.last_failure_epoch)
+    w.field_bool("stale", cache.refresh_failed)
+    w.end_object()
+    let wrote = tr_fs_write("${dir}/current.json", std.bytes.of_str(w.finish()))
+    if !wrote { return false }
+    worker_cleanup_generation_dirs(dir, gen)
+    true
+}
+
+pub fn refresh_worker_main() -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Process, std.sys.Env, http.Client } {
+    let spid_opt = worker_read_server_pid()
+    if spid_opt is .None { return 1 }
+    let server_pid = spid_opt ?? 0
+    if !worker_proc_alive(server_pid) { return 0 }
+    if !worker_claim_role("refresh", server_pid) { return 0 }
+    let weather_cache = load_cache_from_disk()
+    let temperature_cache = load_temperature_cache()
+    worker_heartbeat_refresh(server_pid, weather_cache, temperature_cache)
+    let wm = worker_read_ready_meta("data/ready/weather/current.json")
+    let tm = worker_read_ready_meta("data/ready/temperature/current.json")
+    weather_cache.last_error = wm.last_error.clone()
+    weather_cache.last_failure_epoch = wm.last_failure_epoch
+    weather_cache.refresh_failed = wm.exists && wm.stale
+    if wm.last_attempt_epoch > weather_cache.last_attempt_epoch {
+        weather_cache.last_attempt_epoch = wm.last_attempt_epoch
+    }
+    temperature_cache.last_error = tm.last_error.clone()
+    temperature_cache.last_failure_epoch = tm.last_failure_epoch
+    temperature_cache.refresh_failed = tm.exists && tm.stale
+    if tm.last_attempt_epoch > temperature_cache.last_attempt_epoch {
+        temperature_cache.last_attempt_epoch = tm.last_attempt_epoch
+    }
+    let weather_gen: u64 = wm.generation
+    let temperature_gen: u64 = tm.generation
+    // Publish an initial versioned generation only when the ready pointer is
+    // missing/legacy/incomplete (or on first build); restarting keeps serving
+    // the existing published generation immediately.
+    let w_ready_ok = wm.exists && !wm.dir.is_empty() && wm.ready && tr_file_exists("data/ready/weather/${wm.dir}/alerts.json")
+    if weather_cache.loaded && !w_ready_ok {
+        if !worker_weather_cache_siblings_fresh() { worker_weather_refresh_files() }
+        weather_gen = smc_next_generation(weather_gen)
+        let _ = worker_publish_weather(weather_cache, weather_gen, server_pid)
+    }
+    let t_ready_ok = tm.exists && !tm.dir.is_empty() && tm.ready && tr_file_exists("data/ready/temperature/${tm.dir}/summary-fresh.json")
+    if temperature_cache.loaded && !t_ready_ok {
+        if !worker_temp_fill_siblings_fresh() { worker_ensure_temp_fill_siblings() }
+        temperature_gen = smc_next_generation(temperature_gen)
+        let _ = worker_publish_temperature(temperature_cache, temperature_gen, server_pid)
+    }
+    worker_heartbeat_refresh(server_pid, weather_cache, temperature_cache)
+    let now0 = tr_now_epoch()
+    let due_weather: u64 = if weather_cache.refresh_failed {
+        let r = weather_cache.last_attempt_epoch + 30
+        if r < now0 { now0 } else { r }
+    } else if weather_cache.loaded {
+        weather_cache.fetched_at_epoch + WEATHER_TTL_SECONDS
+    } else {
+        0
+    }
+    let due_temperature: u64 = if temperature_cache.refresh_failed {
+        let r = temperature_cache.last_attempt_epoch + 30
+        if r < now0 { now0 } else { r }
+    } else if temperature_cache.loaded {
+        temperature_cache.fetched_at_epoch + TEMP_TTL_SECONDS
+    } else {
+        0
+    }
+    loop {
+        if !worker_proc_alive(server_pid) { break }
+        let now = tr_now_epoch()
+        if tr_file_exists("${TR_REFRESH_DIR}/weather.json") {
+            tr_fs_remove("${TR_REFRESH_DIR}/weather.json")
+            due_weather = 0
+        }
+        if tr_file_exists("${TR_REFRESH_DIR}/temperature.json") {
+            tr_fs_remove("${TR_REFRESH_DIR}/temperature.json")
+            due_temperature = 0
+        }
+        worker_heartbeat_refresh(server_pid, weather_cache, temperature_cache)
+        if now >= due_weather {
+            due_weather = now + WEATHER_TTL_SECONDS
+            let out = refresh_weather(mut weather_cache, server_pid)
+            if out is .Aborted { break }
+            let ok = out is .Ok
+            if ok {
+                tr_fs_remove("${TR_REFRESH_DIR}/weather.json")
+                if smc_abort_requested(server_pid) { break }
+                if !worker_weather_cache_siblings_fresh() { worker_weather_refresh_files() }
+                if smc_abort_requested(server_pid) { break }
+            } else {
+                due_weather = now + 30
+            }
+            weather_gen = smc_next_generation(weather_gen)
+            let pub_ok = worker_publish_weather(weather_cache, weather_gen, server_pid)
+            if !pub_ok {
+                if smc_abort_requested(server_pid) { break }
+                if ok { due_weather = now + 5 }
+            }
+            worker_heartbeat_refresh(server_pid, weather_cache, temperature_cache)
+        }
+        if smc_abort_requested(server_pid) { break }
+        let now2 = tr_now_epoch()
+        if now2 >= due_temperature {
+            due_temperature = now2 + TEMP_TTL_SECONDS
+            let out = refresh_temperature(mut temperature_cache, server_pid)
+            if out is .Aborted { break }
+            let ok = out is .Ok
+            if ok {
+                tr_fs_remove("${TR_REFRESH_DIR}/temperature.json")
+            } else {
+                due_temperature = now2 + 30
+            }
+            temperature_gen = smc_next_generation(temperature_gen)
+            let pub_ok = worker_publish_temperature(temperature_cache, temperature_gen, server_pid)
+            if !pub_ok {
+                if smc_abort_requested(server_pid) { break }
+                if ok { due_temperature = now2 + 5 }
+            }
+            worker_heartbeat_refresh(server_pid, weather_cache, temperature_cache)
+        }
+        if smc_abort_requested(server_pid) { break }
+        std.time.sleep(std.time.Duration { ns: 150_000_000 })
+    }
+    worker_release_role("refresh")
+    0
+}

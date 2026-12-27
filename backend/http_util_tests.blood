@@ -1,0 +1,335 @@
+namespace backend
+
+test "find_header_end locates CRLFCRLF" {
+    let data: Vec<u8> = b"GET / HTTP/1.1\r\nHost: x\r\n\r\nbody"
+    assert find_header_end(data) == 23
+    let partial: Vec<u8> = b"GET / HTTP/1.1\r\nHost: x\r\n"
+    assert find_header_end(partial) == partial.len()
+}
+
+test "request lines parse into method, target and version" {
+    let ok = parse_request_line("GET /api/status?x=1 HTTP/1.1")
+    if ok is .Some(parsed) {
+        assert parsed.0 == "GET"
+        assert parsed.1 == "/api/status?x=1"
+        assert parsed.2 == "HTTP/1.1"
+    } else {
+        assert false
+    }
+    assert parse_request_line("GET /") is .None
+    assert parse_request_line("GET / HTTP/1.1 extra") is .None
+    assert parse_request_line("") is .None
+    assert parse_request_line("GET / FTP/1.1") is .None
+}
+
+test "split_target separates path and query" {
+    let a = split_target("/api/pick?x=1&y=2")
+    assert a.0 == "/api/pick"
+    assert a.1 == "x=1&y=2"
+    let b = split_target("/api/status")
+    assert b.0 == "/api/status"
+    assert b.1 == ""
+    let c = split_target("/api/weather/alerts?refresh=1")
+    assert c.0 == "/api/weather/alerts"
+    assert c.1 == "refresh=1"
+}
+
+test "percent decoding handles escapes, plus and malformed input" {
+    assert (percent_decode("a%20b", false) ?? "") == "a b"
+    assert (percent_decode("a+b", true) ?? "") == "a b"
+    assert (percent_decode("a+b", false) ?? "") == "a+b"
+    assert (percent_decode("%2e%2e", false) ?? "") == ".."
+    assert (percent_decode("%C3%A9", false) ?? "") == "é"
+    assert percent_decode("%zz", false) is .None
+    assert percent_decode("%2", false) is .None
+    assert percent_decode("100%", false) is .None
+}
+
+test "query parameters are extracted in order" {
+    let q = "x=886138&y=-2442240&refresh=1"
+    assert (query_param(q, "x") ?? "") == "886138"
+    assert (query_param(q, "y") ?? "") == "-2442240"
+    assert query_is(q, "refresh", "1")
+    assert !query_is(q, "refresh", "0")
+    assert query_param(q, "missing") is .None
+    assert query_param("", "x") is .None
+    assert (query_param("name=a+b&flag", "name") ?? "") == "a b"
+    assert (query_param("name=a+b&flag", "flag") ?? "x") == ""
+    assert (query_param("x=1&x=2", "x") ?? "") == "1"
+}
+
+test "finite f64 parsing accepts numbers and rejects junk" {
+    assert (parse_finite_f64("886138.0") ?? 0.0) == 886138.0
+    assert (parse_finite_f64(" -2442240 ") ?? 0.0) == -2442240.0
+    assert parse_finite_f64("") is .None
+    assert parse_finite_f64("abc") is .None
+    assert parse_finite_f64("NaN") is .None
+    assert parse_finite_f64("inf") is .None
+    assert parse_finite_f64("1e999") is .None
+}
+
+test "static paths are sanitised and traversal is rejected" {
+    assert (static_rel_path("/") ?? "") == "index.html"
+    assert (static_rel_path("/assets/app-abc123.js") ?? "") == "assets/app-abc123.js"
+    assert (static_rel_path("/a%20b.txt") ?? "") == "a b.txt"
+    assert (static_rel_path("/foo/") ?? "") == "foo/"
+    assert (static_rel_path("/credits") ?? "") == "credits"
+    assert (static_rel_path("/index.html") ?? "") == "index.html"
+    assert static_rel_path("/foo/../secret") is .None
+    assert static_rel_path("/%2e%2e/secret") is .None
+    assert static_rel_path("/a/%2E%2E/b") is .None
+    assert static_rel_path("/../CONTRACT.md") is .None
+    assert static_rel_path("/assets/../../x") is .None
+    assert static_rel_path("/assets/..%2f..%2fx.js") is .None
+    assert static_rel_path("/bad%zz") is .None
+    // Double / encoded leading slashes must never turn into absolute paths.
+    assert static_rel_path("//etc/passwd") is .None
+    assert static_rel_path("///etc/passwd") is .None
+    assert static_rel_path("////etc/passwd") is .None
+    assert static_rel_path("/%2fetc%2fpasswd") is .None
+    assert static_rel_path("/%2Fetc%2Fpasswd") is .None
+    assert static_rel_path("/%2f%2fetc%2fpasswd") is .None
+    assert static_rel_path("//home/san/files/situationMonitorCanada/README.md") is .None
+    // Backslash variants are rejected outright (not separators on Linux, but
+    // never legitimate in a URL path here).
+    assert static_rel_path("/%5c..%5c..%5cetc%5cpasswd") is .None
+    assert static_rel_path("/assets\\..\\..\\x.js") is .None
+    assert static_rel_path("/assets\\..\\x.js") is .None
+}
+
+test "static targets stay strictly under the dist root" {
+    assert (static_target("/srv/dist", "assets/x.js") ?? "") == "/srv/dist/assets/x.js"
+    assert (static_target("/srv/dist", "index.html") ?? "") == "/srv/dist/index.html"
+    assert static_target("/srv/dist", "/etc/passwd") is .None
+    assert static_target("/srv/dist", "//etc/passwd") is .None
+    assert static_target("/srv/dist", "../x") is .None
+    assert static_target("/srv/dist", "assets/../../x") is .None
+    assert static_target("/srv/dist", "assets\\x.js") is .None
+    assert static_target("/srv/dist", "") is .None
+}
+
+test "only extension-less paths fall back to index.html" {
+    assert is_spa_fallback("foo")
+    assert is_spa_fallback("foo/bar")
+    assert is_spa_fallback("foo/")
+    assert !is_spa_fallback("assets/app.js")
+    assert !is_spa_fallback("assets/logo.svg")
+    assert !is_spa_fallback("favicon.ico")
+    assert !is_spa_fallback("index.html")
+}
+
+test "missing asset paths never fall back to index.html" {
+    assert is_static_404("assets/app.js")
+    assert is_static_404("assets/noext")
+    assert is_static_404("assets")
+    assert is_static_404("assets/")
+    assert is_static_404("favicon.ico")
+    assert is_static_404("robots.txt")
+    assert !is_static_404("foo")
+    assert !is_static_404("foo/bar")
+    assert !is_static_404("foo/")
+}
+
+test "MIME types cover the built frontend asset kinds" {
+    assert mime_for("index.html") == "text/html; charset=utf-8"
+    assert mime_for("assets/index-abc.js") == "text/javascript; charset=utf-8"
+    assert mime_for("assets/index-abc.css") == "text/css; charset=utf-8"
+    assert mime_for("assets/font.woff2") == "font/woff2"
+    assert mime_for("assets/font.woff") == "font/woff"
+    assert mime_for("favicon.svg") == "image/svg+xml"
+    assert mime_for("logo.PNG") == "image/png"
+    assert mime_for("photo.jpg") == "image/jpeg"
+    assert mime_for("photo.jpeg") == "image/jpeg"
+    assert mime_for("favicon.ico") == "image/x-icon"
+    assert mime_for("data.json") == "application/json; charset=utf-8"
+    assert mime_for("app.js.map") == "application/json"
+    assert mime_for("robots.txt") == "text/plain; charset=utf-8"
+    assert mime_for("blob.bin") == "application/octet-stream"
+    assert mime_for("LICENSE") == "application/octet-stream"
+    assert mime_for("dir.ext/file") == "application/octet-stream"
+}
+
+test "error JSON escapes strings and decodes back" {
+    let msg = "bad \"quote\" \\ back\nslash\tand é"
+    let encoded = error_json(msg)
+    let c = std.json.Cursor.new(std.bytes.of_str(encoded))
+    let field = c.field("error") ?? c
+    assert (field.as_str() ?? "") == msg
+    assert !encoded.contains("\n")
+}
+
+test "responses carry exact Content-Length and API headers" {
+    let payload = error_json("x and y are required numbers")
+    let expected_len = payload.len()
+    let api = Response.json_text(400, payload)
+    let raw = encode_response(move api, false)
+    let text = std.bytes.to_str(raw) ?? ""
+    assert text.starts_with("HTTP/1.1 400 Bad Request\r\n")
+    assert text.contains("Content-Type: application/json; charset=utf-8\r\n")
+    assert text.contains("Cache-Control: no-store\r\n")
+    assert text.contains("Access-Control-Allow-Origin: *\r\n")
+    assert text.contains("Connection: close\r\n")
+    let body_at = std.bytes.find(raw, 0, raw.len(), b"\r\n\r\n") + 4
+    let body = raw[body_at..]
+    assert body.len() == raw.len() - body_at
+    let len_prefix = "Content-Length: "
+    let lp = std.bytes.find(raw, 0, raw.len(), b"Content-Length: ") + len_prefix.len()
+    let cr = std.bytes.find(raw, lp, raw.len(), b"\r\n")
+    assert (std.bytes.to_str(raw[lp..cr]) ?? "") == "${expected_len}"
+
+    let static_resp = Response.text(200, "text/html; charset=utf-8", "<h1>hi</h1>")
+    let raw2 = encode_response(move static_resp, false)
+    let text2 = std.bytes.to_str(raw2) ?? ""
+    assert !text2.contains("Access-Control-Allow-Origin")
+    assert text2.contains("Content-Length: 11\r\n")
+    assert text2.ends_with("<h1>hi</h1>")
+}
+
+test "HEAD responses keep Content-Length but omit the body" {
+    let resp = Response.text(200, "text/css; charset=utf-8", "body{}")
+    let raw = encode_response(move resp, true)
+    let text = std.bytes.to_str(raw) ?? ""
+    assert text.contains("Content-Length: 6\r\n")
+    assert text.ends_with("\r\n\r\n")
+    assert !text.contains("body{}")
+}
+
+test "405 responses advertise allowed methods" {
+    let resp = json_error(405, "method not allowed")
+    let raw = encode_response(move resp, false)
+    let text = std.bytes.to_str(raw) ?? ""
+    assert text.starts_with("HTTP/1.1 405 Method Not Allowed\r\n")
+    assert text.contains("Allow: GET, HEAD\r\n")
+    assert text.contains("Access-Control-Allow-Origin: *\r\n")
+}
+
+test "Accept-Encoding negotiation prefers br, then gzip, and honours q and star" {
+    assert choose_encoding("") == 0
+    assert choose_encoding("gzip") == 1
+    assert choose_encoding("br") == 2
+    assert choose_encoding("gzip, br") == 2
+    assert choose_encoding("gzip, deflate, br, zstd") == 2
+    assert choose_encoding("GZIP, BR") == 2
+    assert choose_encoding("x-gzip") == 1
+    assert choose_encoding("br;q=0, gzip") == 1
+    assert choose_encoding("br;q=0.0, gzip;q=0.5") == 1
+    assert choose_encoding("br;q=0.5, gzip;q=1.0") == 2
+    assert choose_encoding("br;q=0, *") == 1
+    assert choose_encoding("*") == 2
+    assert choose_encoding("*;q=0") == 0
+    assert choose_encoding("identity") == 0
+    assert choose_encoding("deflate") == 0
+    assert choose_encoding("gzip;q=0") == 0
+    assert choose_encoding("br;q=0, gzip;q=0") == 0
+    assert accepts_gzip("gzip, br")
+    assert accepts_gzip("br;q=0, gzip")
+    assert accepts_gzip("gzip;q=0.4")
+    assert accepts_gzip("*")
+    assert accepts_gzip("br;q=0, *")
+    assert !accepts_gzip("br")
+    assert !accepts_gzip("")
+    assert !accepts_gzip("gzip;q=0")
+    assert !accepts_gzip("br;q=0")
+    assert !accepts_gzip("identity")
+}
+
+test "request header lookup is case-insensitive and joins repeats" {
+    let lines: [str; 4] = ["GET / HTTP/1.1", "Host: x", "Accept-Encoding: gzip, br", "X-Test: 1"]
+    assert header_value(lines, "accept-encoding") == "gzip, br"
+    assert header_value(lines, "host") == "x"
+    assert header_value(lines, "missing") == ""
+    let multi: [str; 3] = ["GET / HTTP/1.1", "accept-encoding: br", "Accept-Encoding: gzip"]
+    assert header_value(multi, "accept-encoding") == "br, gzip"
+}
+
+test "encoded responses emit Content-Encoding, Vary and cache headers" {
+    let resp = Response.bytes(200, "application/octet-stream", std.bytes.of_str("hello"), true)
+        .with_encoding("br")
+        .with_cache(CACHE_API_DATA)
+    let raw = encode_response(move resp, false)
+    let text = std.bytes.to_str(raw) ?? ""
+    assert text.contains("Content-Encoding: br\r\n")
+    assert text.contains("Vary: Accept-Encoding\r\n")
+    assert text.contains("Cache-Control: public, max-age=3600\r\n")
+    assert text.contains("Content-Length: 5\r\n")
+    assert text.contains("Access-Control-Allow-Origin: *\r\n")
+    let resp2 = Response.text(200, "text/html; charset=utf-8", "x").with_cache(CACHE_IMMUTABLE)
+    let raw2 = encode_response(move resp2, false)
+    let text2 = std.bytes.to_str(raw2) ?? ""
+    assert text2.contains("Cache-Control: public, max-age=31536000, immutable\r\n")
+    assert !text2.contains("Content-Encoding")
+    assert !text2.contains("Vary:")
+}
+
+test "dynamic responses gzip on the fly when gzip is accepted" {
+    let payload = ""
+    for _ in 0..60 {
+        payload.push("station temperature observation; ")
+    }
+    let orig_len = payload.len()
+    let gz = gzip_dynamic(Response.bytes(200, "application/json; charset=utf-8", std.bytes.of_str(payload), true), true)
+    assert gz.content_encoding == "gzip"
+    assert gz.vary
+    assert gz.cache_control == CACHE_DYNAMIC
+    assert gz.body.len() < orig_len
+    let decoded = std.compress.gzip.decompress(gz.body, 1_000_000)?
+    assert decoded.len() == orig_len
+    assert (std.bytes.to_str(decoded) ?? "") == payload
+
+    let ident = gzip_dynamic(Response.bytes(200, "application/json; charset=utf-8", std.bytes.of_str(payload), true), false)
+    assert ident.content_encoding == ""
+    assert ident.body.len() == orig_len
+    assert ident.vary
+    let err = gzip_dynamic(json_error(404, "not found"), true)
+    assert err.content_encoding == ""
+    assert !err.vary
+    assert err.cache_control == CACHE_DYNAMIC
+}
+
+test "precompressed disk siblings are served and decode to the raw file" {
+    provide { std.sys.SystemFs } {
+        let base = "data/derived/elections/2025/meta.json"
+        let raw = std.sys.Fs.read(base)?
+        let br_disk = std.sys.Fs.read("data/derived/elections/2025/meta.json.br")?
+        let gz_disk = std.sys.Fs.read("data/derived/elections/2025/meta.json.gz")?
+        let br_opt = serve_disk_path(base, "application/json; charset=utf-8", true, 2, CACHE_API_DATA)
+        if br_opt is .Some(r) {
+            assert r.status == 200
+            assert r.content_type == "application/json; charset=utf-8"
+            assert r.content_encoding == "br"
+            assert r.body == br_disk
+            assert r.cache_control == CACHE_API_DATA
+            assert r.vary && r.api
+        } else {
+            assert false
+        }
+        let gz_opt = serve_disk_path(base, "application/json; charset=utf-8", true, 1, CACHE_API_DATA)
+        if gz_opt is .Some(r) {
+            assert r.content_encoding == "gzip"
+            assert r.body == gz_disk
+            let decoded = std.compress.gzip.decompress(r.body, 2_000_000)?
+            assert decoded == raw
+        } else {
+            assert false
+        }
+        let raw_opt = serve_disk_path(base, "application/json; charset=utf-8", true, 0, CACHE_API_DATA)
+        if raw_opt is .Some(r) {
+            assert r.content_encoding == ""
+            assert r.body == raw
+            assert r.vary
+        } else {
+            assert false
+        }
+        // A file without siblings falls back to the raw bytes.
+        let info_raw = std.sys.Fs.read("data/raw/election-2025/info.json")?
+        let fb = serve_disk_path("data/raw/election-2025/info.json", "application/json; charset=utf-8", true, 2, CACHE_API_DATA)
+        if fb is .Some(r) {
+            assert r.content_encoding == ""
+            assert r.body == info_raw
+            assert r.vary && r.cache_control == CACHE_API_DATA
+        } else {
+            assert false
+        }
+        assert serve_disk_path("data/raw/election-2025/does-not-exist.bin", "application/octet-stream", true, 0, CACHE_API_DATA) is .None
+    }
+}

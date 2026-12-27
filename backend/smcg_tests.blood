@@ -1,0 +1,128 @@
+namespace backend
+
+test "hex colours parse into RGB bytes" {
+    let c = rgb_hex("#d64a2b")
+    assert c.r == 214 && c.g == 74 && c.b == 43
+    let b = rgb_hex("#9f2d16")
+    assert b.r == 159 && b.g == 45 && b.b == 22
+    let w = rgb_hex("#ffffff")
+    assert w.r == 255 && w.g == 255 && w.b == 255
+}
+
+test "little-endian readers decode header fields" {
+    let d: Vec<u8> = [1, 2, 3, 4, 5, 6, 7, 8]
+    assert read_u16_le(d, 0) == 513
+    assert read_u32_le(d, 0) == 67305985
+    assert read_u32_le(d, 4) == 134678021
+}
+
+test "SMCG geometry buffer round-trips through the header parser" {
+    let g = Geom.new(5)
+    g.vertex(123.5, -456.25, Rgb { r: 214, g: 74, b: 43 }, 96)
+    g.vertex(-1.0, 2.0, Rgb { r: 1, g: 2, b: 3 }, 255)
+    let out = Geom.finish(move g)
+    assert out.len() == 16 + 24
+    assert out[0] == 'S' && out[1] == 'M' && out[2] == 'C' && out[3] == 'G'
+    assert out[4] == 1 && out[5] == 5
+    let hdr = parse_smcg_header(out) ?? SmcgHeader { version: 0, kind: 0, count: 0 }
+    assert hdr.version == 1
+    assert hdr.kind == 5
+    assert hdr.count == 2
+    assert read_f32_le(out, 16) == 123.5
+    assert read_f32_le(out, 20) == -456.25
+    assert out[24] == 214 && out[25] == 74 && out[26] == 43 && out[27] == 96
+}
+
+test "SMCG header parser rejects bad magic, short and reserved bytes" {
+    let good = Geom.finish(Geom.new(1))
+    assert parse_smcg_header(good) is .Some(_)
+    let short: Vec<u8> = [1, 2, 3]
+    assert parse_smcg_header(short) is .None
+    let bad = good.clone()
+    bad[0] = 'X'
+    assert parse_smcg_header(bad) is .None
+    let weird = good.clone()
+    weird[6] = 1
+    assert parse_smcg_header(weird) is .None
+}
+
+test "segment and triangle emitters append the right vertex counts" {
+    let g = Geom.new(6)
+    g.segment(Pt { x: 0.0, y: 0.0 }, Pt { x: 1.0, y: 1.0 }, Rgb { r: 1, g: 2, b: 3 }, 255)
+    let seg = Geom.finish(move g)
+    let h6 = parse_smcg_header(seg) ?? SmcgHeader { version: 0, kind: 0, count: 0 }
+    assert h6.kind == 6 && h6.count == 2
+    let f = Geom.new(5)
+    let tris: Vec<Pt> = [
+        Pt { x: 0.0, y: 0.0 },
+        Pt { x: 1.0, y: 0.0 },
+        Pt { x: 0.0, y: 1.0 },
+    ]
+    f.triangles(tris, Rgb { r: 1, g: 2, b: 3 }, 96)
+    let fill = Geom.finish(move f)
+    let h5 = parse_smcg_header(fill) ?? SmcgHeader { version: 0, kind: 0, count: 0 }
+    assert h5.kind == 5 && h5.count == 3
+    assert fill.len() == 16 + 36
+}
+
+test "SMCP pick index parses synthetic ridings and picks inside even-odd rings" {
+    let out = std.bytes.Bytes.with_capacity(128)
+    out.push_bytes(b"SMCP")
+    out.push_byte(1)
+    out.push_byte(0)
+    out.push_u16_le(0)
+    out.push_u32_le(1)
+    out.push_u32_le(0)
+    out.push_u32_le(35112)
+    out.push_u32_le(std.f32.to_bits(0.0))
+    out.push_u32_le(std.f32.to_bits(0.0))
+    out.push_u32_le(std.f32.to_bits(10.0))
+    out.push_u32_le(std.f32.to_bits(10.0))
+    out.push_u32_le(1)
+    out.push_u32_le(4)
+    let pts: [(f64, f64); 4] = [(0.0, 0.0), (10.0, 0.0), (10.0, 10.0), (0.0, 10.0)]
+    for p in pts {
+        out.push_u32_le(std.f32.to_bits(p.0.to_f32()))
+        out.push_u32_le(std.f32.to_bits(p.1.to_f32()))
+    }
+    let bytes = std.bytes.Bytes.into_vec(move out)
+    let idx = PickIndex.parse(move bytes) ?? PickIndex.empty()
+    assert idx.pick(5.0, 5.0) == .Some(35112)
+    assert idx.pick(15.0, 5.0) is .None
+    assert idx.pick(-1.0, -1.0) is .None
+}
+
+test "SMCP parser rejects garbage" {
+    let junk: Vec<u8> = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16]
+    assert PickIndex.parse(move junk) is .None
+    assert PickIndex.parse(move []) is .None
+}
+
+test "generated election geometry files carry valid SMCG headers" {
+    provide { std.sys.SystemFs } {
+        for eid in ["2025", "2021"] {
+            let fill = std.sys.Fs.read("data/derived/elections/${eid}/ridings_fill.bin")?
+            let hf = parse_smcg_header(fill) ?? SmcgHeader { version: 0, kind: 0, count: 0 }
+            assert hf.version == 1 && hf.kind == 1
+            assert fill.len() == 16 + hf.count.to_u64() * 12
+            let borders = std.sys.Fs.read("data/derived/elections/${eid}/ridings_borders.bin")?
+            let hb = parse_smcg_header(borders) ?? SmcgHeader { version: 0, kind: 0, count: 0 }
+            assert hb.version == 1 && hb.kind == 2
+            assert borders.len() == 16 + hb.count.to_u64() * 12
+        }
+    }
+}
+
+test "generated pick files resolve real points in both elections" {
+    provide { std.sys.SystemFs } {
+        let bytes_2025 = std.sys.Fs.read("data/derived/elections/2025/ridings_pick.bin")?
+        let idx_2025 = PickIndex.parse(move bytes_2025) ?? PickIndex.empty()
+        assert idx_2025.pick(886138.0, -2442240.0) == .Some(35112)
+        assert idx_2025.pick(0.0, 2650000.0) is .None
+        let bytes_2021 = std.sys.Fs.read("data/derived/elections/2021/ridings_pick.bin")?
+        let idx_2021 = PickIndex.parse(move bytes_2021) ?? PickIndex.empty()
+        assert idx_2021.pick(886138.0, -2442240.0) == .Some(35101)
+        assert idx_2021.pick(1132562.8, -2180295.0) == .Some(35075)
+        assert idx_2021.pick(0.0, 2650000.0) is .None
+    }
+}

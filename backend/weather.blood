@@ -1,0 +1,1137 @@
+namespace backend
+
+pub const WEATHER_API_URL: str = "https://api.weather.gc.ca/collections/weather-alerts/items?f=json&limit=1000"
+pub const WEATHER_SOURCE: str = "Environment and Climate Change Canada — weather.gc.ca"
+pub const WEATHER_SOURCE_URL: str = "https://weather.gc.ca/"
+pub const SIMPLIFY_TOLERANCE: f64 = 150.0
+pub const FILL_ALPHA: u8 = 96
+pub const WEATHER_TTL_SECONDS: u64 = 600
+pub const WEATHER_RETRY_SECONDS: u64 = 60
+
+pub fn kind_of(type_name: str) -> u8 {
+    if type_name == "warning" {
+        0
+    } else if type_name == "watch" {
+        1
+    } else if type_name == "advisory" {
+        2
+    } else {
+        3
+    }
+}
+
+fn severity_rank(raw_type: str) -> u64 {
+    if raw_type == "warning" {
+        0
+    } else if raw_type == "watch" {
+        1
+    } else if raw_type == "advisory" {
+        2
+    } else if raw_type == "statement" {
+        3
+    } else {
+        4
+    }
+}
+
+fn fill_hex_of(kind: u8) -> str {
+    if kind == 0 {
+        "#d64a2b"
+    } else if kind == 1 {
+        "#e0a020"
+    } else if kind == 2 {
+        "#3a7cc4"
+    } else {
+        "#788796"
+    }
+}
+
+fn border_hex_of(kind: u8) -> str {
+    if kind == 0 {
+        "#9f2d16"
+    } else if kind == 1 {
+        "#a06a08"
+    } else if kind == 2 {
+        "#255c9c"
+    } else {
+        "#4f5d6b"
+    }
+}
+
+fn fill_rgb_of(kind: u8) -> Rgb {
+    rgb_hex(fill_hex_of(kind))
+}
+
+fn border_rgb_of(kind: u8) -> Rgb {
+    rgb_hex(border_hex_of(kind))
+}
+
+// ------------------------------------------------------------ data types
+
+/// Alert summary used for `/api/pick` (rings are the rounded JSON rings).
+pub struct AlertShape {
+    pub id: str
+    pub bbox: [f64; 4]
+    pub rings: Vec<Vec<Pt>>
+}
+
+/// Full alert entry served by `/api/weather/alerts/<id>` (summary + text + rings).
+pub struct AlertDetail {
+    pub id: str
+    pub json: str
+}
+
+/// In-memory weather cache: full alerts document text, stripped summary list
+/// document, per-alert full detail JSON, geometry buffers and pick shapes.
+pub struct WeatherCache {
+    pub loaded: bool
+    pub doc: str
+    pub summary_doc: str
+    pub details: Vec<AlertDetail>
+    pub fill: Vec<u8>
+    pub borders: Vec<u8>
+    pub shapes: Vec<AlertShape>
+    pub fetched_at: str
+    pub fetched_at_epoch: u64
+    pub expires_soonest: Option<str>
+    pub total: u64
+    pub counts: [u64; 4]
+    pub last_attempt_epoch: u64
+    pub last_error: str
+    pub last_failure_epoch: u64
+    pub refresh_failed: bool
+}
+
+pub fn WeatherCache.empty() -> WeatherCache {
+    WeatherCache {
+        loaded: false,
+        doc: "",
+        summary_doc: "",
+        details: [],
+        fill: [],
+        borders: [],
+        shapes: [],
+        fetched_at: "",
+        fetched_at_epoch: 0,
+        expires_soonest: .None,
+        total: 0,
+        counts: [0, 0, 0, 0],
+        last_attempt_epoch: 0,
+        last_error: "",
+        last_failure_epoch: 0,
+        refresh_failed: false,
+    }
+}
+
+/// Result of processing one raw GeoJSON feed.
+pub struct Processed {
+    pub doc: str
+    pub fill: Vec<u8>
+    pub borders: Vec<u8>
+    pub alerts: Vec<AlertShape>
+    pub fetched_at: str
+    pub fetched_at_epoch: u64
+    pub expires_soonest: Option<str>
+    pub total: u64
+    pub counts: [u64; 4]
+}
+
+struct AlertRec {
+    rank: u64
+    kind: u8
+    province: str
+    r#region: str
+    id: str
+    expires: str
+    json: str
+    bbox: [f64; 4]
+    rings: Vec<Vec<Pt>>
+}
+
+@derive(Copy)
+struct BBox {
+    minx: f64
+    miny: f64
+    maxx: f64
+    maxy: f64
+}
+
+fn BBox.empty() -> BBox {
+    BBox { minx: std.f64.INFINITY, miny: std.f64.INFINITY, maxx: -std.f64.INFINITY, maxy: -std.f64.INFINITY }
+}
+
+fn BBox.include(mut b: BBox, q: Pt) {
+    if q.x < b.minx {
+        b.minx = q.x
+    }
+    if q.y < b.miny {
+        b.miny = q.y
+    }
+    if q.x > b.maxx {
+        b.maxx = q.x
+    }
+    if q.y > b.maxy {
+        b.maxy = q.y
+    }
+}
+
+// ------------------------------------------------------------ geometry parsing
+
+fn parse_position(pt_c: std.json.Cursor) -> Option<(f64, f64)> fails { std.json.Bad } {
+    let a = pt_c.index(0)?
+    let b = pt_c.index(1)?
+    let lon = a.as_f64()?
+    let lat = b.as_f64()?
+    .Some((lon, lat))
+}
+
+/// Read one GeoJSON linear ring: project, drop consecutive duplicates, remove
+/// the closing duplicate, simplify at 150 m, keep rings with >= 3 points.
+fn parse_ring(ring_c: std.json.Cursor, lcc: Lcc) -> Vec<Pt> fails { std.json.Bad } {
+    let pts: Vec<Pt> = []
+    let it = ring_c
+    loop {
+        let next = it.next_elem()?
+        if next is .Some(pt_c) {
+            let pos: Option<(f64, f64)> = try {
+                parse_position(pt_c)?
+            } catch {
+                std.json.Bad { .. } => .None
+            }
+            if pos is .Some(lonlat) {
+                let q = project(lcc, lonlat.0, lonlat.1)
+                if q.x.is_finite() && q.y.is_finite() {
+                    let keep = true
+                    if pts.len() > 0 {
+                        let last = pts[pts.len() - 1]
+                        if last.x == q.x && last.y == q.y {
+                            keep = false
+                        }
+                    }
+                    if keep {
+                        pts.push(q)
+                    }
+                }
+            }
+        } else {
+            break
+        }
+    }
+    if pts.len() > 1 {
+        let first = pts[0]
+        let last = pts[pts.len() - 1]
+        if first.x == last.x && first.y == last.y {
+            let top = pts.len() - 1
+            pts.truncate(top)
+        }
+    }
+    if pts.len() < 3 {
+        return []
+    }
+    let simplified = simplify_closed(pts, SIMPLIFY_TOLERANCE)
+    if simplified.len() < 3 {
+        return []
+    }
+    simplified
+}
+
+/// Parse one polygon (array of rings, outer first). Fills the outer ring,
+/// emits border segments for every ring, collects rounded rings and extends
+/// `bb`. Returns whether any ring survived.
+fn parse_polygon(
+    rings_c: std.json.Cursor,
+    lcc: Lcc,
+    mut fill: Geom,
+    mut borders: Geom,
+    fill_rgb: Rgb,
+    border_rgb: Rgb,
+    mut rings_out: Vec<Vec<Pt>>,
+    mut bb: BBox,
+) -> bool fails { std.json.Bad } {
+    let ring_list: Vec<Vec<Pt>> = []
+    let it = rings_c
+    loop {
+        let next = it.next_elem()?
+        if next is .Some(ring_c) {
+            let pts = parse_ring(ring_c, lcc)?
+            if pts.len() >= 3 {
+                ring_list.push(pts)
+            }
+        } else {
+            break
+        }
+    }
+    if ring_list.len() == 0 {
+        return false
+    }
+    let tris = triangulate_polygon(ring_list)
+    fill.triangles(tris, fill_rgb, FILL_ALPHA)
+    for ring in ring_list {
+        let n = ring.len()
+        for i in 0..n {
+            let a = ring[i]
+            let b = ring[(i + 1) % n]
+            bb.include(a)
+            borders.segment(a, b, border_rgb, 255)
+        }
+        let rounded: Vec<Pt> = []
+        for q in ring {
+            rounded.push(Pt { x: round2(q.x), y: round2(q.y) })
+        }
+        rings_out.push(rounded)
+    }
+    true
+}
+
+
+fn str_or(c: std.json.Cursor, key: str) -> str fails { std.json.Bad } {
+    let v = c.opt_str(key)?
+    if v is .Some(s) { s } else { "" }
+}
+
+fn str_or_default(c: std.json.Cursor, key: str, fallback: str) -> str fails { std.json.Bad } {
+    let v = c.opt_str(key)?
+    if v is .Some(s) { s } else { fallback }
+}
+
+fn u64_or(c: std.json.Cursor, key: str) -> u64 fails { std.json.Bad } {
+    let v = c.opt_u64(key)?
+    if v is .Some(n) { n } else { 0 }
+}
+
+// ------------------------------------------------------------ feature -> alert
+
+fn write_ring_arrays(mut w: std.json.Writer, rings: [Vec<Pt>]) {
+    w.begin_array()
+    for ring in rings {
+        w.begin_array()
+        for q in ring {
+            w.begin_array()
+            w.f64(q.x)
+            w.f64(q.y)
+            w.end_array()
+        }
+        w.end_array()
+    }
+    w.end_array()
+}
+
+fn build_alert(
+    feat: std.json.Cursor,
+    lcc: Lcc,
+    now_ns: i64,
+    mut fill: Geom,
+    mut borders: Geom,
+) -> Option<AlertRec> fails { std.json.Bad } {
+    let .Some(props) = feat.get_field("properties")? else { return .None }
+    let status = str_or(props, "status_en")?
+    if status == "ended" {
+        return .None
+    }
+    let expires = str_or(props, "expiration_datetime")?
+    if expires != "" {
+        let exp_ns: Option<i64> = try {
+            .Some(std.time.parse_rfc3339(expires)?.ns)
+        } catch {
+            std.Malformed { .. } => .None
+        }
+        if exp_ns is .Some(t) && t <= now_ns {
+            return .None
+        }
+    }
+    let .Some(geom) = feat.get_field("geometry")? else { return .None }
+    let gtype = str_or(geom, "type")?
+    if gtype != "Polygon" && gtype != "MultiPolygon" {
+        return .None
+    }
+    let .Some(coords) = geom.get_field("coordinates")? else { return .None }
+
+    let raw_type = str_or_default(props, "alert_type", "statement")?
+    let kind = kind_of(raw_type)
+    let rank = severity_rank(raw_type)
+    let fill_rgb = fill_rgb_of(kind)
+    let border_rgb = border_rgb_of(kind)
+
+    let alert_rings: Vec<Vec<Pt>> = []
+    let bb = BBox.empty()
+    if gtype == "Polygon" {
+        let _ok = parse_polygon(coords, lcc, mut fill, mut borders, fill_rgb, border_rgb, mut alert_rings, mut bb)?
+    } else {
+        let polys = coords
+        loop {
+            let next = polys.next_elem()?
+            if next is .Some(poly_c) {
+                let _ok = parse_polygon(poly_c, lcc, mut fill, mut borders, fill_rgb, border_rgb, mut alert_rings, mut bb)?
+            } else {
+                break
+            }
+        }
+    }
+    if alert_rings.len() == 0 {
+        return .None
+    }
+
+    let code = str_or(props, "alert_code")?
+    let name_en = str_or(props, "alert_name_en")?
+    let short_en = str_or(props, "alert_short_name_en")?
+    let name_fr = str_or(props, "alert_name_fr")?
+    let short_fr = str_or(props, "alert_short_name_fr")?
+    let r#region = str_or(props, "feature_name_en")?
+    let province = str_or(props, "province")?
+    let issued = str_or(props, "publication_datetime")?
+    let text_en = str_or(props, "alert_text_en")?
+    let text_fr = str_or(props, "alert_text_fr")?
+
+    let id_from_feat: Option<str> = try {
+        feat.opt_str("id")?
+    } catch {
+        std.json.Bad { .. } => .None
+    }
+    let id = if id_from_feat is .Some(v) {
+        v
+    } else {
+        let fid = try {
+            props.opt_str("feature_id")?
+        } catch {
+            std.json.Bad { .. } => .None
+        }
+        if fid is .Some(f) {
+            f
+        } else {
+            "${code}-${r#region}"
+        }
+    }
+
+    let x0 = bb.minx
+    let y0 = bb.miny
+    let x1 = bb.maxx
+    let y1 = bb.maxy
+    let bbox: [f64; 4] = [round2(x0), round2(y0), round2(x1), round2(y1)]
+    let center: [f64; 2] = [round2((x0 + x1) / 2.0), round2((y0 + y1) / 2.0)]
+
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("id", id)
+    w.field_str("code", code)
+    w.field_str("type", raw_type)
+    w.field_str("name_en", name_en)
+    w.field_str("short_en", short_en)
+    w.field_str("name_fr", name_fr)
+    w.field_str("short_fr", short_fr)
+    w.field_str("region", r#region)
+    w.field_str("province", province)
+    w.field_str("status", status)
+    w.field_str("issued", issued)
+    w.field_str("expires", expires)
+    w.field_str("text_en", text_en)
+    w.field_str("text_fr", text_fr)
+    w.key("bbox")
+    w.begin_array()
+    w.f64(bbox[0])
+    w.f64(bbox[1])
+    w.f64(bbox[2])
+    w.f64(bbox[3])
+    w.end_array()
+    w.key("center")
+    w.begin_array()
+    w.f64(center[0])
+    w.f64(center[1])
+    w.end_array()
+    w.key("rings")
+    write_ring_arrays(mut w, alert_rings)
+    w.field_str("color", fill_hex_of(kind))
+    w.end_object()
+    let json = w.finish()
+
+    .Some(AlertRec { rank, kind, province, r#region, id, expires, json, bbox, rings: alert_rings })
+}
+
+// ------------------------------------------------------------ sorting
+
+fn cmp_u64(a: u64, b: u64) -> Ordering {
+    if a < b {
+        .Less
+    } else if a > b {
+        .Greater
+    } else {
+        .Equal
+    }
+}
+
+fn cmp_str(a: str, b: str) -> Ordering {
+    std.text.cmp(a, b)
+}
+
+/// Fold one Unicode scalar to a case/accent-insensitive collation weight for
+/// Latin text (so `Îles-de-la-Madeleine` sorts next to `Iles`, like the JS
+/// reference's `localeCompare`); other codepoints pass through unchanged.
+priv fn fold_cp(cp: u32) -> u32 {
+    if cp >= 'A' && cp <= 'Z' {
+        return cp + 32
+    }
+    if cp >= 0xC0 && cp <= 0xFF {
+        if cp <= 0xC5 {
+            return 'a'
+        } else if cp == 0xC6 {
+            return 'a'
+        } else if cp == 0xC7 {
+            return 'c'
+        } else if cp <= 0xCB {
+            return 'e'
+        } else if cp <= 0xCF {
+            return 'i'
+        } else if cp == 0xD0 {
+            return 'd'
+        } else if cp == 0xD1 {
+            return 'n'
+        } else if cp <= 0xD6 {
+            return 'o'
+        } else if cp == 0xD8 {
+            return 'o'
+        } else if cp <= 0xDC {
+            return 'u'
+        } else if cp == 0xDD {
+            return 'y'
+        } else if cp == 0xDE {
+            return 't'
+        } else if cp == 0xDF {
+            return 's'
+        } else if cp <= 0xE5 {
+            return 'a'
+        } else if cp == 0xE6 {
+            return 'a'
+        } else if cp == 0xE7 {
+            return 'c'
+        } else if cp <= 0xEB {
+            return 'e'
+        } else if cp <= 0xEF {
+            return 'i'
+        } else if cp == 0xF0 {
+            return 'd'
+        } else if cp == 0xF1 {
+            return 'n'
+        } else if cp <= 0xF6 {
+            return 'o'
+        } else if cp == 0xF8 {
+            return 'o'
+        } else if cp <= 0xFC {
+            return 'u'
+        } else if cp == 0xFE {
+            return 't'
+        }
+        return 'y'
+    }
+    cp
+}
+
+priv fn fold_key(s: str) -> Vec<u32> {
+    let out: Vec<u32> = []
+    let n = s.len()
+    let i: u64 = 0
+    while i < n {
+        let b = s.byte(i)
+        if b < 0x80 {
+            out.push(fold_cp(b.to_u32()))
+            i += 1
+        } else if b >= 0xC0 && b < 0xE0 && i + 1 < n {
+            let b2 = s.byte(i + 1)
+            let cp = ((b & 0x1F).to_u32() << 6) | (b2 & 0x3F).to_u32()
+            out.push(fold_cp(cp))
+            i += 2
+        } else {
+            out.push(b.to_u32())
+            i += 1
+        }
+    }
+    out
+}
+
+/// Compare strings the way the reference orders alert regions: primary weight
+/// is accent- and case-folded; ties fall back to raw code-unit order.
+priv fn collate_cmp(a: str, b: str) -> Ordering {
+    let fa = fold_key(a)
+    let fb = fold_key(b)
+    let n = std.num.min(fa.len(), fb.len())
+    for i in 0..n {
+        if fa[i] < fb[i] {
+            return .Less
+        }
+        if fa[i] > fb[i] {
+            return .Greater
+        }
+    }
+    if fa.len() < fb.len() {
+        return .Less
+    }
+    if fa.len() > fb.len() {
+        return .Greater
+    }
+    std.text.cmp(a, b)
+}
+
+priv fn alert_order(a: AlertRec, b: AlertRec) -> Ordering {
+    let by_rank = cmp_u64(a.rank, b.rank)
+    if by_rank != .Equal {
+        return by_rank
+    }
+    let by_province = collate_cmp(a.province, b.province)
+    if by_province != .Equal {
+        return by_province
+    }
+    let by_region = collate_cmp(a.r#region, b.r#region)
+    if by_region != .Equal {
+        return by_region
+    }
+    collate_cmp(a.id, b.id)
+}
+
+fn bump_province(mut provinces: Vec<(str, u64)>, code: str) {
+    for i in 0..provinces.len() {
+        if provinces[i].0 == code {
+            provinces[i].1 += 1
+            return
+        }
+    }
+    provinces.push((code.clone(), 1))
+}
+
+// ------------------------------------------------------------ pipeline
+
+/// Process a raw GeoJSON weather-alerts feed at wall time `now_ns` (Unix ns).
+/// Pure: no filesystem, network or clock access.
+pub fn process_alerts(raw: [u8], now_ns: i64) -> Processed fails { std.json.Bad } {
+    let lcc = Lcc.new()
+    let fill = Geom.new(5)
+    let borders = Geom.new(6)
+    let recs: Vec<AlertRec> = []
+    let counts: [u64; 4] = [0, 0, 0, 0]
+    let provinces: Vec<(str, u64)> = []
+    let expires_soonest: Option<str> = .None
+
+    let root = std.json.Cursor.new(raw)
+    let features = root.get_field("features")?
+    if features is .Some(f0) {
+        let it = f0
+        loop {
+            let next = it.next_elem()?
+            if next is .Some(feat) {
+                let rec_opt = build_alert(feat, lcc, now_ns, mut fill, mut borders)?
+                if rec_opt is .Some(rec) {
+                    counts[rec.kind] += 1
+                    bump_province(mut provinces, rec.province)
+                    if rec.expires != "" {
+                        let sooner = false
+                        if expires_soonest is .Some(cur) {
+                            if cmp_str(rec.expires, cur) == .Less {
+                                sooner = true
+                            }
+                        } else {
+                            sooner = true
+                        }
+                        if sooner {
+                            expires_soonest = .Some(rec.expires.clone())
+                        }
+                    }
+                    recs.push(rec)
+                }
+            } else {
+                break
+            }
+        }
+    }
+
+    recs.sort_by { a, b => alert_order(a, b) }
+
+    let total = recs.len()
+    let arr = "["
+    for i in 0..recs.len() {
+        if i > 0 {
+            arr.push(",")
+        }
+        arr.push(recs[i].json)
+    }
+    arr.push("]")
+
+    let shapes: Vec<AlertShape> = []
+    for rec in move recs {
+        shapes.push(AlertShape { id: rec.id, bbox: rec.bbox, rings: rec.rings })
+    }
+
+    let fill_bytes = Geom.finish(move fill)
+    let borders_bytes = Geom.finish(move borders)
+
+    let ts = std.time.Timestamp { ns: now_ns }
+    let fetched_at = std.time.format_rfc3339(ts)
+    let fetched_at_epoch = (now_ns / 1_000_000_000).to_u64()
+
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("source", WEATHER_SOURCE)
+    w.field_str("source_url", WEATHER_SOURCE_URL)
+    w.field_str("api_url", WEATHER_API_URL)
+    w.field_str("fetched_at", fetched_at)
+    w.field_u64("fetched_at_epoch", fetched_at_epoch)
+    if expires_soonest is .Some(es) {
+        w.field_str("expires_soonest", es)
+    } else {
+        w.field_null("expires_soonest")
+    }
+    w.field_u64("total", total)
+    w.key("counts")
+    w.begin_object()
+    w.field_u64("warning", counts[0])
+    w.field_u64("watch", counts[1])
+    w.field_u64("advisory", counts[2])
+    w.field_u64("statement", counts[3])
+    w.end_object()
+    w.key("provinces")
+    w.begin_object()
+    for i in 0..provinces.len() {
+        w.field_u64(provinces[i].0, provinces[i].1)
+    }
+    w.end_object()
+    w.key("colors")
+    w.begin_object()
+    for k in 0..4 {
+        let name = if k == 0 {
+            "warning"
+        } else if k == 1 {
+            "watch"
+        } else if k == 2 {
+            "advisory"
+        } else {
+            "statement"
+        }
+        let kk = k.to_u8()
+        w.key(name)
+        w.begin_object()
+        w.field_str("fill", fill_hex_of(kk))
+        w.field_str("border", border_hex_of(kk))
+        w.end_object()
+    }
+    w.end_object()
+    w.field_bool("stale", false)
+    w.field_str("fill_url", "/api/weather/geometry/fill")
+    w.field_str("borders_url", "/api/weather/geometry/borders")
+    w.field_raw("alerts", arr)?
+    w.end_object()
+    let doc = w.finish()
+
+    Processed {
+        doc,
+        fill: fill_bytes,
+        borders: borders_bytes,
+        alerts: shapes,
+        fetched_at,
+        fetched_at_epoch,
+        expires_soonest,
+        total,
+        counts,
+    }
+}
+
+// ------------------------------------------------------------ summary/detail views
+
+/// Write one summary alert object from a full alert cursor: every field
+/// except `text_en`, `text_fr`, `rings` (and any existing `detail_url`), plus
+/// `detail_url: "/api/weather/alerts/<id>"`.
+fn write_summary_alert(mut w: std.json.Writer, a: std.json.Cursor) fails { std.json.Bad, std.Malformed } {
+    let id = str_or(a, "id")?
+    w.begin_object()
+    let it = a
+    loop {
+        let nf = it.next_field()?
+        if nf is .Some(f) {
+            let k = f.key_str()?
+            if k != "text_en" && k != "text_fr" && k != "rings" && k != "detail_url" {
+                w.key(k)
+                let rawv = f.value.raw()?
+                let raws = std.bytes.to_str(rawv)?
+                w.raw(raws)?
+            }
+        } else {
+            break
+        }
+    }
+    w.field_str("detail_url", "/api/weather/alerts/${id}")
+    w.end_object()
+}
+
+/// Return a copy of a weather JSON document (summary list or alert detail)
+/// marked stale with an error message and notice, preserving every other field.
+pub fn weather_doc_mark_failure(doc: str, error: str) -> str {
+    let out: Option<str> = try {
+        let bytes = std.bytes.of_str(doc)
+        let root = std.json.Cursor.new(bytes)
+        let w = std.json.Writer.new()
+        w.begin_object()
+        let wrote_stale = false
+        let it = root
+        loop {
+            let nf = it.next_field()?
+            if nf is .Some(f) {
+                let key = f.key_str()?
+                if key == "stale" {
+                    w.field_bool("stale", true)
+                    wrote_stale = true
+                } else if key == "error" || key == "notices" {
+                    // replaced below
+                } else {
+                    w.key(key)
+                    let rawv = f.value.raw()?
+                    let raws = std.bytes.to_str(rawv)?
+                    w.raw(raws)?
+                }
+            } else {
+                break
+            }
+        }
+        if !wrote_stale { w.field_bool("stale", true) }
+        w.field_str("error", error)
+        w.key("notices")
+        w.begin_array()
+        w.str("weather refresh failed; serving last successful data")
+        w.end_array()
+        w.end_object()
+        .Some(w.finish())
+    } catch {
+        std.json.Bad { .. } => .None,
+        std.Malformed { .. } => .None
+    }
+    if out is .Some(s) { s } else { doc.clone() }
+}
+
+/// Split a full weather alerts document into (summary list doc, full details
+/// keyed by alert id). The summary keeps every top-level field unchanged and
+/// strips each alert entry to its summary fields + detail_url.
+fn build_summary_and_details(doc: str) -> (str, Vec<AlertDetail>) fails { std.json.Bad, std.Malformed } {
+    let bytes = std.bytes.of_str(doc)
+    let root = std.json.Cursor.new(bytes)
+    let details: Vec<AlertDetail> = []
+    let w = std.json.Writer.new()
+    w.begin_object()
+    let it = root
+    loop {
+        let nf = it.next_field()?
+        if nf is .Some(f) {
+            let key = f.key_str()?
+            if key == "alerts" {
+                w.key("alerts")
+                w.begin_array()
+                let ai = f.value
+                loop {
+                    let ae = ai.next_elem()?
+                    if ae is .Some(a) {
+                        let id = str_or(a, "id")?
+                        let full_raw = a.raw()?
+                        let full_base: str = std.bytes.to_str(full_raw)?.clone()
+                        let has_du = a.get_field("detail_url")?
+                        let full = if has_du is .Some(_) {
+                            full_base
+                        } else {
+                            let body: str = if full_base.ends_with("}") {
+                                full_base[..full_base.len() - 1].clone()
+                            } else {
+                                full_base.clone()
+                            }
+                            let du = "/api/weather/alerts/${id}"
+                            "${body},\"detail_url\":\"${du}\"}"
+                        }
+                        details.push(AlertDetail { id, json: full })
+                        let _ = write_summary_alert(mut w, a)?
+                    } else {
+                        break
+                    }
+                }
+                w.end_array()
+            } else {
+                w.key(key)
+                let rawv = f.value.raw()?
+                let raws = std.bytes.to_str(rawv)?
+                w.raw(raws)?
+            }
+        } else {
+            break
+        }
+    }
+    w.end_object()
+    let summary = w.finish()
+    (summary, details)
+}
+
+/// Full alert JSON by id from the loaded cache, or `.None`.
+priv fn find_alert_detail(cache: WeatherCache, id: str) -> Option<str> {
+    if !cache.loaded {
+        return .None
+    }
+    for d in cache.details {
+        if d.id == id {
+            return .Some(d.json.clone())
+        }
+    }
+    .None
+}
+
+// ------------------------------------------------------------ cache loading
+
+/// Parse the parts of a cached `alerts.json` the server needs for status and
+/// point picking.
+pub fn parse_cache_doc(doc: str) -> Option<WeatherCache> fails { std.json.Bad, std.Malformed } {
+    let bytes = std.bytes.of_str(doc)
+    let root = std.json.Cursor.new(bytes)
+    let fetched_at = str_or(root, "fetched_at")?
+    let fetched_at_epoch = u64_or(root, "fetched_at_epoch")?
+    let expires_soonest = root.opt_str("expires_soonest")?
+    let total = u64_or(root, "total")?
+    let counts: [u64; 4] = [0, 0, 0, 0]
+    if root.get_field("counts")? is .Some(c) {
+        counts[0] = u64_or(c, "warning")?
+        counts[1] = u64_or(c, "watch")?
+        counts[2] = u64_or(c, "advisory")?
+        counts[3] = u64_or(c, "statement")?
+    }
+    let shapes: Vec<AlertShape> = []
+    if root.get_field("alerts")? is .Some(alerts_c) {
+        let it = alerts_c
+        loop {
+            let next = it.next_elem()?
+            if next is .Some(a) {
+                let id = str_or(a, "id")?
+                let bbox: [f64; 4] = [0.0, 0.0, 0.0, 0.0]
+                if a.get_field("bbox")? is .Some(bb_c) {
+                    let bi = bb_c
+                    let bi_idx: u64 = 0
+                    loop {
+                        let bn = bi.next_elem()?
+                        if bn is .Some(v) {
+                            if bi_idx < 4 {
+                                bbox[bi_idx] = v.as_f64()?
+                                bi_idx += 1
+                            }
+                        } else {
+                            break
+                        }
+                    }
+                }
+                let rings: Vec<Vec<Pt>> = []
+                if a.get_field("rings")? is .Some(rings_c) {
+                    let ri = rings_c
+                    loop {
+                        let rn = ri.next_elem()?
+                        if rn is .Some(ring_c) {
+                            let ring: Vec<Pt> = []
+                            let pi = ring_c
+                            loop {
+                                let pn = pi.next_elem()?
+                                if pn is .Some(pt_c) {
+                                    let x = pt_c.index(0)?.as_f64()?
+                                    let y = pt_c.index(1)?.as_f64()?
+                                    ring.push(Pt { x, y })
+                                } else {
+                                    break
+                                }
+                            }
+                            if ring.len() >= 3 {
+                                rings.push(ring)
+                            }
+                        } else {
+                            break
+                        }
+                    }
+                }
+                shapes.push(AlertShape { id, bbox, rings })
+            } else {
+                break
+            }
+        }
+    }
+    let views = build_summary_and_details(doc)?
+    let cache = WeatherCache.empty()
+    cache.loaded = true
+    cache.doc = doc.clone()
+    cache.summary_doc = views.0
+    cache.details = views.1
+    cache.shapes = shapes
+    cache.fetched_at = fetched_at
+    cache.fetched_at_epoch = fetched_at_epoch
+    cache.expires_soonest = expires_soonest
+    cache.total = total
+    cache.counts = counts
+    .Some(cache)
+}
+
+/// Load the on-disk weather cache (`data/weather/*`), or an unloaded cache.
+pub fn load_cache_from_disk() -> WeatherCache needs { std.sys.Fs } {
+    let doc_opt: Option<str> = try {
+        .Some(std.sys.Fs.read_text("data/weather/alerts.json")?)
+    } catch {
+        std.sys.IoError { .. } => .None,
+        std.Malformed { .. } => .None
+    }
+    if doc_opt is .None {
+        return WeatherCache.empty()
+    }
+    let doc = doc_opt ?? ""
+    let fill_opt: Option<Vec<u8>> = try {
+        .Some(std.sys.Fs.read("data/weather/fill.bin")?)
+    } catch {
+        std.sys.IoError { .. } => .None
+    }
+    let borders_opt: Option<Vec<u8>> = try {
+        .Some(std.sys.Fs.read("data/weather/borders.bin")?)
+    } catch {
+        std.sys.IoError { .. } => .None
+    }
+    if fill_opt is .None || borders_opt is .None {
+        return WeatherCache.empty()
+    }
+    let fill = fill_opt ?? []
+    let borders = borders_opt ?? []
+    let hf = parse_smcg_header(fill)
+    let hb = parse_smcg_header(borders)
+    if hf is .None || hb is .None {
+        return WeatherCache.empty()
+    }
+    let parsed: Option<WeatherCache> = try {
+        parse_cache_doc(doc)?
+    } catch {
+        std.json.Bad { .. } => .None,
+        std.Malformed { .. } => .None
+    }
+    if parsed is .None {
+        return WeatherCache.empty()
+    }
+    let cache = parsed ?? WeatherCache.empty()
+    cache.fill = fill
+    cache.borders = borders
+    cache
+}
+
+// ------------------------------------------------------------ live refresh
+
+priv fn fetch_weather_raw() -> Option<Vec<u8>> needs { http.Client, std.sys.Stdio } {
+    try {
+        let timeout = http.ClientTimeout { connect_ms: 5000, headers_ms: 10000, total_ms: 30000, idle_ms: 15000 }
+        let req = http.ClientRequest.get(WEATHER_API_URL)
+            .with_header("User-Agent", "situation-monitor-canada/0.1")?
+            .with_timeout(timeout)
+        let resp = http.Client.execute(req)?
+        if resp.status != 200 {
+            return .None
+        }
+        .Some(resp.body)
+    } catch {
+        err => {
+            let _ = err
+            std.sys.Stdio.eprintln("weather: feed request error")
+            .None
+        }
+    }
+}
+
+/// Record a failed weather refresh attempt on the cache (last-good data stays
+/// intact) and return the failure outcome for the refresh worker.
+fn weather_fail(mut cache: WeatherCache, message: str, now_epoch: u64) -> RefreshOutcome {
+    cache.last_error = message.clone()
+    cache.last_failure_epoch = now_epoch
+    cache.refresh_failed = true
+    RefreshOutcome.Failed { message: message.clone() }
+}
+
+/// Fetch the live feed, process it in Blood and atomically rewrite
+/// `data/weather/{fill.bin,borders.bin,alerts.json}`. On any failure the
+/// previous cache is left untouched, failure metadata is recorded and
+/// `.Failed` is returned; `.Aborted` means the HTTP server exited and the
+/// worker is shutting down (no failure state is recorded).
+pub fn refresh_weather(mut cache: WeatherCache, server_pid: u64) -> RefreshOutcome needs { http.Client, std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    if smc_abort_requested(server_pid) { return .Aborted }
+    let now_ns = std.sys.Clock.wall().ns
+    let now_epoch = (now_ns / 1_000_000_000).to_u64()
+    cache.last_attempt_epoch = now_epoch
+    let raw_opt = fetch_weather_raw()
+    if smc_abort_requested(server_pid) { return .Aborted }
+    if raw_opt is .None {
+        std.sys.Stdio.eprintln("weather: live fetch failed")
+        return weather_fail(mut cache, "weather refresh failed: upstream feed unavailable", now_epoch)
+    }
+    let raw = raw_opt ?? []
+    let processed: Option<Processed> = try {
+        .Some(process_alerts(raw, now_ns)?)
+    } catch {
+        std.json.Bad { .. } => .None
+    }
+    if smc_abort_requested(server_pid) { return .Aborted }
+    if processed is .None {
+        std.sys.Stdio.eprintln("weather: feed parse failed; keeping previous cache")
+        return weather_fail(mut cache, "weather refresh failed: invalid feed payload", now_epoch)
+    }
+    let p = processed ?? Processed {
+        doc: "",
+        fill: [],
+        borders: [],
+        alerts: [],
+        fetched_at: "",
+        fetched_at_epoch: 0,
+        expires_soonest: .None,
+        total: 0,
+        counts: [0, 0, 0, 0],
+    }
+    if smc_abort_requested(server_pid) { return .Aborted }
+    let wrote: bool = try {
+        std.sys.Fs.write_atomic("data/weather/fill.bin", p.fill)?
+        std.sys.Fs.write_atomic("data/weather/borders.bin", p.borders)?
+        std.sys.Fs.write_atomic("data/weather/alerts.json", p.doc)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+    if !wrote {
+        std.sys.Stdio.eprintln("weather: cache write failed; keeping previous cache")
+        return weather_fail(mut cache, "weather refresh failed: cache write failed", now_epoch)
+    }
+    let views_opt: Option<(str, Vec<AlertDetail>)> = try {
+        .Some(build_summary_and_details(p.doc)?)
+    } catch {
+        std.json.Bad { .. } => .None,
+        std.Malformed { .. } => .None
+    }
+    if views_opt is .None {
+        std.sys.Stdio.eprintln("weather: summary split failed; keeping previous cache")
+        return weather_fail(mut cache, "weather refresh failed: summary build failed", now_epoch)
+    }
+    let views = views_opt ?? ("", [])
+    cache.loaded = true
+    cache.doc = p.doc
+    cache.summary_doc = views.0
+    cache.details = views.1
+    cache.fill = p.fill
+    cache.borders = p.borders
+    cache.shapes = p.alerts
+    cache.fetched_at = p.fetched_at
+    cache.fetched_at_epoch = p.fetched_at_epoch
+    cache.expires_soonest = p.expires_soonest
+    cache.total = p.total
+    cache.counts = p.counts
+    cache.last_error = ""
+    cache.refresh_failed = false
+    .Ok
+}
+
+/// Ids of cached alerts whose rings contain map-space (x, y), in cache order
+/// (most severe first).
+pub fn pick_alerts(cache: WeatherCache, x: f64, y: f64) -> Vec<str> {
+    let out: Vec<str> = []
+    if !cache.loaded {
+        return out
+    }
+    for a in cache.shapes {
+        let b = a.bbox
+        if x < b[0] || x > b[2] || y < b[1] || y > b[3] {
+            continue
+        }
+        if point_in_rings(x, y, a.rings) {
+            out.push(a.id.clone())
+        }
+    }
+    out
+}

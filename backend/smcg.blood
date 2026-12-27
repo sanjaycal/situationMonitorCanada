@@ -1,0 +1,220 @@
+namespace backend
+
+/// Little-endian readers over byte slices (geometry files are little-endian).
+pub fn read_u16_le(d: [u8], at: u64) -> u16 {
+    d[at].to_u16() | (d[at + 1].to_u16() << 8)
+}
+
+pub fn read_u32_le(d: [u8], at: u64) -> u32 {
+    d[at].to_u32() | (d[at + 1].to_u32() << 8) | (d[at + 2].to_u32() << 16) | (d[at + 3].to_u32() << 24)
+}
+
+pub fn read_f32_le(d: [u8], at: u64) -> f32 {
+    std.f32.from_bits(read_u32_le(d, at))
+}
+
+@derive(Copy, Eq)
+pub struct Rgb {
+    r: u8
+    g: u8
+    b: u8
+}
+
+fn hex_nibble(c: u8) -> u8 {
+    if c >= '0' && c <= '9' {
+        c - '0'
+    } else if c >= 'a' && c <= 'f' {
+        c - 'a' + 10
+    } else if c >= 'A' && c <= 'F' {
+        c - 'A' + 10
+    } else {
+        0
+    }
+}
+
+/// Parse `#rrggbb` (or `rrggbb`) into RGB bytes.
+pub fn rgb_hex(hex: str) -> Rgb {
+    let off: u64 = if hex.len() >= 7 && hex.byte(0) == '#' { 1 } else { 0 }
+    if hex.len() < off + 6 {
+        return Rgb { r: 0, g: 0, b: 0 }
+    }
+    let r = (hex_nibble(hex.byte(off)) << 4) | hex_nibble(hex.byte(off + 1))
+    let g = (hex_nibble(hex.byte(off + 2)) << 4) | hex_nibble(hex.byte(off + 3))
+    let b = (hex_nibble(hex.byte(off + 4)) << 4) | hex_nibble(hex.byte(off + 5))
+    Rgb { r, g, b }
+}
+
+// ------------------------------------------------------------ SMCG buffers
+
+@derive(Copy, Eq)
+pub struct SmcgHeader {
+    version: u8
+    kind: u8
+    count: u32
+}
+
+/// Validate and decode the 16-byte SMCG header.
+pub fn parse_smcg_header(data: [u8]) -> Option<SmcgHeader> {
+    if data.len() < 16 {
+        return .None
+    }
+    if !(data[0] == 'S' && data[1] == 'M' && data[2] == 'C' && data[3] == 'G') {
+        return .None
+    }
+    if read_u16_le(data, 6) != 0 || read_u32_le(data, 12) != 0 {
+        return .None
+    }
+    .Some(SmcgHeader { version: data[4], kind: data[5], count: read_u32_le(data, 8) })
+}
+
+/// Growable SMCG geometry buffer: 12-byte vertices (f32 x, f32 y, rgba8).
+pub struct Geom {
+    kind: u8
+    verts: std.bytes.Bytes
+}
+
+pub fn Geom.new(kind: u8) -> Geom {
+    Geom { kind, verts: std.bytes.Bytes.with_capacity(12 * 1024) }
+}
+
+pub fn Geom.vertex(mut g: Geom, x: f64, y: f64, rgb: Rgb, a: u8) {
+    g.verts.push_u32_le(std.f32.to_bits(x.to_f32()))
+    g.verts.push_u32_le(std.f32.to_bits(y.to_f32()))
+    g.verts.push_byte(rgb.r)
+    g.verts.push_byte(rgb.g)
+    g.verts.push_byte(rgb.b)
+    g.verts.push_byte(a)
+}
+
+pub fn Geom.count(g: Geom) -> u32 {
+    (g.verts.len() / 12).to_u32()
+}
+
+/// Append a closed-ring border segment (two vertices).
+pub fn Geom.segment(mut g: Geom, a: Pt, b: Pt, rgb: Rgb, alpha: u8) {
+    g.vertex(a.x, a.y, rgb, alpha)
+    g.vertex(b.x, b.y, rgb, alpha)
+}
+
+/// Append fill triangles (flat triple list from `ear_clip`).
+pub fn Geom.triangles(mut g: Geom, tris: [Pt], rgb: Rgb, alpha: u8) {
+    for p in tris {
+        g.vertex(p.x, p.y, rgb, alpha)
+    }
+}
+
+pub fn Geom.finish(move g: Geom) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(16 + g.verts.len())
+    out.push_bytes(b"SMCG")
+    out.push_byte(1)
+    out.push_byte(g.kind)
+    out.push_u16_le(0)
+    out.push_u32_le((g.verts.len() / 12).to_u32())
+    out.push_u32_le(0)
+    out.push_bytes(g.verts.view_of())
+    std.bytes.Bytes.into_vec(move out)
+}
+
+// ------------------------------------------------------------ SMCP pick file
+
+@derive(Copy)
+pub struct PickRiding {
+    ed: u32
+    bbox: [f32; 4]
+    rings_off: u64
+    ring_count: u32
+}
+
+/// Parsed `ridings_pick.bin`: riding polygons in `ed` order with even-odd rings.
+pub struct PickIndex {
+    data: Vec<u8>
+    ridings: Vec<PickRiding>
+}
+
+pub fn PickIndex.empty() -> PickIndex {
+    PickIndex { data: [], ridings: [] }
+}
+
+pub fn PickIndex.parse(move data: Vec<u8>) -> Option<PickIndex> {
+    if data.len() < 16 {
+        return .None
+    }
+    if !(data[0] == 'S' && data[1] == 'M' && data[2] == 'C' && data[3] == 'P') {
+        return .None
+    }
+    if data[4] != 1 {
+        return .None
+    }
+    let count = read_u32_le(data, 8).to_u64()
+    let ridings: Vec<PickRiding> = []
+    let off: u64 = 16
+    for _ in 0..count {
+        if off + 24 > data.len() {
+            return .None
+        }
+        let ed = read_u32_le(data, off)
+        let bbox: [f32; 4] = [
+            read_f32_le(data, off + 4),
+            read_f32_le(data, off + 8),
+            read_f32_le(data, off + 12),
+            read_f32_le(data, off + 16),
+        ]
+        let ring_count = read_u32_le(data, off + 20)
+        off += 24
+        let rings_off = off
+        for _ in 0..ring_count.to_u64() {
+            if off + 4 > data.len() {
+                return .None
+            }
+            let n = read_u32_le(data, off).to_u64()
+            off += 4
+            if off + n * 8 > data.len() {
+                return .None
+            }
+            off += n * 8
+        }
+        ridings.push(PickRiding { ed, bbox, rings_off, ring_count })
+    }
+    .Some(PickIndex { data, ridings })
+}
+
+fn point_in_rings_bytes(x: f64, y: f64, data: [u8], rings_off: u64, ring_count: u64) -> bool {
+    let inside = false
+    let off = rings_off
+    for _ in 0..ring_count {
+        let n = read_u32_le(data, off).to_u64()
+        off += 4
+        if n >= 3 {
+            let xj = read_f32_le(data, off + (n - 1) * 8).to_f64()
+            let yj = read_f32_le(data, off + (n - 1) * 8 + 4).to_f64()
+            for i in 0..n {
+                let xi = read_f32_le(data, off + i * 8).to_f64()
+                let yi = read_f32_le(data, off + i * 8 + 4).to_f64()
+                if (yi > y) != (yj > y) {
+                    if x < (xj - xi) * (y - yi) / (yj - yi) + xi {
+                        inside = !inside
+                    }
+                }
+                xj = xi
+                yj = yi
+            }
+        }
+        off += n * 8
+    }
+    inside
+}
+
+/// `ed` of the riding containing map-space (x, y), if any (bbox prefilter +
+/// even-odd point-in-polygon).
+pub fn PickIndex.pick(p: PickIndex, x: f64, y: f64) -> Option<u32> {
+    for r in p.ridings {
+        let b = r.bbox
+        if x < b[0].to_f64() || x > b[2].to_f64() || y < b[1].to_f64() || y > b[3].to_f64() {
+            continue
+        }
+        if point_in_rings_bytes(x, y, p.data, r.rings_off, r.ring_count.to_u64()) {
+            return .Some(r.ed)
+        }
+    }
+    .None
+}

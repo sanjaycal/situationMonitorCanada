@@ -1,0 +1,376 @@
+namespace backend
+
+/// Poll token of the listening socket (client tokens are fd + 1).
+const LISTENER_TOKEN: u64 = 9223372036854775808
+const LOOPBACK_BITS: u32 = 2130706433
+const READ_CHUNK: u64 = 16_384
+const MAX_HEAD_BYTES: u64 = 65_536
+const IDLE_CLOSE_NS: u64 = 30_000_000_000
+const POLL_TICK_NS: u64 = 1_000_000_000
+const DEFAULT_DIST: str = "../frontend/dist"
+
+/// What one non-blocking socket call did.
+@derive(Copy)
+priv enum Step {
+    Moved { n: u64 }
+    Blocked
+    Ended
+    Failed
+}
+
+/// One client connection: request bytes read so far and response bytes to send.
+priv struct Conn {
+    inbox: std.bytes.Bytes
+    outbox: std.bytes.Bytes
+    writing: bool
+    touched_ns: u64
+}
+
+priv fn Conn.new(now_ns: u64) -> Conn {
+    Conn {
+        inbox: std.bytes.Bytes.with_capacity(2048),
+        outbox: std.bytes.Bytes.with_capacity(4096),
+        writing: false,
+        touched_ns: now_ns,
+    }
+}
+
+priv fn step_of(err: std.sys.IoError) -> Step {
+    match err.kind {
+        .WouldBlock => .Blocked,
+        .Other(code) => if code == std.os.EINTR { .Blocked } else { .Failed },
+        _ => .Failed,
+    }
+}
+
+/// Registers or updates raw `fd` in `poll` under token `raw`.
+priv fn watch(mut poll: std.sys.Poller, fd: i32, raw: u64, interest: std.sys.Interest) -> bool needs { std.sys.Poll } {
+    let token = std.sys.Token { raw }
+    try {
+        std.sys.Poll.modify(mut poll, fd, token, interest)?
+        true
+    } catch {
+        std.sys.IoError { .. } => {
+            try {
+                std.sys.Poll.register(mut poll, fd, token, interest)?
+                true
+            } catch {
+                std.sys.IoError { .. } => false
+            }
+        }
+    }
+}
+
+/// Closes raw `fd` through `std.sys.Net`; an already-closed descriptor is fine.
+priv fn close_fd(fd: i32) needs { std.sys.Net } {
+    let f = std.os.from_raw(fd)
+    std.sys.Net.close_quiet(move f)
+}
+
+priv fn read_some(fd: i32, mut into: std.bytes.Bytes) -> Step needs { std.sys.Net } {
+    let f = std.os.from_raw(fd)
+    let got: Step = try {
+        let n = std.sys.Net.recv_upto(f, mut into, READ_CHUNK)?
+        if n == 0 { .Ended } else { .Moved(n) }
+    } catch {
+        err => step_of(err)
+    }
+    let _ = std.os.into_raw(move f)
+    got
+}
+
+priv fn write_some(fd: i32, tx: std.bytes.Bytes, from: u64) -> Step needs { std.sys.Net } {
+    let f = std.os.from_raw(fd)
+    let put: Step = try {
+        .Moved(std.sys.Net.send_from(f, tx, from)?)
+    } catch {
+        err => step_of(err)
+    }
+    let _ = std.os.into_raw(move f)
+    put
+}
+
+priv fn queue_response(mut c: Conn, move resp: Response, head_only: bool) {
+    c.outbox.clear()
+    c.outbox.push_bytes(encode_response(move resp, head_only))
+    c.writing = true
+}
+
+/// Writes `c.outbox` until empty or the socket is full. Returns whether the
+/// connection should stay open (still flushing); `false` means it is done.
+priv fn flush(fd: i32, mut c: Conn, mut poll: std.sys.Poller) -> bool needs { std.sys.Poll, std.sys.Net, std.sys.Clock } {
+    let sent: Step = loop (at: u64 = 0) {
+        if at == c.outbox.len() {
+            break .Moved(at)
+        }
+        match write_some(fd, c.outbox, at) {
+            .Moved(n) => if n == 0 { break .Failed } else { continue(at + n) },
+            .Blocked => break .Moved(at),
+            _ => break .Failed,
+        }
+    }
+    match sent {
+        .Moved(n) => {
+            c.outbox.consume(n)
+            c.touched_ns = std.sys.Clock.now()
+            if c.outbox.len() == 0 {
+                false
+            } else {
+                watch(mut poll, fd, fd.to_u64() + 1, std.sys.Interest.of(.Writable))
+            }
+        },
+        _ => false,
+    }
+}
+
+/// Closes client `fd` and forgets it.
+priv fn hang_up(mut conns: Map<i32, Conn>, mut poll: std.sys.Poller, fd: i32) needs { std.sys.Poll, std.sys.Net } {
+    let _ = conns.remove(fd)
+    std.sys.Poll.deregister(mut poll, fd) ?? ()
+    close_fd(fd)
+}
+
+/// Accepts every pending connection until `EAGAIN` empties the backlog.
+priv fn accept_all(mut conns: Map<i32, Conn>, mut poll: std.sys.Poller, listener: i32, now_ns: u64) needs { std.sys.Poll, std.sys.Net } {
+    loop {
+        let l = std.os.from_raw(listener)
+        let next: Option<std.os.Fd> = try {
+            .Some(std.sys.Net.accept_nonblocking(l)?)
+        } catch {
+            std.sys.IoError { .. } => .None
+        }
+        let _ = std.os.into_raw(move l)
+        match next {
+            .None => break,
+            .Some(client) => {
+                let fd = std.os.into_raw(move client)
+                if watch(mut poll, fd, fd.to_u64() + 1, std.sys.Interest.of(.Readable)) {
+                    conns.insert(fd, Conn.new(now_ns))
+                } else {
+                    close_fd(fd)
+                }
+                continue
+            },
+        }
+    }
+}
+
+priv fn readable_step(mut srv: Server, fd: i32, mut c: Conn, mut poll: std.sys.Poller) -> bool needs { std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll } {
+    let view = c.inbox.view_of()
+    let he = find_header_end(view)
+    if he < c.inbox.len() {
+        let head_opt: Option<str> = try {
+            .Some(std.bytes.to_str_ascii(view[0..he])?)
+        } catch {
+            std.Malformed { .. } => .None
+        }
+        if head_opt is .Some(head) {
+            let lines = head.split("\r\n")
+            let rl: Option<(str, str, str)> = if lines.len() > 0 { parse_request_line(lines[0]) } else { .None }
+            if rl is .Some(parsed) {
+                let accept = header_value(lines, "accept-encoding")
+                let resp = srv.handle(parsed.0, parsed.1, accept)
+                let head_only = parsed.0 == "HEAD"
+                c.inbox.clear()
+                queue_response(mut c, move resp, head_only)
+            } else {
+                c.inbox.clear()
+                let bad = json_error(400, "bad request")
+                bad.api = false
+                queue_response(mut c, move bad, false)
+            }
+        } else {
+            c.inbox.clear()
+            let bad = json_error(400, "bad request")
+            bad.api = false
+            queue_response(mut c, move bad, false)
+        }
+        flush(fd, mut c, mut poll)
+    } else if c.inbox.len() > MAX_HEAD_BYTES {
+        c.inbox.clear()
+        let bad = json_error(400, "request header too large")
+        bad.api = false
+        queue_response(mut c, move bad, false)
+        flush(fd, mut c, mut poll)
+    } else {
+        watch(mut poll, fd, fd.to_u64() + 1, std.sys.Interest.of(.Readable))
+    }
+}
+
+/// Handles one poll event for client `fd`: either read more request bytes (and
+/// answer once the head is complete) or flush pending response bytes.
+priv fn on_client(
+    mut srv: Server,
+    mut conns: Map<i32, Conn>,
+    mut poll: std.sys.Poller,
+    fd: i32,
+    writable: bool,
+    dead: bool,
+) needs { std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll } {
+    if dead {
+        hang_up(mut conns, mut poll, fd)
+        return
+    }
+    if !conns.contains(fd) {
+        return
+    }
+    let held = conns.remove(fd)
+    let .Some(c) = held else { return }
+    let open = if writable {
+        flush(fd, mut c, mut poll)
+    } else {
+        match read_some(fd, mut c.inbox) {
+            .Moved(_) => {
+                c.touched_ns = std.sys.Clock.now()
+                readable_step(mut srv, fd, mut c, mut poll)
+            },
+            .Blocked => watch(mut poll, fd, fd.to_u64() + 1, std.sys.Interest.of(.Readable)),
+            _ => false,
+        }
+    }
+    if open {
+        conns.insert(fd, move c)
+    } else {
+        std.sys.Poll.deregister(mut poll, fd) ?? ()
+        close_fd(fd)
+    }
+}
+
+/// Closes connections idle for more than `IDLE_CLOSE_NS` (e.g. browser preconnects).
+priv fn sweep_idle(mut conns: Map<i32, Conn>, mut poll: std.sys.Poller) needs { std.sys.Poll, std.sys.Net, std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    let fds = conns.keys()
+    for fd in fds {
+        let stale = false
+        if conns.get_view(fd) is .Some(c) {
+            if now > c.touched_ns && now - c.touched_ns > IDLE_CLOSE_NS {
+                stale = true
+            }
+        }
+        if stale {
+            hang_up(mut conns, mut poll, fd)
+        }
+    }
+}
+
+priv fn run_loop(listener: i32, mut poll: std.sys.Poller, mut srv: Server) -> std.sys.IoError needs { std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll } {
+    let conns: Map<i32, Conn> = Map.new()
+    let ready = Vec.with_capacity(std.sys.POLL_BATCH)
+    loop {
+        let failed: Option<std.sys.IoError> = try {
+            let _ = std.sys.Poll.wait(mut poll, mut ready, .Some(POLL_TICK_NS))?
+            let now_ns = std.sys.Clock.now()
+            for i in 0..ready.len() {
+                let ev = ready[i]
+                if ev.token.raw == LISTENER_TOKEN {
+                    accept_all(mut conns, mut poll, listener, now_ns)
+                } else {
+                    on_client(mut srv, mut conns, mut poll, (ev.token.raw - 1).to_i32(), ev.writable, ev.hangup || ev.error)
+                }
+            }
+            sweep_idle(mut conns, mut poll)
+            .None
+        } catch {
+            err => .Some(err),
+        }
+        match failed {
+            .Some(value) => break value,
+            .None => continue,
+        }
+    }
+}
+
+priv fn serve(port: u16, mut srv: Server) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Net, std.sys.Poll } fails { std.sys.IoError } {
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(LOOPBACK_BITS), port), std.sys.ListenOptions {})?
+    let blocked: Option<std.sys.IoError> = try {
+        std.sys.Net.set_nonblocking(listener, true)?
+        .None
+    } catch {
+        err => .Some(err)
+    }
+    let raw = std.os.into_raw(move listener)
+    if blocked is .Some(err) {
+        close_fd(raw)
+        fail err
+    }
+    let poll_opt: Option<std.sys.Poller> = try {
+        .Some(std.sys.Poll.open()?)
+    } catch {
+        std.sys.IoError { .. } => .None
+    }
+    let .Some(queue) = poll_opt else {
+        close_fd(raw)
+        fail std.sys.io(std.sys.IoKind.Invalid, "poll")
+    }
+    if !watch(mut queue, raw, LISTENER_TOKEN, std.sys.Interest.of(.Readable)) {
+        std.sys.Poll.close(mut queue) ?? ()
+        close_fd(raw)
+        fail std.sys.io(std.sys.IoKind.Invalid, "listener")
+    }
+    let banner = "Situation Monitor Canada backend\n  listening: http://127.0.0.1:${port}/\n  api:       http://127.0.0.1:${port}/api/status\n  static:    ${srv.dist}\n"
+    let _ = std.sys.Stdio.write_out(banner) ?? ()
+    let stopped = run_loop(raw, mut queue, mut srv)
+    std.sys.Poll.close(mut queue) ?? ()
+    close_fd(raw)
+    fail stopped
+}
+
+priv fn port_from_env() -> u64 needs { std.sys.Env } {
+    let text = std.sys.Env.var_non_empty("PORT") ?? "8787"
+    let parsed: Option<u64> = try {
+        .Some(std.num.parse_u64(text.trim())?)
+    } catch {
+        std.Malformed { .. } => .None,
+        std.Overflow {} => .None
+    }
+    let n = if parsed is .Some(v) { v } else { 0 }
+    if n >= 1 && n <= 65535 { n } else { 0 }
+}
+
+/// Standalone HTTP/1.1 server entry point: `PORT` (default 8787) on 127.0.0.1,
+/// `FRONTEND_DIST` (default ../frontend/dist) for static files.
+pub fn main() -> u8 needs { std.sys.Host } {
+    // Plain HTTP is permitted for outbound feeds so providers on TLS 1.2-only
+    // hosts can fall back to their public HTTP endpoint (the runtime client is
+    // TLS 1.3 only); HTTPS remains the first choice everywhere.
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, http.Client.Reactor(http.ClientReactorConfig { allow_http: true }) } {
+        let role_opt = std.sys.Env.var_non_empty("SMC_ROLE")
+        let role = if role_opt is .Some(r) { r } else { "server".clone() }
+        if role == "worker" {
+            return transit_worker_main()
+        }
+        if role == "refresh" {
+            return refresh_worker_main()
+        }
+        // Server role: pure artifact server (no outbound network in request path).
+        let p = port_from_env()
+        if p == 0 {
+            std.sys.Stdio.eprintln("situation-monitor: PORT must be 1 to 65535")
+            return 1
+        }
+        let dist = std.sys.Env.var_non_empty("FRONTEND_DIST") ?? DEFAULT_DIST
+        let srv = Server.load(dist)
+        srv.transit = transit_state_enable_env_keys(srv.transit)
+        // publish server pid for workers; pre-create marker dirs so cold requests stay light
+        let _ = try { std.sys.Fs.make_dir_all("data/transit/tmp")?; true } catch { std.sys.IoError { .. } => false }
+        let _ = try { std.sys.Fs.make_dir_all("data/ready/refresh")?; true } catch { std.sys.IoError { .. } => false }
+        let _ = try {
+            std.sys.Fs.write_atomic("data/transit/tmp/server.pid", std.bytes.of_str("${std.sys.Process.pid()}"))?
+            true
+        } catch { std.sys.IoError { .. } => false }
+        let failed: Option<std.sys.IoError> = try {
+            serve(p.to_u16(), mut srv)?
+            .None
+        } catch {
+            err => .Some(err)
+        }
+        match failed {
+            .Some(e) => {
+                let _ = e
+                std.sys.Stdio.eprintln("situation-monitor: failed to start or serve (is the port already in use?)")
+                1
+            },
+            .None => 0,
+        }
+    }
+}

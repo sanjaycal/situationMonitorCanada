@@ -1,0 +1,3986 @@
+namespace backend
+
+// Live transit for Canadian cities (GTFS-RT + static GTFS), in Elections
+// Canada 2025 LCC map space. Static zips are downloaded/extracted by
+// scripts/transit_static.mjs (only stops/routes/trips/shapes); GTFS-RT
+// protobuf feeds are decoded in-process.
+
+pub const TRANSIT_VEHICLES_TTL: u64 = 10
+pub const TRANSIT_TRIPS_TTL: u64 = 10
+pub const TRANSIT_ALERTS_TTL: u64 = 50
+pub const TRANSIT_REFRESH_FLOOR: u64 = 2
+pub const TRANSIT_STATIC_TTL: u64 = 86_400
+pub const TRANSIT_SHAPE_TOLERANCE_M: f64 = 10.0
+
+// ------------------------------------------------------------ city registry
+
+pub struct TransitFeedUrl {
+    pub url: str
+    pub headers: Vec<(str, str)>
+}
+
+pub struct TransitCityDef {
+    pub id: str
+    pub name: str
+    pub agency: str
+    pub provider_short: str
+    pub province: str
+    pub timezone: str
+    pub attribution: str
+    pub license_url: str
+    pub source_urls: Vec<str>
+    pub modes: Vec<str>
+    pub metro_m: f64
+    pub street_m: f64
+    pub lon_min: f64
+    pub lon_max: f64
+    pub lat_min: f64
+    pub lat_max: f64
+    pub vehicle_urls: Vec<TransitFeedUrl>
+    pub trip_urls: Vec<TransitFeedUrl>
+    pub alert_urls: Vec<TransitFeedUrl>
+    pub alerts_supported: bool
+    pub static_urls: Vec<str>
+    pub note: str
+}
+
+pub struct TransitStop {
+    pub id: str
+    pub code: str
+    pub name: str
+    pub x: f64
+    pub y: f64
+}
+
+pub struct TransitRoute {
+    pub id: str
+    pub label: str
+    pub name: str
+    pub colour: str
+    pub text_colour: str
+    pub mode: str
+    pub route_type: u64
+    pub polylines: Vec<Vec<Pt>>
+}
+
+pub struct TransitTrip {
+    pub route_id: str
+    pub direction: str
+    pub headsign: str
+    pub shape_id: str
+}
+
+pub struct TransitStaticCache {
+    pub loaded: bool
+    pub fetched_at_epoch: u64
+    pub fetched_at: str
+    pub stops: Vec<TransitStop>
+    pub routes: Vec<TransitRoute>
+    pub trip_map: Map<str, TransitTrip>,
+    pub stop_index: Map<str, u64>,
+    pub route_index: Map<str, u64>,
+    pub shape_polylines: Map<str, Vec<Pt>>,
+    pub route_dir_shape: Map<str, str>,
+    pub stops_json: str
+    pub routes_json: str
+}
+
+pub fn TransitStaticCache.empty() -> TransitStaticCache {
+    TransitStaticCache {
+        loaded: false,
+        fetched_at_epoch: 0,
+        fetched_at: "",
+        stops: [],
+        routes: [],
+        trip_map: Map.new(),
+        stop_index: Map.new(),
+        route_index: Map.new(),
+        shape_polylines: Map.new(),
+        route_dir_shape: Map.new(),
+        stops_json: "",
+        routes_json: "",
+    }
+}
+
+// ------------------------------------------------------------ GTFS-RT model
+
+@derive(Copy)
+pub struct PbField {
+    pub num: u64
+    pub wire: u64
+    pub v: u64
+    pub f32v: f32
+    pub f64v: f64
+    pub data: [u8]
+}
+
+pub struct RtStopTimeUpdate {
+    pub stop_id: str
+    pub stop_sequence: u64
+    pub has_stop_sequence: bool
+    pub arrival_time: u64
+    pub departure_time: u64
+    pub has_arrival: bool
+    pub has_departure: bool
+    pub schedule_relationship: u64
+}
+
+pub struct RtTripUpdate {
+    pub trip_id: str
+    pub route_id: str
+    pub direction_id: str
+    pub start_date: str
+    pub start_time: str
+    pub shape_id: str
+    pub schedule_relationship: u64
+    pub vehicle_id: str
+    pub vehicle_label: str
+    pub timestamp: u64
+    pub delay: u64
+    pub stop_updates: Vec<RtStopTimeUpdate>
+    pub from_subway: bool
+}
+
+pub struct RtVehicle {
+    pub id: str
+    pub entity_id: str
+    pub vehicle: str
+    pub label: str
+    pub trip_id: str
+    pub route_id: str
+    pub direction_id: str
+    pub lat: f64
+    pub lon: f64
+    pub bearing: f64
+    pub speed: f64
+    pub has_bearing: bool
+    pub has_speed: bool
+    pub timestamp: u64
+    pub stop_id: str
+    pub current_status: u64
+    pub current_stop_sequence: u64
+    pub occupancy: u64
+}
+
+@derive(Copy)
+pub struct RtAlertPeriod {
+    pub start: u64
+    pub end: u64
+}
+
+pub struct RtAlert {
+    pub id: str
+    pub effect: u64
+    pub has_effect: bool
+    pub cause: u64
+    pub has_cause: bool
+    pub severity: u64
+    pub has_severity: bool
+    pub header_en: str
+    pub header_fr: str
+    pub desc_en: str
+    pub desc_fr: str
+    pub url: str
+    pub periods: Vec<RtAlertPeriod>
+    pub route_ids: Vec<str>
+    pub stop_ids: Vec<str>
+    pub agency_ids: Vec<str>
+    pub trip_ids: Vec<str>
+}
+
+pub struct TransitVehicleCache {
+    pub loaded: bool
+    pub snapshot_version: u64
+    pub fetched_at_epoch: u64
+    pub fetched_at: str
+    pub header_epoch: u64
+    pub stale: bool
+    pub error: str
+    pub last_attempt_epoch: u64
+    pub vehicles: Vec<RtVehicle>
+    pub notices: Vec<str>
+}
+
+pub fn TransitVehicleCache.empty() -> TransitVehicleCache {
+    TransitVehicleCache {
+        loaded: false,
+        snapshot_version: 0,
+        fetched_at_epoch: 0,
+        fetched_at: "",
+        header_epoch: 0,
+        stale: false,
+        error: "",
+        last_attempt_epoch: 0,
+        vehicles: [],
+        notices: [],
+    }
+}
+
+pub struct TransitTripCache {
+    pub loaded: bool
+    pub snapshot_version: u64
+    pub fetched_at_epoch: u64
+    pub fetched_at: str
+    pub header_epoch: u64
+    pub stale: bool
+    pub error: str
+    pub last_attempt_epoch: u64
+    pub updates: Vec<RtTripUpdate>
+    pub notices: Vec<str>
+}
+
+pub fn TransitTripCache.empty() -> TransitTripCache {
+    TransitTripCache {
+        loaded: false,
+        snapshot_version: 0,
+        fetched_at_epoch: 0,
+        fetched_at: "",
+        header_epoch: 0,
+        stale: false,
+        error: "",
+        last_attempt_epoch: 0,
+        updates: [],
+        notices: [],
+    }
+}
+
+pub struct TransitAlertCache {
+    pub loaded: bool
+    pub snapshot_version: u64
+    pub fetched_at_epoch: u64
+    pub fetched_at: str
+    pub header_epoch: u64
+    pub stale: bool
+    pub error: str
+    pub last_attempt_epoch: u64
+    pub alerts: Vec<RtAlert>
+    pub notices: Vec<str>
+}
+
+pub fn TransitAlertCache.empty() -> TransitAlertCache {
+    TransitAlertCache {
+        loaded: false,
+        snapshot_version: 0,
+        fetched_at_epoch: 0,
+        fetched_at: "",
+        header_epoch: 0,
+        stale: false,
+        error: "",
+        last_attempt_epoch: 0,
+        alerts: [],
+        notices: [],
+    }
+}
+
+pub struct TransitCityState {
+    pub id: str
+    pub static_cache: TransitStaticCache
+    pub vehicles: TransitVehicleCache
+    pub trips: TransitTripCache
+    pub alerts: TransitAlertCache
+    pub last_static_spawn_epoch: u64
+    pub static_error: str
+    pub veh_doc_token: str
+    pub veh_doc: str
+    pub alerts_doc_token: str
+    pub alerts_doc: str
+    pub alert_detail_token: str
+    pub alert_detail_cache: Map<str, str>
+    pub arrivals_token: str
+    pub arrivals_cache: Map<str, str>
+    pub ready_arrivals_gen: u64
+    pub ready_arrivals_base: str
+    pub ready_arrivals_stops_idx: Vec<u8>
+    pub ready_arrivals_idx: Vec<u8>
+}
+
+pub struct TransitState {
+    pub vancouver_key: str
+    pub ottawa_key: str
+    pub montreal_key: str
+    pub prefetch_enabled: bool
+    pub cities: Vec<TransitCityState>
+}
+
+pub fn TransitState.empty() -> TransitState {
+    TransitState { vancouver_key: "", ottawa_key: "", montreal_key: "", prefetch_enabled: false, cities: [] }
+}
+
+fn tr_city_state(id: str) -> TransitCityState {
+    TransitCityState {
+        id: id.clone(),
+        static_cache: TransitStaticCache.empty(),
+        vehicles: TransitVehicleCache.empty(),
+        trips: TransitTripCache.empty(),
+        alerts: TransitAlertCache.empty(),
+        last_static_spawn_epoch: 0,
+        static_error: "",
+        veh_doc_token: "",
+        veh_doc: "",
+        alerts_doc_token: "",
+        alerts_doc: "",
+        alert_detail_token: "",
+        alert_detail_cache: Map.new(),
+        arrivals_token: "",
+        arrivals_cache: Map.new(),
+        ready_arrivals_gen: 0,
+        ready_arrivals_base: "",
+        ready_arrivals_stops_idx: [],
+        ready_arrivals_idx: [],
+    }
+}
+
+fn tr_keyed_configured(state: TransitState, id: str) -> bool {
+    if id == "vancouver" {
+        !state.vancouver_key.is_empty()
+    } else if id == "ottawa" {
+        !state.ottawa_key.is_empty()
+    } else if id == "montreal" {
+        !state.montreal_key.is_empty()
+    } else {
+        true
+    }
+}
+
+fn tr_build_cities(vancouver_key: str, ottawa_key: str, montreal_key: str) -> Vec<TransitCityState> {
+    let probe = TransitState { vancouver_key: vancouver_key.clone(), ottawa_key: ottawa_key.clone(), montreal_key: montreal_key.clone(), prefetch_enabled: false, cities: [] }
+    let ids: Vec<str> = []
+    for id in ["toronto", "victoria", "calgary", "edmonton", "waterloo", "vancouver", "ottawa", "montreal"] {
+        let keyed = id == "vancouver" || id == "ottawa" || id == "montreal"
+        if !keyed || tr_keyed_configured(probe, id) {
+            ids.push(id.clone())
+        }
+    }
+    let cities: Vec<TransitCityState> = []
+    for id in ids {
+        cities.push(tr_city_state(id))
+    }
+    cities
+}
+
+pub fn transit_state_with_keys(vancouver_key: str, ottawa_key: str, montreal_key: str) -> TransitState {
+    let cities = tr_build_cities(vancouver_key, ottawa_key, montreal_key)
+    TransitState {
+        vancouver_key: vancouver_key.clone(),
+        ottawa_key: ottawa_key.clone(),
+        montreal_key: montreal_key.clone(),
+        prefetch_enabled: false,
+        cities,
+    }
+}
+
+/// Parse optional `data/transit/keys.json` (`translink`,`octranspo`,`stm`).
+pub fn tr_parse_keys_json(doc: str) -> (str, str, str) {
+    let out_t = ""
+    let out_o = ""
+    let out_m = ""
+    let parsed: Option<(str, str, str)> = try {
+        let bytes = std.bytes.of_str(doc)
+        let root = std.json.Cursor.new(bytes)
+        let t_opt = root.opt_str("translink")?
+        let o_opt = root.opt_str("octranspo")?
+        let m_opt = root.opt_str("stm")?
+        let t = if t_opt is .Some(v) { v.trim().clone() } else { "" }
+        let o = if o_opt is .Some(v) { v.trim().clone() } else { "" }
+        let m = if m_opt is .Some(v) { v.trim().clone() } else { "" }
+        .Some((t, o, m))
+    } catch {
+        std.json.Bad { .. } => .None
+    }
+    if parsed is .Some(p) { (p.0.clone(), p.1.clone(), p.2.clone()) } else { (out_t, out_o, out_m) }
+}
+
+/// Read optional API keys at startup: env vars take precedence over
+/// `data/transit/keys.json` (keys are never logged or returned).
+pub fn transit_state_enable_env_keys(state: TransitState) -> TransitState needs { std.sys.Env, std.sys.Fs } {
+    let v0 = state.vancouver_key.clone()
+    let o0 = state.ottawa_key.clone()
+    let m0 = state.montreal_key.clone()
+    let keys_doc = tr_read_text_opt("data/transit/keys.json")
+    let v1 = if keys_doc is .Some(doc) {
+        let parsed = tr_parse_keys_json(doc)
+        if !parsed.0.is_empty() { parsed.0.clone() } else { v0.clone() }
+    } else { v0.clone() }
+    let o1 = if keys_doc is .Some(doc) {
+        let parsed = tr_parse_keys_json(doc)
+        if !parsed.1.is_empty() { parsed.1.clone() } else { o0.clone() }
+    } else { o0.clone() }
+    let m1 = if keys_doc is .Some(doc) {
+        let parsed = tr_parse_keys_json(doc)
+        if !parsed.2.is_empty() { parsed.2.clone() } else { m0.clone() }
+    } else { m0.clone() }
+    let v_opt = std.sys.Env.var_non_empty("SMC_TRANSLINK_API_KEY")
+    let o_opt = std.sys.Env.var_non_empty("SMC_OCTRANSPO_KEY")
+    let m_opt = std.sys.Env.var_non_empty("SMC_STM_API_KEY")
+    let v = if v_opt is .Some(k) { k } else { v1 }
+    let o = if o_opt is .Some(k) { k } else { o1 }
+    let m = if m_opt is .Some(k) { k } else { m1 }
+    let cities = tr_build_cities(v, o, m)
+    TransitState { vancouver_key: v.clone(), ottawa_key: o.clone(), montreal_key: m.clone(), prefetch_enabled: state.prefetch_enabled, cities }
+}
+
+priv fn transit_listed_ids(state: TransitState) -> Vec<str> {
+    let out: Vec<str> = []
+    for c in state.cities {
+        out.push(c.id.clone())
+    }
+    out
+}
+
+pub fn transit_state_city_idx(state: TransitState, id: str) -> Option<u64> {
+    for i in 0..state.cities.len() {
+        if state.cities[i].id == id {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+fn tr_feed(url: str) -> TransitFeedUrl {
+    TransitFeedUrl { url: url.clone(), headers: [] }
+}
+
+fn tr_feed_headers(url: str, headers: Vec<(str, str)>) -> TransitFeedUrl {
+    TransitFeedUrl { url: url.clone(), headers: headers.clone() }
+}
+
+/// City registry metadata + live/static feed URLs (keys appended only for
+/// configured keyed cities). `.None` for unknown/unlisted cities.
+pub fn transit_city_def(state: TransitState, id: str) -> Option<TransitCityDef> {
+    if transit_state_city_idx(state, id) is .None {
+        return .None
+    }
+    if id == "toronto" {
+        return .Some(TransitCityDef {
+            id: "toronto", name: "Toronto", agency: "Toronto Transit Commission (TTC)", provider_short: "TTC",
+            province: "ON", timezone: "America/Toronto", attribution: "TTC Open Data (City of Toronto Open Licence)",
+            license_url: "https://open.toronto.ca/open-data-license/",
+            source_urls: ["https://www.ttc.ca/", "https://open.toronto.ca/dataset/ttc-routes-and-schedules/"],
+            modes: ["bus", "streetcar", "subway"], metro_m: 480_000.0, street_m: 60_000.0,
+            lon_min: -79.64, lon_max: -79.10, lat_min: 43.58, lat_max: 43.86,
+            vehicle_urls: [tr_feed("https://bustime.ttc.ca/gtfsrt/vehicles")],
+            trip_urls: [tr_feed("https://bustime.ttc.ca/gtfsrt/trips"), tr_feed("https://gtfsrt.ttc.ca/trips/subway?format=binary")],
+            alert_urls: [tr_feed("https://gtfsrt.ttc.ca/alerts/all?format=binary")],
+            alerts_supported: true,
+            static_urls: ["https://opendata.toronto.ca/toronto.transit.commission/ttc-routes-and-schedules/OpenData_TTC_Schedules.zip"],
+            note: "",
+        })
+    }
+    if id == "victoria" {
+        return .Some(TransitCityDef {
+            id: "victoria", name: "Victoria", agency: "BC Transit — Victoria Regional Transit System", provider_short: "BC Transit",
+            province: "BC", timezone: "America/Vancouver", attribution: "BC Transit Open Data",
+            license_url: "https://www.bctransit.com/open-data",
+            source_urls: ["https://www.bctransit.com/victoria/", "https://www.bctransit.com/open-data"],
+            modes: ["bus"], metro_m: 260_000.0, street_m: 36_000.0,
+            lon_min: -123.55, lon_max: -123.25, lat_min: 48.38, lat_max: 48.58,
+            vehicle_urls: [tr_feed("https://bct.tmix.se/gtfs-realtime/vehicleupdates.pb?operatorIds=48")],
+            trip_urls: [tr_feed("https://bct.tmix.se/gtfs-realtime/tripupdates.pb?operatorIds=48")],
+            alert_urls: [tr_feed("https://bct.tmix.se/gtfs-realtime/alerts.pb?operatorIds=48")],
+            alerts_supported: true,
+            static_urls: ["https://bct.tmix.se/Tmix.Cap.TdExport.WebApi/gtfs/?operatorIds=48"],
+            note: "",
+        })
+    }
+    if id == "calgary" {
+        return .Some(TransitCityDef {
+            id: "calgary", name: "Calgary", agency: "Calgary Transit", provider_short: "Calgary Transit",
+            province: "AB", timezone: "America/Edmonton", attribution: "Calgary Open Data",
+            license_url: "https://data.calgary.ca/stories/s/Open-Data-Licence/2wz3-4kbc/",
+            source_urls: ["https://www.calgarytransit.com/", "https://data.calgary.ca/"],
+            modes: ["bus", "rail"], metro_m: 420_000.0, street_m: 55_000.0,
+            lon_min: -114.32, lon_max: -113.85, lat_min: 50.84, lat_max: 51.20,
+            vehicle_urls: [tr_feed("https://data.calgary.ca/download/am7c-qe3u/application%2Foctet-stream")],
+            trip_urls: [tr_feed("https://data.calgary.ca/download/gs4m-mdc2/application%2Foctet-stream")],
+            alert_urls: [tr_feed("https://data.calgary.ca/download/jhgn-ynqj/application%2Foctet-stream")],
+            alerts_supported: true,
+            static_urls: ["https://data.calgary.ca/download/npk7-z3bj/application%2Fzip"],
+            note: "",
+        })
+    }
+    if id == "edmonton" {
+        return .Some(TransitCityDef {
+            id: "edmonton", name: "Edmonton", agency: "Edmonton Transit Service (ETS)", provider_short: "ETS",
+            province: "AB", timezone: "America/Edmonton", attribution: "City of Edmonton Open Data",
+            license_url: "https://www.edmonton.ca/city_government/open_data",
+            source_urls: ["https://www.edmonton.ca/ets", "https://gtfs.edmonton.ca/"],
+            modes: ["bus", "rail"], metro_m: 420_000.0, street_m: 55_000.0,
+            lon_min: -113.72, lon_max: -113.25, lat_min: 53.38, lat_max: 53.72,
+            vehicle_urls: [tr_feed("https://gtfs.edmonton.ca/TMGTFSRealTimeWebService/Vehicle/VehiclePositions.pb")],
+            trip_urls: [tr_feed("https://gtfs.edmonton.ca/TMGTFSRealTimeWebService/TripUpdate/TripUpdates.pb")],
+            alert_urls: [tr_feed("https://gtfs.edmonton.ca/TMGTFSRealTimeWebService/Alert/Alerts.pb")],
+            alerts_supported: true,
+            static_urls: ["https://gtfs.edmonton.ca/TMGTFSRealTimeWebService/GTFS/gtfs.zip"],
+            note: "",
+        })
+    }
+    if id == "waterloo" {
+        return .Some(TransitCityDef {
+            id: "waterloo", name: "Kitchener–Waterloo", agency: "Grand River Transit (Region of Waterloo)", provider_short: "GRT",
+            province: "ON", timezone: "America/Toronto", attribution: "Region of Waterloo Open Data",
+            license_url: "https://www.regionofwaterloo.ca/en/regional-government/open-data.aspx",
+            source_urls: ["https://www.grt.ca/", "https://www.regionofwaterloo.ca/en/regional-government/open-data.aspx"],
+            modes: ["bus", "streetcar"], metro_m: 340_000.0, street_m: 38_000.0,
+            lon_min: -80.62, lon_max: -80.36, lat_min: 43.32, lat_max: 43.56,
+            vehicle_urls: [tr_feed("https://webapps.regionofwaterloo.ca/api/grt-routes/api/vehiclepositions")],
+            trip_urls: [tr_feed("https://webapps.regionofwaterloo.ca/api/grt-routes/api/tripupdates")],
+            alert_urls: [tr_feed("https://webapps.regionofwaterloo.ca/api/grt-routes/api/alerts")],
+            alerts_supported: true,
+            static_urls: [
+                "https://webapps.regionofwaterloo.ca/api/grt-routes/api/staticfeeds/1",
+                "https://webapps.regionofwaterloo.ca/api/grt-routes/api/staticfeeds/2",
+            ],
+            note: "",
+        })
+    }
+    if id == "vancouver" {
+        let key = state.vancouver_key.clone()
+        return .Some(TransitCityDef {
+            id: "vancouver", name: "Vancouver", agency: "TransLink", provider_short: "TransLink",
+            province: "BC", timezone: "America/Vancouver", attribution: "TransLink Open Data",
+            license_url: "https://developer.translink.ca/",
+            source_urls: ["https://www.translink.ca/", "https://developer.translink.ca/"],
+            modes: ["bus", "subway", "rail", "ferry"], metro_m: 450_000.0, street_m: 60_000.0,
+            lon_min: -123.30, lon_max: -122.55, lat_min: 48.95, lat_max: 49.45,
+            vehicle_urls: [tr_feed("https://gtfsapi.translink.ca/v3/gtfsposition?apikey=${key}")],
+            trip_urls: [tr_feed("https://gtfsapi.translink.ca/v3/gtfsrealtime?apikey=${key}")],
+            alert_urls: [tr_feed("https://gtfsapi.translink.ca/v3/gtfsalerts?apikey=${key}")],
+            alerts_supported: true,
+            static_urls: ["https://gtfs-static.translink.ca/gtfs/google_transit.zip"],
+            note: "",
+        })
+    }
+    if id == "ottawa" {
+        let key = state.ottawa_key.clone()
+        let headers: Vec<(str, str)> = [("Ocp-Apim-Subscription-Key", key)]
+        return .Some(TransitCityDef {
+            id: "ottawa", name: "Ottawa", agency: "OC Transpo", provider_short: "OC Transpo",
+            province: "ON", timezone: "America/Toronto", attribution: "City of Ottawa Open Data",
+            license_url: "https://ottawa.ca/en/city-hall/open-data",
+            source_urls: ["https://www.octranspo.com/", "https://ottawa.ca/en/city-hall/open-data"],
+            modes: ["bus", "rail"], metro_m: 420_000.0, street_m: 55_000.0,
+            lon_min: -76.05, lon_max: -75.35, lat_min: 45.20, lat_max: 45.60,
+            vehicle_urls: [tr_feed_headers("https://nextrip-public-api.azure-api.net/octranspo/gtfs-rt-vp/beta/v1/VehiclePositions", headers.clone())],
+            trip_urls: [tr_feed_headers("https://nextrip-public-api.azure-api.net/octranspo/gtfs-rt-tp/beta/v1/TripUpdates", headers.clone())],
+            alert_urls: [],
+            alerts_supported: false,
+            static_urls: ["https://oct-gtfs-emasagcnfmcgeham.z01.azurefd.net/public-access/GTFSExport.zip"],
+            note: "Service alerts are not published in a GTFS-RT feed",
+        })
+    }
+    if id == "montreal" {
+        let key = state.montreal_key.clone()
+        let headers: Vec<(str, str)> = [("apiKey", key)]
+        return .Some(TransitCityDef {
+            id: "montreal", name: "Montréal", agency: "Société de transport de Montréal (STM)", provider_short: "STM",
+            province: "QC", timezone: "America/Toronto", attribution: "STM Open Data",
+            license_url: "https://www.stm.info/en/about/developers",
+            source_urls: ["https://www.stm.info/", "https://www.stm.info/en/about/developers"],
+            modes: ["bus", "subway", "rail"], metro_m: 450_000.0, street_m: 55_000.0,
+            lon_min: -73.98, lon_max: -73.45, lat_min: 45.38, lat_max: 45.72,
+            vehicle_urls: [tr_feed_headers("https://api.stm.info/pub/od/gtfs-rt/ic/v2/vehiclePositions", headers.clone())],
+            trip_urls: [tr_feed_headers("https://api.stm.info/pub/od/gtfs-rt/ic/v2/tripUpdates", headers.clone())],
+            alert_urls: [],
+            alerts_supported: false,
+            static_urls: ["https://stm.info/sites/default/files/gtfs/gtfs_stm.zip"],
+            note: "Service alerts are not published in a GTFS-RT feed",
+        })
+    }
+    .None
+}
+
+// ------------------------------------------------------------ protobuf wire decoder
+
+fn tr_read_u64_le(d: [u8], at: u64) -> u64 {
+    let v: u64 = 0
+    for k in 0..8 {
+        v |= d[at + k].to_u64() << (8 * k)
+    }
+    v
+}
+
+fn tr_utf8(data: [u8]) -> str {
+    let s_opt: Option<str> = try {
+        .Some(std.bytes.to_str(data)?.clone())
+    } catch {
+        std.Malformed { .. } => .None
+    }
+    if s_opt is .Some(s) { s } else { "" }
+}
+
+fn tr_lower(s: str) -> str {
+    let b = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if c >= 'A' && c <= 'Z' {
+            b.push_byte(c + 32)
+        } else {
+            b.push_byte(c)
+        }
+    }
+    b.to_str() ?? ""
+}
+
+fn tr_pb_varint(data: [u8], start: u64) -> Option<(u64, u64)> {
+    let pos = start
+    let val: u64 = 0
+    let shift: u64 = 0
+    let n = data.len()
+    while pos < n && shift < 70 {
+        let b = data[pos]
+        pos += 1
+        val |= (b & 0x7f).to_u64() << shift
+        if (b & 0x80) == 0 {
+            return .Some((val, pos))
+        }
+        shift += 7
+    }
+    .None
+}
+
+fn tr_pb_skip_group(data: [u8], start: u64, group_num: u64) -> Option<u64> {
+    let pos = start
+    let n = data.len()
+    while pos < n {
+        let kr = tr_pb_varint(data, pos)
+        if kr is .None { return .None }
+        let (key, p1) = kr ?? (0, pos)
+        let num = key >> 3
+        let wire = key & 7
+        if wire == 4 {
+            if num == group_num { return .Some(p1) }
+            return .None
+        }
+        let next = tr_pb_skip_value(data, p1, num, wire)
+        if next is .None { return .None }
+        pos = next ?? p1
+    }
+    .None
+}
+
+fn tr_pb_skip_value(data: [u8], pos: u64, num: u64, wire: u64) -> Option<u64> {
+    if wire == 0 {
+        let vr = tr_pb_varint(data, pos)
+        if vr is .None { return .None }
+        let (_, p) = vr ?? (0, pos)
+        .Some(p)
+    } else if wire == 1 {
+        if pos + 8 <= data.len() { .Some(pos + 8) } else { .None }
+    } else if wire == 2 {
+        let lr = tr_pb_varint(data, pos)
+        if lr is .None { return .None }
+        let (ln, p) = lr ?? (0, pos)
+        if p + ln <= data.len() { .Some(p + ln) } else { .None }
+    } else if wire == 3 {
+        tr_pb_skip_group(data, pos, num)
+    } else if wire == 4 {
+        .Some(pos)
+    } else if wire == 5 {
+        if pos + 4 <= data.len() { .Some(pos + 4) } else { .None }
+    } else {
+        .None
+    }
+}
+
+/// Decode one protobuf message into fields; unknown fields and wire types are
+/// skipped safely (nested messages/bytes stay slices of `data`).
+pub fn tr_pb_fields(data: [u8]) -> Vec<PbField> {
+    let out: Vec<PbField> = []
+    let n = data.len()
+    let pos = 0
+    while pos < n {
+        let kr = tr_pb_varint(data, pos)
+        if kr is .None { break }
+        let (key, p1) = kr ?? (0, pos)
+        let num = key >> 3
+        let wire = key & 7
+        if num == 0 { break }
+        if wire == 0 {
+            let vr = tr_pb_varint(data, p1)
+            if vr is .None { break }
+            let (v, p2) = vr ?? (0, p1)
+            out.push(PbField { num, wire, v, f32v: 0.0, f64v: 0.0, data: [] })
+            pos = p2
+        } else if wire == 1 {
+            if p1 + 8 > n { break }
+            let bits = tr_read_u64_le(data, p1)
+            out.push(PbField { num, wire, v: 0, f32v: 0.0, f64v: std.f64.from_bits(bits), data: [] })
+            pos = p1 + 8
+        } else if wire == 2 {
+            let lr = tr_pb_varint(data, p1)
+            if lr is .None { break }
+            let (ln, p2) = lr ?? (0, p1)
+            if p2 + ln > n { break }
+            out.push(PbField { num, wire, v: 0, f32v: 0.0, f64v: 0.0, data: data[p2..p2 + ln] })
+            pos = p2 + ln
+        } else if wire == 3 {
+            let sk = tr_pb_skip_group(data, p1, num)
+            if sk is .None { break }
+            pos = sk ?? p1
+        } else if wire == 4 {
+            pos = p1
+        } else if wire == 5 {
+            if p1 + 4 > n { break }
+            let bits = read_u32_le(data, p1)
+            out.push(PbField { num, wire, v: 0, f32v: std.f32.from_bits(bits), f64v: 0.0, data: [] })
+            pos = p1 + 4
+        } else {
+            break
+        }
+    }
+    out
+}
+
+/// Varint values for a repeated scalar field, accepting both unpacked (wire 0
+/// occurrences) and packed (wire 2 length-delimited) encodings.
+priv fn tr_pb_varints(data: [u8], field_num: u64) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let fs = tr_pb_fields(data)
+    for i in 0..fs.len() {
+        let f = fs[i]
+        if f.num != field_num { continue }
+        if f.wire == 0 {
+            out.push(f.v)
+        } else if f.wire == 2 {
+            let p = 0
+            let n = f.data.len()
+            while p < n {
+                let vr = tr_pb_varint(f.data, p)
+                if vr is .None { break }
+                let (v, p2) = vr ?? (0, p)
+                out.push(v)
+                p = p2
+            }
+        }
+    }
+    out
+}
+
+fn tr_f_msg(fs: [PbField], num: u64) -> Option<[u8]> {
+    let res: Option<[u8]> = .None
+    for i in 0..fs.len() {
+        if fs[i].num == num && fs[i].wire == 2 {
+            res = .Some(fs[i].data)
+        }
+    }
+    res
+}
+
+fn tr_f_str(fs: [PbField], num: u64) -> str {
+    let out = ""
+    for i in 0..fs.len() {
+        if fs[i].num == num && fs[i].wire == 2 {
+            out = tr_utf8(fs[i].data)
+        }
+    }
+    out
+}
+
+fn tr_f_u64(fs: [PbField], num: u64, default: u64) -> u64 {
+    let out = default
+    let found = false
+    for i in 0..fs.len() {
+        if fs[i].num == num && fs[i].wire == 0 {
+            out = fs[i].v
+            found = true
+        }
+    }
+    if found { out } else { default }
+}
+
+fn tr_f_bool(fs: [PbField], num: u64, default: bool) -> bool {
+    let out = default
+    for i in 0..fs.len() {
+        if fs[i].num == num && fs[i].wire == 0 {
+            out = fs[i].v != 0
+        }
+    }
+    out
+}
+
+fn tr_f_f64(fs: [PbField], num: u64) -> (f64, bool) {
+    let out = 0.0
+    let found = false
+    for i in 0..fs.len() {
+        let f = fs[i]
+        if f.num == num {
+            if f.wire == 5 {
+                out = f.f32v.to_f64()
+                found = true
+            } else if f.wire == 1 {
+                out = f.f64v
+                found = true
+            }
+        }
+    }
+    (out, found)
+}
+
+fn tr_f_messages(fs: [PbField], num: u64) -> Vec<[u8]> {
+    let out: Vec<[u8]> = []
+    for i in 0..fs.len() {
+        if fs[i].num == num && fs[i].wire == 2 {
+            out.push(fs[i].data.clone())
+        }
+    }
+    out
+}
+
+// ------------------------------------------------------------ GTFS-RT parsing
+
+fn tr_parse_feed_header(data: [u8]) -> u64 {
+    let fs = tr_pb_fields(data)
+    tr_f_u64(fs, 3, 0)
+}
+
+fn tr_parse_trip_descriptor(data: [u8]) -> (str, str, str, str, str, str, str, u64) {
+    let fs = tr_pb_fields(data)
+    let trip_id = tr_f_str(fs, 1)
+    let start_time = tr_f_str(fs, 2)
+    let start_date = tr_f_str(fs, 3)
+    let sched = tr_f_u64(fs, 4, 0)
+    let route_id = tr_f_str(fs, 5)
+    let dir_id = tr_f_u64(fs, 6, 0)
+    let has_dir = tr_f_u64(fs, 6, 999_999) != 999_999
+    let dir = if has_dir { "${dir_id}" } else { "" }
+    let block_id = tr_f_str(fs, 7)
+    let shape_id = tr_f_str(fs, 8)
+    (trip_id, route_id, dir, start_date, start_time, block_id, shape_id, sched)
+}
+
+fn tr_parse_vehicle_descriptor(data: [u8]) -> (str, str) {
+    let fs = tr_pb_fields(data)
+    (tr_f_str(fs, 1), tr_f_str(fs, 2))
+}
+
+fn tr_parse_stop_time_event(data: [u8]) -> (u64, u64) {
+    // returns (time, delay); time=0 when absent
+    let fs = tr_pb_fields(data)
+    let delay = tr_f_u64(fs, 1, 0)
+    let time = tr_f_u64(fs, 2, 0)
+    (time, delay)
+}
+
+struct TrStopUpdateOutcome {
+    pub stu: RtStopTimeUpdate
+    pub delay: u64
+}
+
+fn tr_parse_stop_time_update(data: [u8]) -> TrStopUpdateOutcome {
+    let fs = tr_pb_fields(data)
+    let stop_sequence = tr_f_u64(fs, 1, 0)
+    let has_seq = tr_f_u64(fs, 1, 999_999_999) != 999_999_999
+    let arrival: u64 = 0
+    let has_arrival = false
+    let delay: u64 = 0
+    let arr_opt = tr_f_msg(fs, 2)
+    if arr_opt is .Some(ab) {
+        let (t, d) = tr_parse_stop_time_event(ab)
+        if t > 0 {
+            arrival = t
+            has_arrival = true
+        }
+        delay = d
+    }
+    let departure: u64 = 0
+    let has_departure = false
+    let dep_opt = tr_f_msg(fs, 3)
+    if dep_opt is .Some(db) {
+        let (t, d) = tr_parse_stop_time_event(db)
+        if t > 0 {
+            departure = t
+            has_departure = true
+        }
+        if delay == 0 {
+            delay = d
+        }
+    }
+    let stop_id = tr_f_str(fs, 4)
+    let sched = tr_f_u64(fs, 5, 0)
+    let stu = RtStopTimeUpdate {
+        stop_id,
+        stop_sequence,
+        has_stop_sequence: has_seq,
+        arrival_time: arrival,
+        departure_time: departure,
+        has_arrival,
+        has_departure,
+        schedule_relationship: sched,
+    }
+    TrStopUpdateOutcome { stu, delay }
+}
+
+fn tr_parse_trip_update(data: [u8], from_subway: bool) -> RtTripUpdate {
+    let fs = tr_pb_fields(data)
+    let trip_id = ""
+    let route_id = ""
+    let direction = ""
+    let start_date = ""
+    let start_time = ""
+    let shape_id = ""
+    let sched = 0
+    let td_opt = tr_f_msg(fs, 1)
+    if td_opt is .Some(tdb) {
+        let (tid, rid, dir, sd, st, _, sid, sr) = tr_parse_trip_descriptor(tdb)
+        trip_id = tid
+        route_id = rid
+        direction = dir
+        start_date = sd
+        start_time = st
+        shape_id = sid
+        sched = sr
+    }
+    let vehicle_id = ""
+    let vehicle_label = ""
+    let veh_opt = tr_f_msg(fs, 3)
+    if veh_opt is .Some(vb) {
+        let (vid, vlbl) = tr_parse_vehicle_descriptor(vb)
+        vehicle_id = vid
+        vehicle_label = vlbl
+    }
+    let timestamp = tr_f_u64(fs, 4, 0)
+    let delay = tr_f_u64(fs, 5, 0)
+    let stus: Vec<RtStopTimeUpdate> = []
+    let msgs = tr_f_messages(fs, 2)
+    for i in 0..msgs.len() {
+        let o = tr_parse_stop_time_update(msgs[i])
+        stus.push(o.stu)
+    }
+    RtTripUpdate {
+        trip_id, route_id, direction_id: direction, start_date, start_time, shape_id,
+        schedule_relationship: sched, vehicle_id, vehicle_label, timestamp, delay,
+        stop_updates: stus, from_subway,
+    }
+}
+
+fn tr_parse_position(data: [u8]) -> (f64, f64, f64, f64, bool, bool) {
+    let fs = tr_pb_fields(data)
+    let (lat, _) = tr_f_f64(fs, 1)
+    let (lon, _) = tr_f_f64(fs, 2)
+    let (bearing, has_bearing) = tr_f_f64(fs, 3)
+    let (speed, has_speed) = tr_f_f64(fs, 5)
+    (lat, lon, bearing, speed, has_bearing, has_speed)
+}
+
+fn tr_parse_vehicle_entity(entity_id: str, vp_data: [u8]) -> RtVehicle {
+    let fs = tr_pb_fields(vp_data)
+    let trip_id = ""
+    let route_id = ""
+    let direction = ""
+    let td_opt = tr_f_msg(fs, 1)
+    if td_opt is .Some(tdb) {
+        let (tid, rid, dir, _, _, _, _, _) = tr_parse_trip_descriptor(tdb)
+        trip_id = tid
+        route_id = rid
+        direction = dir
+    }
+    let lat = 0.0
+    let lon = 0.0
+    let bearing = 0.0
+    let speed = 0.0
+    let has_bearing = false
+    let has_speed = false
+    let pos_opt = tr_f_msg(fs, 2)
+    if pos_opt is .Some(pb) {
+        let (la, lo, be, sp, hb, hs) = tr_parse_position(pb)
+        lat = la
+        lon = lo
+        bearing = be
+        speed = sp
+        has_bearing = hb
+        has_speed = hs
+    }
+    let cur_seq = tr_f_u64(fs, 3, 0)
+    let cur_status = tr_f_u64(fs, 4, 0)
+    let timestamp = tr_f_u64(fs, 5, 0)
+    let stop_id = tr_f_str(fs, 7)
+    let vehicle_id = ""
+    let vehicle_label = ""
+    let vd_opt = tr_f_msg(fs, 8)
+    if vd_opt is .Some(vdb) {
+        let (vid, vlbl) = tr_parse_vehicle_descriptor(vdb)
+        vehicle_id = vid
+        vehicle_label = vlbl
+    }
+    let occupancy = tr_f_u64(fs, 9, 0)
+    let id = if !vehicle_id.is_empty() { vehicle_id.clone() } else if !entity_id.is_empty() { entity_id.clone() } else { vehicle_label.clone() }
+    let label = if !vehicle_label.is_empty() { vehicle_label.clone() } else if !vehicle_id.is_empty() { vehicle_id.clone() } else { entity_id.clone() }
+    RtVehicle {
+        id,
+        entity_id: entity_id.clone(),
+        vehicle: label.clone(),
+        label,
+        trip_id,
+        route_id,
+        direction_id: direction,
+        lat,
+        lon,
+        bearing,
+        speed,
+        has_bearing,
+        has_speed,
+        timestamp,
+        stop_id,
+        current_status: cur_status,
+        current_stop_sequence: cur_seq,
+        occupancy,
+    }
+}
+
+fn tr_parse_translated(data: [u8]) -> (str, str) {
+    let fs = tr_pb_fields(data)
+    let msgs = tr_f_messages(fs, 1)
+    let en = ""
+    let fr = ""
+    let first = ""
+    for i in 0..msgs.len() {
+        let tfs = tr_pb_fields(msgs[i])
+        let txt = tr_f_str(tfs, 1)
+        let lang = tr_f_str(tfs, 2)
+        if first.is_empty() { first = txt.clone() }
+        let low = tr_lower(lang)
+        if low.starts_with("en") {
+            if en.is_empty() { en = txt.clone() }
+        } else if low.starts_with("fr") {
+            if fr.is_empty() { fr = txt.clone() }
+        } else if lang.is_empty() && en.is_empty() {
+            en = txt.clone()
+        }
+    }
+    if en.is_empty() { en = first.clone() }
+    (en, fr)
+}
+
+fn tr_parse_time_range(data: [u8]) -> RtAlertPeriod {
+    let fs = tr_pb_fields(data)
+    let start = tr_f_u64(fs, 1, 0)
+    let end = tr_f_u64(fs, 2, 0)
+    RtAlertPeriod { start, end }
+}
+
+fn tr_parse_entity_selector(data: [u8]) -> (str, str, str, str) {
+    let fs = tr_pb_fields(data)
+    let agency = tr_f_str(fs, 1)
+    let route = tr_f_str(fs, 2)
+    let stop = tr_f_str(fs, 5)
+    let trip_id = ""
+    let trip_opt = tr_f_msg(fs, 4)
+    if trip_opt is .Some(tb) {
+        let (tid, _, _, _, _, _, _, _) = tr_parse_trip_descriptor(tb)
+        trip_id = tid
+    }
+    (agency, route, stop, trip_id)
+}
+
+fn tr_push_unique(mut v: Vec<str>, s: str) {
+    if s.is_empty() { return }
+    for i in 0..v.len() {
+        if v[i] == s { return }
+    }
+    v.push(s.clone())
+}
+
+// feed-level parser helpers (also used by tests)
+pub struct RtFeedVehicles {
+    pub header_epoch: u64
+    pub vehicles: Vec<RtVehicle>
+    pub notices: Vec<str>
+}
+
+pub fn tr_parse_vehicle_feed(data: [u8]) -> RtFeedVehicles {
+    let root = tr_pb_fields(data)
+    let header_epoch: u64 = 0
+    let hop = tr_f_msg(root, 1)
+    if hop is .Some(hb) { header_epoch = tr_parse_feed_header(hb) }
+    let vehicles: Vec<RtVehicle> = []
+    let ents = tr_f_messages(root, 2)
+    for i in 0..ents.len() {
+        let efs = tr_pb_fields(ents[i])
+        let entity_id = tr_f_str(efs, 1)
+        let del = tr_f_bool(efs, 2, false)
+        if del { continue }
+        let vp_opt = tr_f_msg(efs, 4)
+        if vp_opt is .Some(vpb) {
+            let v = tr_parse_vehicle_entity(entity_id, vpb)
+            if v.lat != 0.0 || v.lon != 0.0 {
+                vehicles.push(v)
+            }
+        }
+    }
+    RtFeedVehicles { header_epoch, vehicles, notices: [] }
+}
+
+pub struct RtFeedTrips {
+    pub header_epoch: u64
+    pub trips: Vec<RtTripUpdate>
+    pub notices: Vec<str>
+}
+
+pub fn tr_parse_trip_feed(data: [u8], from_subway: bool) -> RtFeedTrips {
+    let root = tr_pb_fields(data)
+    let header_epoch: u64 = 0
+    let hop = tr_f_msg(root, 1)
+    if hop is .Some(hb) { header_epoch = tr_parse_feed_header(hb) }
+    let trips: Vec<RtTripUpdate> = []
+    let ents = tr_f_messages(root, 2)
+    for i in 0..ents.len() {
+        let efs = tr_pb_fields(ents[i])
+        let del = tr_f_bool(efs, 2, false)
+        if del { continue }
+        let tu_opt = tr_f_msg(efs, 3)
+        if tu_opt is .Some(tub) {
+            trips.push(tr_parse_trip_update(tub, from_subway))
+        }
+    }
+    RtFeedTrips { header_epoch, trips, notices: [] }
+}
+
+pub struct RtFeedAlerts {
+    pub header_epoch: u64
+    pub alerts: Vec<RtAlert>
+    pub notices: Vec<str>
+}
+
+pub fn tr_parse_alert_feed(data: [u8]) -> RtFeedAlerts {
+    let root = tr_pb_fields(data)
+    let header_epoch: u64 = 0
+    let hop = tr_f_msg(root, 1)
+    if hop is .Some(hb) { header_epoch = tr_parse_feed_header(hb) }
+    let alerts: Vec<RtAlert> = []
+    let ents = tr_f_messages(root, 2)
+    for i in 0..ents.len() {
+        let efs = tr_pb_fields(ents[i])
+        let del = tr_f_bool(efs, 2, false)
+        if del { continue }
+        let al_opt = tr_f_msg(efs, 5)
+        if al_opt is .None { continue }
+        let afs = tr_pb_fields(al_opt ?? [])
+        let eid = tr_f_str(efs, 1)
+        let id = if eid.is_empty() { "alert-${i}" } else { eid }
+        let periods: Vec<RtAlertPeriod> = []
+        let pmsgs = tr_f_messages(afs, 1)
+        for k in 0..pmsgs.len() {
+            periods.push(tr_parse_time_range(pmsgs[k]))
+        }
+        let effect_opt = tr_f_u64(afs, 7, 999)
+        let has_effect = effect_opt != 999
+        let effect = if has_effect { effect_opt } else { 0 }
+        let cause_opt = tr_f_u64(afs, 6, 999)
+        let has_cause = cause_opt != 999
+        let cause = if has_cause { cause_opt } else { 0 }
+        let sev_opt = tr_f_u64(afs, 14, 999)
+        let has_severity = sev_opt != 999
+        let severity = if has_severity { sev_opt } else { 0 }
+        let header_en = ""
+        let header_fr = ""
+        let hdr_opt = tr_f_msg(afs, 10)
+        if hdr_opt is .Some(hb) {
+            let (en, fr) = tr_parse_translated(hb)
+            header_en = en
+            header_fr = fr
+        }
+        let desc_en = ""
+        let desc_fr = ""
+        let dsc_opt = tr_f_msg(afs, 11)
+        if dsc_opt is .Some(db) {
+            let (en, fr) = tr_parse_translated(db)
+            desc_en = en
+            desc_fr = fr
+        }
+        let url = tr_f_str(afs, 8)
+        let route_ids: Vec<str> = []
+        let stop_ids: Vec<str> = []
+        let agency_ids: Vec<str> = []
+        let trip_ids: Vec<str> = []
+        let iemsgs = tr_f_messages(afs, 5)
+        for k in 0..iemsgs.len() {
+            let (agency, route, stop, trip) = tr_parse_entity_selector(iemsgs[k])
+            tr_push_unique(mut agency_ids, agency)
+            tr_push_unique(mut route_ids, route)
+            tr_push_unique(mut stop_ids, stop)
+            tr_push_unique(mut trip_ids, trip)
+        }
+        alerts.push(RtAlert {
+            id, effect, has_effect, cause, has_cause, severity, has_severity,
+            header_en, header_fr, desc_en, desc_fr, url, periods,
+            route_ids, stop_ids, agency_ids, trip_ids,
+        })
+    }
+    RtFeedAlerts { header_epoch, alerts, notices: [] }
+}
+
+// ------------------------------------------------------------ static GTFS parsing
+
+fn tr_strip_bom(s: str) -> str {
+    if s.len() >= 3 && s.byte(0) == 0xEF && s.byte(1) == 0xBB && s.byte(2) == 0xBF {
+        s[3..].clone()
+    } else {
+        s.clone()
+    }
+}
+
+fn tr_col(header: [str], name: str) -> Option<u64> {
+    for i in 0..header.len() {
+        if header[i].trim() == name {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+fn tr_parse_u64(s: str) -> Option<u64> {
+    let t = s.trim()
+    if t.is_empty() { return .None }
+    let v: Option<u64> = try {
+        .Some(std.num.parse_u64(t)?)
+    } catch {
+        std.Malformed { .. } => .None,
+        std.Overflow {} => .None
+    }
+    v
+}
+
+fn tr_json_f64(s: str) -> Option<f64> {
+    parse_finite_f64(s.trim())
+}
+
+fn tr_cell(row: [str], idx: Option<u64>) -> str {
+    if idx is .Some(i) {
+        if i < row.len() {
+            return row[i].trim()
+        }
+    }
+    ""
+}
+
+fn tr_mode_for_type(rt: u64) -> str {
+    if rt == 0 {
+        "streetcar"
+    } else if rt == 1 {
+        "subway"
+    } else if rt == 2 {
+        "rail"
+    } else if rt == 3 {
+        "bus"
+    } else if rt == 4 {
+        "ferry"
+    } else {
+        "other"
+    }
+}
+
+fn tr_norm_colour(s: str) -> str {
+    let t = s.trim()
+    if t.is_empty() { return "" }
+    let with_hash = if t.starts_with("#") { t.clone() } else { "#${t}" }
+    if with_hash.len() < 7 { return "" }
+    let check = with_hash[1..7].clone()
+    let ok = true
+    for i in 0..check.len() {
+        let c = check.byte(i)
+        let hex = (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')
+        if !hex { ok = false }
+    }
+    if ok { tr_lower(with_hash) } else { "" }
+}
+
+fn tr_dist_point_line(p: Pt, a: Pt, b: Pt) -> f64 {
+    let dx = b.x - a.x
+    let dy = b.y - a.y
+    let den = dx * dx + dy * dy
+    if den <= 1e-12 {
+        let px = p.x - a.x
+        let py = p.y - a.y
+        return (px * px + py * py).sqrt()
+    }
+    let t = ((p.x - a.x) * dx + (p.y - a.y) * dy) / den
+    let tc = if t < 0.0 { 0.0 } else if t > 1.0 { 1.0 } else { t }
+    let qx = a.x + dx * tc
+    let qy = a.y + dy * tc
+    let ex = p.x - qx
+    let ey = p.y - qy
+    (ex * ex + ey * ey).sqrt()
+}
+
+/// Ramer–Douglas–Peucker simplification for an open polyline (map metres).
+pub fn tr_simplify_open(points: [Pt], tolerance: f64) -> Vec<Pt> {
+    let n = points.len()
+    if n <= 2 {
+        let out: Vec<Pt> = []
+        for i in 0..n { out.push(points[i]) }
+        return out
+    }
+    let keep: Vec<bool> = []
+    for i in 0..n { keep.push(false) }
+    keep[0] = true
+    keep[n - 1] = true
+    let stack: Vec<(u64, u64)> = []
+    stack.push((0, n - 1))
+    while stack.len() > 0 {
+        let pair = stack.pop() ?? (0, 0)
+        let s = pair.0
+        let e = pair.1
+        if e <= s + 1 { continue }
+        let a = points[s]
+        let b = points[e]
+        let max_d = 0.0
+        let max_i = s
+        for i in s + 1..e {
+            let d = tr_dist_point_line(points[i], a, b)
+            if d > max_d {
+                max_d = d
+                max_i = i
+            }
+        }
+        if max_d > tolerance {
+            keep[max_i] = true
+            stack.push((s, max_i))
+            stack.push((max_i, e))
+        }
+    }
+    let out: Vec<Pt> = []
+    for i in 0..n {
+        if keep[i] { out.push(points[i]) }
+    }
+    out
+}
+
+fn tr_cap_points(points: [Pt], max_pts: u64) -> Vec<Pt> {
+    let n = points.len()
+    if n <= max_pts || max_pts < 2 {
+        let out: Vec<Pt> = []
+        for i in 0..n { out.push(points[i]) }
+        return out
+    }
+    let out: Vec<Pt> = []
+    for k in 0..max_pts {
+        let idx = (k * (n - 1)) / (max_pts - 1)
+        out.push(points[idx])
+    }
+    out
+}
+
+fn tr_write_polyline_json(mut w: std.json.Writer, pts: [Pt]) {
+    w.begin_array()
+    for i in 0..pts.len() {
+        w.begin_array()
+        w.f64(round2(pts[i].x))
+        w.f64(round2(pts[i].y))
+        w.end_array()
+    }
+    w.end_array()
+}
+
+/// Pure static parser: stops/routes/trips/shapes CSV text -> in-memory cache
+/// including pre-serialised `/stops` and `/routes` payloads.
+pub fn tr_build_static_cache(
+    city: str,
+    stops_txt: str,
+    routes_txt: str,
+    trips_txt: str,
+    shapes_txt: str,
+    fetched_at: str,
+    fetched_at_epoch: u64,
+) -> TransitStaticCache {
+    let lcc = Lcc.new()
+    let cache = TransitStaticCache.empty()
+    cache.loaded = true
+    cache.fetched_at = fetched_at.clone()
+    cache.fetched_at_epoch = fetched_at_epoch
+
+    // ---- stops.txt
+    let slines = tr_strip_bom(stops_txt).lines()
+    if slines.len() >= 2 {
+        let header = parse_csv_line(slines[0])
+        let id_c = tr_col(header, "stop_id")
+        let code_c = tr_col(header, "stop_code")
+        let name_c = tr_col(header, "stop_name")
+        let lat_c = tr_col(header, "stop_lat")
+        let lon_c = tr_col(header, "stop_lon")
+        for li in 1..slines.len() {
+            let line = slines[li]
+            if line.trim().is_empty() { continue }
+            let row = parse_csv_line(line)
+            let sid = tr_cell(row, id_c)
+            if sid.is_empty() { continue }
+            let lat_opt = tr_json_f64(tr_cell(row, lat_c))
+            let lon_opt = tr_json_f64(tr_cell(row, lon_c))
+            if lat_opt is .None || lon_opt is .None { continue }
+            let lat = lat_opt ?? 0.0
+            let lon = lon_opt ?? 0.0
+            if lat < 35.0 || lat > 85.0 || lon < -145.0 || lon > -45.0 { continue }
+            let pt = project(lcc, lon, lat)
+            let name = tr_cell(row, name_c)
+            let code = tr_cell(row, code_c)
+            if cache.stop_index.contains_str(sid) { continue }
+            let idx = cache.stops.len()
+            cache.stop_index.insert(sid.clone(), idx)
+            let final_name = if name.is_empty() { sid.clone() } else { name.clone() }
+            cache.stops.push(TransitStop { id: sid.clone(), code, name: final_name, x: pt.x, y: pt.y })
+        }
+    }
+
+    // stops JSON payload
+    let sw = std.json.Writer.new()
+    sw.begin_object()
+    sw.field_str("city", city)
+    sw.field_str("updated", fetched_at.clone())
+    sw.key("stops")
+    sw.begin_array()
+    for i in 0..cache.stops.len() {
+        let s = cache.stops[i]
+        sw.begin_object()
+        sw.field_str("id", s.id.clone())
+        if !s.code.is_empty() { sw.field_str("code", s.code.clone()) }
+        sw.field_str("name", s.name.clone())
+        sw.field_f64("x", round2(s.x))
+        sw.field_f64("y", round2(s.y))
+        sw.end_object()
+    }
+    sw.end_array()
+    sw.end_object()
+    cache.stops_json = sw.finish()
+
+    // ---- routes.txt
+    let rlines = tr_strip_bom(routes_txt).lines()
+    if rlines.len() >= 2 {
+        let header = parse_csv_line(rlines[0])
+        let id_c = tr_col(header, "route_id")
+        let short_c = tr_col(header, "route_short_name")
+        let long_c = tr_col(header, "route_long_name")
+        let type_c = tr_col(header, "route_type")
+        let colour_c = tr_col(header, "route_color")
+        let text_c = tr_col(header, "route_text_color")
+        for li in 1..rlines.len() {
+            let line = rlines[li]
+            if line.trim().is_empty() { continue }
+            let row = parse_csv_line(line)
+            let rid = tr_cell(row, id_c)
+            if rid.is_empty() { continue }
+            if cache.route_index.contains_str(rid) { continue }
+            let short = tr_cell(row, short_c)
+            let long = tr_cell(row, long_c)
+            let rtype_opt = tr_parse_u64(tr_cell(row, type_c))
+            let rtype = rtype_opt ?? 3
+            let mode = tr_mode_for_type(rtype)
+            let label = if !short.is_empty() { short.clone() } else if !long.is_empty() { long.clone() } else { rid.clone() }
+            let name = if !long.is_empty() { long.clone() } else if !short.is_empty() { short.clone() } else { rid.clone() }
+            let colour = tr_norm_colour(tr_cell(row, colour_c))
+            let text_colour = tr_norm_colour(tr_cell(row, text_c))
+            let idx = cache.routes.len()
+            cache.route_index.insert(rid.clone(), idx)
+            cache.routes.push(TransitRoute {
+                id: rid.clone(), label, name, colour, text_colour, mode, route_type: rtype, polylines: [],
+            })
+        }
+    }
+
+    // ---- trips.txt (trip lookup + shape candidates per route/direction)
+    let tlines = tr_strip_bom(trips_txt).lines()
+    let shape_candidates: Map<str, bool> = Map.new()
+    let route_dir_shapes: Map<str, Vec<str>> = Map.new()
+    if tlines.len() >= 2 {
+        let header = parse_csv_line(tlines[0])
+        let route_c = tr_col(header, "route_id")
+        let trip_c = tr_col(header, "trip_id")
+        let headsign_c = tr_col(header, "trip_headsign")
+        let dir_c = tr_col(header, "direction_id")
+        let shape_c = tr_col(header, "shape_id")
+        for li in 1..tlines.len() {
+            let line = tlines[li]
+            if line.trim().is_empty() { continue }
+            let row = parse_csv_line(line)
+            let tid = tr_cell(row, trip_c)
+            if tid.is_empty() { continue }
+            let rid = tr_cell(row, route_c)
+            let dir = tr_cell(row, dir_c)
+            let headsign = tr_cell(row, headsign_c)
+            let shape_id = tr_cell(row, shape_c)
+            cache.trip_map.insert(tid.clone(), TransitTrip {
+                route_id: rid.clone(), direction: dir.clone(), headsign, shape_id: shape_id.clone(),
+            })
+            if !rid.is_empty() && !shape_id.is_empty() {
+                shape_candidates.insert(shape_id.clone(), true)
+                let key = "${rid}|${dir}"
+                let has = false
+                let existing = route_dir_shapes.get_cloned(key.clone())
+                if existing is .Some(v) {
+                    for j in 0..v.len() {
+                        if v[j] == shape_id { has = true }
+                    }
+                }
+                if !has {
+                    route_dir_shapes.push_entry(key, shape_id.clone())
+                }
+            }
+        }
+    }
+
+    // ---- shapes.txt pass 1: rough length (m) per candidate shape
+    let shape_len: Map<str, f64> = Map.new()
+    let shlines = tr_strip_bom(shapes_txt).lines()
+    if shlines.len() >= 2 {
+        let header = parse_csv_line(shlines[0])
+        let id_c = tr_col(header, "shape_id")
+        let lat_c = tr_col(header, "shape_pt_lat")
+        let lon_c = tr_col(header, "shape_pt_lon")
+        let cur_sid = ""
+        let cur_len: f64 = 0.0
+        let prev_lat: f64 = 0.0
+        let prev_lon: f64 = 0.0
+        let have_prev = false
+        for li in 1..shlines.len() {
+            let line = shlines[li]
+            if line.trim().is_empty() { continue }
+            let row = parse_csv_line(line)
+            let sid = tr_cell(row, id_c)
+            if sid.is_empty() || !shape_candidates.contains_str(sid) { continue }
+            let lat_opt = tr_json_f64(tr_cell(row, lat_c))
+            let lon_opt = tr_json_f64(tr_cell(row, lon_c))
+            if lat_opt is .None || lon_opt is .None { continue }
+            let lat = lat_opt ?? 0.0
+            let lon = lon_opt ?? 0.0
+            if sid != cur_sid {
+                if !cur_sid.is_empty() {
+                    let old = shape_len.get_cloned(cur_sid.clone()) ?? 0.0
+                    shape_len.insert(cur_sid.clone(), old + cur_len)
+                }
+                cur_sid = sid.clone()
+                cur_len = 0.0
+                have_prev = false
+            }
+            if have_prev {
+                let dy = (lat - prev_lat) * 110540.0
+                let mid = (lat + prev_lat) * 0.5 * PI / 180.0
+                let dx = (lon - prev_lon) * 111320.0 * mid.cos()
+                cur_len += (dx * dx + dy * dy).sqrt()
+            }
+            prev_lat = lat
+            prev_lon = lon
+            have_prev = true
+        }
+        if !cur_sid.is_empty() {
+            let old = shape_len.get_cloned(cur_sid.clone()) ?? 0.0
+            shape_len.insert(cur_sid.clone(), old + cur_len)
+        }
+    }
+
+    // pick the longest shape per route+direction (up to 2 per route)
+    let key_best: Map<str, str> = Map.new()
+    let rd_keys = route_dir_shapes.keys()
+    for k in 0..rd_keys.len() {
+        let key = rd_keys[k].clone()
+        let cand_opt = route_dir_shapes.get_cloned(key.clone())
+        if cand_opt is .None { continue }
+        let candidates = cand_opt ?? []
+        let best = ""
+        let best_len: f64 = -1.0
+        for j in 0..candidates.len() {
+            let sid = candidates[j].clone()
+            let l = shape_len.get_cloned(sid.clone()) ?? 0.0
+            if l > best_len {
+                best = sid.clone()
+                best_len = l
+            }
+        }
+        if !best.is_empty() {
+            key_best.insert(key.clone(), best.clone())
+            cache.route_dir_shape.insert(key, best)
+        }
+    }
+    let selected_shapes: Map<str, bool> = Map.new()
+    let route_shapes: Map<str, Vec<str>> = Map.new()
+    let kb_keys = key_best.keys()
+    for k in 0..kb_keys.len() {
+        let key = kb_keys[k].clone()
+        let parts = key.split("|")
+        if parts.len() < 1 { continue }
+        let rid = parts[0].clone()
+        let sid_opt = key_best.get_cloned(key)
+        if sid_opt is .None { continue }
+        let sid = sid_opt ?? ""
+        if sid.is_empty() { continue }
+        let existing_opt = route_shapes.get_cloned(rid.clone())
+        let exists = false
+        let cur_count: u64 = 0
+        if existing_opt is .Some(v) {
+            cur_count = v.len()
+            for j in 0..v.len() {
+                if v[j] == sid { exists = true }
+            }
+        }
+        if !exists && cur_count < 2 {
+            route_shapes.push_entry(rid.clone(), sid.clone())
+            selected_shapes.insert(sid.clone(), true)
+        }
+    }
+
+    // ---- shapes.txt pass 2: collect, project, simplify (10 m), cap 600 pts
+    let raw_shapes: Map<str, Vec<(u64, f64, f64)>> = Map.new()
+    if shlines.len() >= 2 {
+        let header = parse_csv_line(shlines[0])
+        let id_c = tr_col(header, "shape_id")
+        let lat_c = tr_col(header, "shape_pt_lat")
+        let lon_c = tr_col(header, "shape_pt_lon")
+        let seq_c = tr_col(header, "shape_pt_sequence")
+        for li in 1..shlines.len() {
+            let line = shlines[li]
+            if line.trim().is_empty() { continue }
+            let row = parse_csv_line(line)
+            let sid = tr_cell(row, id_c)
+            if sid.is_empty() || !selected_shapes.contains_str(sid) { continue }
+            let lat_opt = tr_json_f64(tr_cell(row, lat_c))
+            let lon_opt = tr_json_f64(tr_cell(row, lon_c))
+            if lat_opt is .None || lon_opt is .None { continue }
+            let lat = lat_opt ?? 0.0
+            let lon = lon_opt ?? 0.0
+            if lat < 35.0 || lat > 85.0 || lon < -145.0 || lon > -45.0 { continue }
+            let seq = tr_parse_u64(tr_cell(row, seq_c)) ?? 0
+            raw_shapes.push_entry(sid.clone(), (seq, lat, lon))
+        }
+    }
+    let shape_ids = raw_shapes.keys()
+    for k in 0..shape_ids.len() {
+        let sid = shape_ids[k].clone()
+        let rows_opt = raw_shapes.get_cloned(sid.clone())
+        if rows_opt is .None { continue }
+        let rows = rows_opt ?? []
+        rows.sort_by { a, b => if a.0 < b.0 { .Less } else if a.0 > b.0 { .Greater } else { .Equal } }
+        let pts: Vec<Pt> = []
+        for p in rows {
+            pts.push(project(lcc, p.2, p.1))
+        }
+        let simplified = tr_simplify_open(pts, TRANSIT_SHAPE_TOLERANCE_M)
+        let capped = tr_cap_points(simplified, 600)
+        if capped.len() >= 2 {
+            cache.shape_polylines.insert(sid.clone(), capped)
+        }
+    }
+
+    // assign selected representative polylines to routes
+    let rkeys = route_shapes.keys()
+    for k in 0..rkeys.len() {
+        let rid = rkeys[k].clone()
+        let ridx_opt = cache.route_index.get_cloned(rid.clone())
+        if ridx_opt is .None { continue }
+        let ridx = ridx_opt ?? 0
+        let sh_opt = route_shapes.get_cloned(rid.clone())
+        if sh_opt is .None { continue }
+        let shapes = sh_opt ?? []
+        for j in 0..shapes.len() {
+            let poly_opt = cache.shape_polylines.get_cloned(shapes[j].clone())
+            if poly_opt is .Some(poly) {
+                if poly.len() >= 2 {
+                    cache.routes[ridx].polylines.push(poly)
+                }
+            }
+        }
+    }
+
+    // routes JSON payload
+    let rw = std.json.Writer.new()
+    rw.begin_object()
+    rw.field_str("city", city)
+    rw.field_str("updated", fetched_at.clone())
+    rw.key("routes")
+    rw.begin_array()
+    for i in 0..cache.routes.len() {
+        let r = cache.routes[i]
+        rw.begin_object()
+        rw.field_str("id", r.id.clone())
+        rw.field_str("label", r.label.clone())
+        rw.field_str("name", r.name.clone())
+        rw.field_str("colour", r.colour.clone())
+        rw.field_str("text_colour", r.text_colour.clone())
+        rw.field_str("mode", r.mode.clone())
+        rw.field_u64("route_type", r.route_type)
+        rw.key("polylines")
+        rw.begin_array()
+        for j in 0..r.polylines.len() {
+            tr_write_polyline_json(mut rw, r.polylines[j])
+        }
+        rw.end_array()
+        rw.end_object()
+    }
+    rw.end_array()
+    rw.end_object()
+    cache.routes_json = rw.finish()
+    cache
+}
+
+fn tr_read_text_opt(path: str) -> Option<str> needs { std.sys.Fs } {
+    let out: Option<str> = try {
+        .Some(std.sys.Fs.read_text(path)?)
+    } catch {
+        std.sys.IoError { .. } => .None,
+        std.Malformed { .. } => .None
+    }
+    out
+}
+
+/// Load an existing extracted static GTFS cache from
+/// `data/transit/<city>/static/{meta.json,stops,routes,trips,shapes}`.
+pub fn tr_load_static_from_disk(city: str) -> Option<TransitStaticCache> needs { std.sys.Fs } {
+    let base = "data/transit/${city}/static"
+    let meta_opt = tr_read_text_opt("${base}/meta.json")
+    if meta_opt is .None { return .None }
+    let meta = meta_opt ?? ""
+    let parsed_meta: Option<(str, u64)> = try {
+        let mbytes = std.bytes.of_str(meta)
+        let mroot = std.json.Cursor.new(mbytes)
+        let f_opt = mroot.opt_str("fetched_at")?
+        let e_opt = mroot.opt_u64("fetched_at_epoch")?
+        if f_opt is .Some(f) && e_opt is .Some(e) {
+            .Some((f, e))
+        } else {
+            .None
+        }
+    } catch {
+        std.json.Bad { .. } => .None
+    }
+    if parsed_meta is .None { return .None }
+    let meta_pair = parsed_meta ?? ("", 0)
+    let fetched_at = meta_pair.0
+    let epoch = meta_pair.1
+    let stops_opt = tr_read_text_opt("${base}/stops.txt")
+    let routes_opt = tr_read_text_opt("${base}/routes.txt")
+    let trips_opt = tr_read_text_opt("${base}/trips.txt")
+    let shapes_opt = tr_read_text_opt("${base}/shapes.txt")
+    if stops_opt is .None || routes_opt is .None || trips_opt is .None { return .None }
+    let stops_txt = stops_opt ?? ""
+    let routes_txt = routes_opt ?? ""
+    let trips_txt = trips_opt ?? ""
+    let shapes_txt = shapes_opt ?? ""
+    let cache = tr_build_static_cache(city, stops_txt, routes_txt, trips_txt, shapes_txt, fetched_at, epoch)
+    if cache.stops.len() == 0 || cache.routes.len() == 0 || cache.trip_map.len() == 0 {
+        return .None
+    }
+    .Some(cache)
+}
+
+// ------------------------------------------------------------ runtime fetch + caches
+
+const TR_MAX_EPOCH: u64 = 4_102_444_800
+
+fn tr_iso_from_epoch(sec: u64) -> str {
+    if sec == 0 || sec > TR_MAX_EPOCH { return "" }
+    std.time.format_rfc3339(std.time.Timestamp { ns: sec.to_i64() * 1_000_000_000 })
+}
+
+fn tr_now_epoch() -> u64 needs { std.sys.Clock } {
+    let ns = std.sys.Clock.wall().ns
+    if ns <= 0 { 0 } else { (ns / 1_000_000_000).to_u64() }
+}
+
+fn tr_http_get(url: str, headers: Vec<(str, str)>, timeout_ms: u64, max_bytes: u64 ) -> Option<Vec<u8>> needs { std.sys.Process, std.sys.Fs, std.sys.Clock } {
+    let _ = try { std.sys.Fs.make_dir_all("data/transit/tmp")?; true } catch { std.sys.IoError { .. } => false }
+    let pid = std.sys.Process.pid()
+    let ns = std.sys.Clock.wall().ns
+    let reqpath = "data/transit/tmp/req-${pid}-${ns}.json"
+    let outpath = "data/transit/tmp/fetch-${pid}-${ns}.bin"
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("url", url)
+    w.key("headers")
+    w.begin_object()
+    for i in 0..headers.len() {
+        w.key(headers[i].0)
+        w.str(headers[i].1)
+    }
+    w.end_object()
+    w.field_u64("timeout_ms", timeout_ms)
+    w.field_str("out", outpath)
+    w.end_object()
+    let req_json = w.finish()
+    let wrote: bool = try {
+        std.sys.Fs.write_atomic(reqpath, std.bytes.of_str(req_json))?; true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+    if !wrote { return .None }
+    let cmd = std.sys.command("node")
+    std.sys.arg(mut cmd, "scripts/transit_fetch.mjs")
+    std.sys.arg(mut cmd, reqpath)
+    std.sys.timeout(mut cmd, (timeout_ms + 10) * 1_000_000)
+    let out_opt: Option<std.sys.Output> = try {
+        .Some(std.sys.Process.run_status(cmd)?)
+    } catch {
+        std.sys.IoError { .. } => .None
+    }
+    let ok = false
+    if out_opt is .Some(out) {
+        let parsed_ok: Option<bool> = try {
+            let root = std.json.Cursor.new(std.bytes.of_str(out.stdout))
+            root.opt_bool("ok")?
+        } catch {
+            std.json.Bad { .. } => .None
+        }
+        if parsed_ok is .Some(true) { ok = true }
+    }
+    let result: Option<Vec<u8>> = .None
+    if ok {
+        let body_opt: Option<Vec<u8>> = try {
+            .Some(std.sys.Fs.read(outpath)?)
+        } catch {
+            std.sys.IoError { .. } => .None
+        }
+        if body_opt is .Some(body) {
+            if body.len() <= max_bytes {
+                result = .Some(body)
+            }
+        }
+    }
+    let _ = try { std.sys.Fs.remove(outpath)?; true } catch { std.sys.IoError { .. } => false }
+    let _ = try { std.sys.Fs.remove(reqpath)?; true } catch { std.sys.IoError { .. } => false }
+    result
+}
+
+fn tr_run_static_download(city: str, urls: [str]) -> bool needs { std.sys.Process, std.sys.Stdio } {
+    let cmd = std.sys.command("node")
+    std.sys.arg(mut cmd, "scripts/transit_static.mjs")
+    std.sys.arg(mut cmd, city)
+    for i in 0..urls.len() {
+        std.sys.arg(mut cmd, urls[i])
+    }
+    std.sys.timeout(mut cmd, 300_000_000_000)
+    let out_opt: Option<std.sys.Output> = try {
+        .Some(std.sys.Process.run_status(cmd)?)
+    } catch {
+        std.sys.IoError { .. } => .None
+    }
+    if out_opt is .None {
+        std.sys.Stdio.eprintln("transit: static fetch could not start for ${city}")
+        return false
+    }
+    let out = out_opt ?? std.sys.Output { status: .Unknown, stdout: "", stderr: "", timed_out: false, elapsed_ms: 0 }
+    let ok = false
+    match out.status {
+        .Code { code } => { if code == 0 { ok = true } },
+        _ => (),
+    }
+    if !ok {
+        std.sys.Stdio.eprintln("transit: static fetch failed for ${city}")
+    }
+    ok
+}
+
+/// Detached background refresh used when an on-disk static cache is > 24 h old
+/// (the stale cache is served immediately). Cooldown is tracked by caller.
+fn tr_spawn_static_refresh(city: str, urls: [str]) needs { std.sys.Process, std.sys.Stdio } {
+    let script = "node scripts/transit_static.mjs ${city}"
+    for i in 0..urls.len() {
+        script.push(" '")
+        script.push(urls[i].clone())
+        script.push("'")
+    }
+    script.push(" >/dev/null 2>&1 &")
+    let cmd = std.sys.command("sh")
+    std.sys.arg(mut cmd, "-c")
+    std.sys.arg(mut cmd, script)
+    let out_opt: Option<std.sys.Output> = try {
+        .Some(std.sys.Process.run_status(cmd)?)
+    } catch {
+        std.sys.IoError { .. } => .None
+    }
+    if out_opt is .None {
+        std.sys.Stdio.eprintln("transit: could not schedule static refresh for ${city}")
+    }
+}
+
+pub fn tr_ensure_static(mut cc: TransitCityState, def: TransitCityDef, allow_fetch: bool, now_epoch: u64) needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    if !cc.static_cache.loaded {
+        let disk = tr_load_static_from_disk(def.id)
+        if disk is .Some(c) {
+            cc.static_cache = c
+            cc.static_error = ""
+        } else if allow_fetch {
+            let ok = tr_run_static_download(def.id, def.static_urls)
+            if ok {
+                let d2 = tr_load_static_from_disk(def.id)
+                if d2 is .Some(c2) {
+                    cc.static_cache = c2
+                    cc.static_error = ""
+                } else {
+                    cc.static_error = "static data parse failed"
+                }
+            } else {
+                cc.static_error = "static data download failed"
+            }
+        } else {
+            cc.static_error = "static data not loaded yet"
+        }
+    }
+    if cc.static_cache.loaded {
+        let fetched = cc.static_cache.fetched_at_epoch
+        if fetched > 0 && now_epoch > fetched + TRANSIT_STATIC_TTL {
+            let cool_ok = cc.last_static_spawn_epoch == 0 || now_epoch > cc.last_static_spawn_epoch + 600
+            if cool_ok {
+                cc.last_static_spawn_epoch = now_epoch
+                tr_spawn_static_refresh(def.id, def.static_urls)
+            }
+        }
+    }
+}
+
+priv fn tr_due(loaded: bool, fetched_epoch: u64, last_attempt: u64, now_epoch: u64, ttl: u64, force: bool) -> bool {
+    let floor_ok = last_attempt == 0 || now_epoch >= last_attempt + TRANSIT_REFRESH_FLOOR
+    if !floor_ok { return false }
+    if !loaded { return true }
+    if force { return true }
+    if now_epoch > fetched_epoch && now_epoch - fetched_epoch >= ttl { return true }
+    false
+}
+
+fn tr_fetch_vehicles(def: TransitCityDef) -> Option<RtFeedVehicles> needs { std.sys.Process, std.sys.Fs, std.sys.Clock } {
+    let vehicles: Vec<RtVehicle> = []
+    let notices: Vec<str> = []
+    let any = false
+    let failed: u64 = 0
+    let header: u64 = 0
+    for i in 0..def.vehicle_urls.len() {
+        let f = def.vehicle_urls[i]
+        let data_opt = tr_http_get(f.url, f.headers.clone(), 12000, 16_000_000)
+        if data_opt is .Some(data) {
+            let feed = tr_parse_vehicle_feed(data)
+            any = true
+            if feed.header_epoch > header { header = feed.header_epoch }
+            let fvs = move feed.vehicles
+            for v in move fvs { vehicles.push(v) }
+            let fns = move feed.notices
+            for n in move fns { notices.push(n) }
+        } else {
+            failed += 1
+        }
+    }
+    if !any { return .None }
+    if failed > 0 { notices.push("${failed} live vehicle source(s) failed") }
+    .Some(RtFeedVehicles { header_epoch: header, vehicles, notices })
+}
+
+fn tr_fetch_trips(def: TransitCityDef) -> Option<RtFeedTrips> needs { std.sys.Process, std.sys.Fs, std.sys.Clock } {
+    let trips: Vec<RtTripUpdate> = []
+    let notices: Vec<str> = []
+    let any = false
+    let failed: u64 = 0
+    let header: u64 = 0
+    for i in 0..def.trip_urls.len() {
+        let f = def.trip_urls[i]
+        let from_subway = tr_lower(f.url).contains("subway")
+        let data_opt = tr_http_get(f.url, f.headers.clone(), 12000, 16_000_000)
+        if data_opt is .Some(data) {
+            let feed = tr_parse_trip_feed(data, from_subway)
+            any = true
+            if feed.header_epoch > header { header = feed.header_epoch }
+            let fts = move feed.trips
+            for t in move fts { trips.push(t) }
+            let fns = move feed.notices
+            for n in move fns { notices.push(n) }
+        } else {
+            failed += 1
+        }
+    }
+    if !any { return .None }
+    if failed > 0 { notices.push("${failed} live prediction source(s) failed") }
+    .Some(RtFeedTrips { header_epoch: header, trips, notices })
+}
+
+fn tr_fetch_alerts(def: TransitCityDef) -> Option<RtFeedAlerts> needs { std.sys.Process, std.sys.Fs, std.sys.Clock } {
+    let alerts: Vec<RtAlert> = []
+    let notices: Vec<str> = []
+    let any = false
+    let failed: u64 = 0
+    let header: u64 = 0
+    for i in 0..def.alert_urls.len() {
+        let f = def.alert_urls[i]
+        let data_opt = tr_http_get(f.url, f.headers.clone(), 12000, 16_000_000)
+        if data_opt is .Some(data) {
+            let feed = tr_parse_alert_feed(data)
+            any = true
+            if feed.header_epoch > header { header = feed.header_epoch }
+            let fas = move feed.alerts
+            for a in move fas { alerts.push(a) }
+            let fns = move feed.notices
+            for n in move fns { notices.push(n) }
+        } else {
+            failed += 1
+        }
+    }
+    if !any { return .None }
+    if failed > 0 { notices.push("${failed} live alert source(s) failed") }
+    .Some(RtFeedAlerts { header_epoch: header, alerts, notices })
+}
+
+pub fn tr_ensure_vehicles(mut cc: TransitCityState, def: TransitCityDef, force: bool, now_epoch: u64) needs { std.sys.Process, std.sys.Fs, std.sys.Clock } {
+    let due = tr_due(cc.vehicles.loaded, cc.vehicles.fetched_at_epoch, cc.vehicles.last_attempt_epoch, now_epoch, TRANSIT_VEHICLES_TTL, force)
+    if !due { return }
+    cc.vehicles.last_attempt_epoch = now_epoch
+    let res = tr_fetch_vehicles(def)
+    if res is .Some(feed) {
+        cc.vehicles.loaded = true
+        cc.vehicles.fetched_at_epoch = now_epoch
+        cc.vehicles.fetched_at = tr_iso_from_epoch(now_epoch)
+        cc.vehicles.header_epoch = feed.header_epoch
+        cc.vehicles.stale = false
+        cc.vehicles.error = ""
+        cc.vehicles.vehicles = feed.vehicles
+        cc.vehicles.notices = feed.notices
+    } else {
+        cc.vehicles.stale = true
+        cc.vehicles.error = "live vehicle feed unavailable"
+        if !cc.vehicles.loaded {
+            cc.vehicles.fetched_at_epoch = now_epoch
+            cc.vehicles.fetched_at = tr_iso_from_epoch(now_epoch)
+        }
+    }
+}
+
+pub fn tr_ensure_trips(mut cc: TransitCityState, def: TransitCityDef, force: bool, now_epoch: u64) needs { std.sys.Process, std.sys.Fs, std.sys.Clock } {
+    let due = tr_due(cc.trips.loaded, cc.trips.fetched_at_epoch, cc.trips.last_attempt_epoch, now_epoch, TRANSIT_TRIPS_TTL, force)
+    if !due { return }
+    cc.trips.last_attempt_epoch = now_epoch
+    let res = tr_fetch_trips(def)
+    if res is .Some(feed) {
+        cc.trips.loaded = true
+        cc.trips.fetched_at_epoch = now_epoch
+        cc.trips.fetched_at = tr_iso_from_epoch(now_epoch)
+        cc.trips.header_epoch = feed.header_epoch
+        cc.trips.stale = false
+        cc.trips.error = ""
+        cc.trips.updates = feed.trips
+        cc.trips.notices = feed.notices
+    } else {
+        cc.trips.stale = true
+        cc.trips.error = "live prediction feed unavailable"
+        if !cc.trips.loaded {
+            cc.trips.fetched_at_epoch = now_epoch
+            cc.trips.fetched_at = tr_iso_from_epoch(now_epoch)
+        }
+    }
+}
+
+pub fn tr_ensure_alerts(mut cc: TransitCityState, def: TransitCityDef, force: bool, now_epoch: u64) needs { std.sys.Process, std.sys.Fs, std.sys.Clock } {
+    if !def.alerts_supported { return }
+    let due = tr_due(cc.alerts.loaded, cc.alerts.fetched_at_epoch, cc.alerts.last_attempt_epoch, now_epoch, TRANSIT_ALERTS_TTL, force)
+    if !due { return }
+    cc.alerts.last_attempt_epoch = now_epoch
+    let res = tr_fetch_alerts(def)
+    if res is .Some(feed) {
+        cc.alerts.loaded = true
+        cc.alerts.fetched_at_epoch = now_epoch
+        cc.alerts.fetched_at = tr_iso_from_epoch(now_epoch)
+        cc.alerts.header_epoch = feed.header_epoch
+        cc.alerts.stale = false
+        cc.alerts.error = ""
+        cc.alerts.alerts = feed.alerts
+        cc.alerts.notices = feed.notices
+    } else {
+        cc.alerts.stale = true
+        cc.alerts.error = "live alert feed unavailable"
+        if !cc.alerts.loaded {
+            cc.alerts.fetched_at_epoch = now_epoch
+            cc.alerts.fetched_at = tr_iso_from_epoch(now_epoch)
+        }
+    }
+}
+
+// ------------------------------------------------------------ live snapshots (worker artifacts)
+
+@derive(Copy)
+pub struct TrSnapUrl {
+    pub ok: bool
+    pub status: u64
+    pub bytes: u64
+    pub from_subway: bool
+}
+
+pub struct TrSnapMeta {
+    pub version: u64
+    pub fetched_at: str
+    pub fetched_at_epoch: u64
+    pub attempted_epoch: u64
+    pub ok: bool
+    pub success: bool
+    pub error: str
+    pub urls: Vec<TrSnapUrl>
+}
+
+pub fn tr_parse_snap_meta(text: str) -> Option<TrSnapMeta> {
+    let parsed: Option<TrSnapMeta> = try {
+        let root = std.json.Cursor.new(std.bytes.of_str(text))
+        let ver = root.opt_u64("version")? ?? 0
+        let fetched_at = root.opt_str("fetched_at")? ?? "".clone()
+        let fetched_epoch = root.opt_u64("fetched_at_epoch")? ?? 0
+        let attempted = root.opt_u64("attempted_epoch")? ?? 0
+        let ok_opt = root.opt_bool("ok")?
+        let ok = if ok_opt is .Some(v) { v } else { false }
+        let suc_opt = root.opt_bool("success")?
+        let success = if suc_opt is .Some(v) { v } else { ok }
+        let err = root.opt_str("error")? ?? "".clone()
+        let urls: Vec<TrSnapUrl> = []
+        let urls_c_opt = root.get_field("urls")?
+        if urls_c_opt is .Some(uc) {
+            let u_it = uc
+            loop {
+                let nx = u_it.next_elem()?
+                if nx is .Some(u) {
+                    let uok_opt = u.opt_bool("ok")?
+                    let uok = if uok_opt is .Some(v) { v } else { false }
+                    let st = u.opt_u64("status")? ?? 0
+                    let by = u.opt_u64("bytes")? ?? 0
+                    let sub_opt = u.opt_bool("from_subway")?
+                    let sub = if sub_opt is .Some(v) { v } else { false }
+                    urls.push(TrSnapUrl { ok: uok, status: st, bytes: by, from_subway: sub })
+                } else {
+                    break
+                }
+            }
+        }
+        .Some(TrSnapMeta {
+            version: ver, fetched_at, fetched_at_epoch: fetched_epoch,
+            attempted_epoch: attempted, ok, success, error: err, urls,
+        })
+    } catch {
+        std.json.Bad { .. } => .None
+    }
+    parsed
+}
+
+priv fn tr_snapshot_eligible(prefetch_enabled: bool, meta_exists: bool, any_body: bool, attempted_epoch: u64, now_epoch: u64) -> bool {
+    if !prefetch_enabled || !meta_exists || !any_body { return false }
+    if attempted_epoch > 0 && now_epoch > attempted_epoch + 300 { return false }
+    true
+}
+
+priv fn tr_snapshot_version_changed(old_version: u64, new_version: u64) -> bool {
+    new_version > 0 && new_version != old_version
+}
+
+fn tr_snap_meta_path(city: str, feed: str) -> str {
+    "data/transit/live/${city}/${feed}.json"
+}
+
+fn tr_snap_body_path(city: str, feed: str, i: u64) -> str {
+    "data/transit/live/${city}/${feed}-${i}.bin"
+}
+
+fn tr_read_snap_meta(city: str, feed: str) -> Option<TrSnapMeta> needs { std.sys.Fs } {
+    let txt_opt = tr_read_text_opt(tr_snap_meta_path(city, feed))
+    if txt_opt is .None { return .None }
+    tr_parse_snap_meta(txt_opt ?? "")
+}
+
+pub fn tr_snapshot_version(city: str, feed: str) -> u64 needs { std.sys.Fs } {
+    let meta_opt = tr_read_snap_meta(city, feed)
+    if meta_opt is .Some(m) { m.version } else { 0 }
+}
+
+fn tr_read_snap_bodies(city: str, feed: str, n: u64) -> Vec<Option<Vec<u8>>> needs { std.sys.Fs } {
+    let out: Vec<Option<Vec<u8>>> = []
+    for i in 0..n {
+        let b_opt: Option<Vec<u8>> = try {
+            .Some(std.sys.Fs.read(tr_snap_body_path(city, feed, i))?)
+        } catch {
+            std.sys.IoError { .. } => .None
+        }
+        out.push(b_opt)
+    }
+    out
+}
+
+pub fn tr_apply_vehicle_bodies(mut vc: TransitVehicleCache, meta: TrSnapMeta, move bodies: Vec<Option<Vec<u8>>>) -> bool {
+    if vc.loaded && meta.version > 0 && vc.snapshot_version == meta.version {
+        return false
+    }
+    let vehicles: Vec<RtVehicle> = []
+    let any = false
+    let failed: u64 = 0
+    let header: u64 = 0
+    let idx: u64 = 0
+    for b in move bodies {
+        if b is .Some(body) {
+            any = true
+            let feed = tr_parse_vehicle_feed(body)
+            if feed.header_epoch > header { header = feed.header_epoch }
+            let fvs = move feed.vehicles
+            for v in move fvs { vehicles.push(v) }
+        }
+        if idx < meta.urls.len() && !meta.urls[idx].ok { failed += 1 }
+        idx += 1
+    }
+    if !any { return false }
+    let notices: Vec<str> = []
+    if meta.success {
+        vc.stale = false
+        vc.error = ""
+        if failed > 0 { notices.push("${failed} live vehicle source(s) failed") }
+    } else {
+        vc.stale = true
+        vc.error = "live vehicle feed unavailable"
+        notices.push(vc.error.clone())
+    }
+    vc.loaded = true
+    vc.snapshot_version = meta.version
+    vc.fetched_at = meta.fetched_at.clone()
+    vc.fetched_at_epoch = meta.fetched_at_epoch
+    vc.header_epoch = header
+    vc.last_attempt_epoch = meta.attempted_epoch
+    vc.vehicles = vehicles
+    vc.notices = notices
+    true
+}
+
+pub fn tr_apply_trip_bodies(mut tc: TransitTripCache, meta: TrSnapMeta, move bodies: Vec<Option<Vec<u8>>>) -> bool {
+    if tc.loaded && meta.version > 0 && tc.snapshot_version == meta.version {
+        return false
+    }
+    let updates: Vec<RtTripUpdate> = []
+    let any = false
+    let failed: u64 = 0
+    let header: u64 = 0
+    let idx: u64 = 0
+    for b in move bodies {
+        let from_sub = idx < meta.urls.len() && meta.urls[idx].from_subway
+        if b is .Some(body) {
+            any = true
+            let feed = tr_parse_trip_feed(body, from_sub)
+            if feed.header_epoch > header { header = feed.header_epoch }
+            let fts = move feed.trips
+            for t in move fts { updates.push(t) }
+        }
+        if idx < meta.urls.len() && !meta.urls[idx].ok { failed += 1 }
+        idx += 1
+    }
+    if !any { return false }
+    let notices: Vec<str> = []
+    if meta.success {
+        tc.stale = false
+        tc.error = ""
+        if failed > 0 { notices.push("${failed} live prediction source(s) failed") }
+    } else {
+        tc.stale = true
+        tc.error = "live prediction feed unavailable"
+        notices.push(tc.error.clone())
+    }
+    tc.loaded = true
+    tc.snapshot_version = meta.version
+    tc.fetched_at = meta.fetched_at.clone()
+    tc.fetched_at_epoch = meta.fetched_at_epoch
+    tc.header_epoch = header
+    tc.last_attempt_epoch = meta.attempted_epoch
+    tc.updates = updates
+    tc.notices = notices
+    true
+}
+
+pub fn tr_apply_alert_bodies(mut ac: TransitAlertCache, meta: TrSnapMeta, move bodies: Vec<Option<Vec<u8>>>) -> bool {
+    if ac.loaded && meta.version > 0 && ac.snapshot_version == meta.version {
+        return false
+    }
+    let alerts: Vec<RtAlert> = []
+    let any = false
+    let failed: u64 = 0
+    let header: u64 = 0
+    let idx: u64 = 0
+    for b in move bodies {
+        if b is .Some(body) {
+            any = true
+            let feed = tr_parse_alert_feed(body)
+            if feed.header_epoch > header { header = feed.header_epoch }
+            let fas = move feed.alerts
+            for a in move fas { alerts.push(a) }
+        }
+        if idx < meta.urls.len() && !meta.urls[idx].ok { failed += 1 }
+        idx += 1
+    }
+    if !any { return false }
+    let notices: Vec<str> = []
+    if meta.success {
+        ac.stale = false
+        ac.error = ""
+        if failed > 0 { notices.push("${failed} live alert source(s) failed") }
+    } else {
+        ac.stale = true
+        ac.error = "live alert feed unavailable"
+        notices.push(ac.error.clone())
+    }
+    ac.loaded = true
+    ac.snapshot_version = meta.version
+    ac.fetched_at = meta.fetched_at.clone()
+    ac.fetched_at_epoch = meta.fetched_at_epoch
+    ac.header_epoch = header
+    ac.last_attempt_epoch = meta.attempted_epoch
+    ac.alerts = alerts
+    ac.notices = notices
+    true
+}
+
+pub fn tr_snapshot_sync_vehicles(mut cc: TransitCityState, def: TransitCityDef, now_epoch: u64) -> bool needs { std.sys.Fs } {
+    let meta_opt = tr_read_snap_meta(def.id, "vehicles")
+    if meta_opt is .None { return false }
+    let meta = meta_opt ?? TrSnapMeta { version: 0, fetched_at: "", fetched_at_epoch: 0, attempted_epoch: 0, ok: false, success: false, error: "", urls: [] }
+    if cc.vehicles.loaded && meta.version > 0 && cc.vehicles.snapshot_version == meta.version { return false }
+    let bodies = tr_read_snap_bodies(def.id, "vehicles", meta.urls.len())
+    let any = false
+    for b in bodies { if b is .Some(_) { any = true } }
+    if !tr_snapshot_eligible(true, true, any, meta.attempted_epoch, now_epoch) { return false }
+    tr_apply_vehicle_bodies(mut cc.vehicles, meta, bodies)
+}
+
+pub fn tr_snapshot_sync_trips(mut cc: TransitCityState, def: TransitCityDef, now_epoch: u64) -> bool needs { std.sys.Fs } {
+    let meta_opt = tr_read_snap_meta(def.id, "trips")
+    if meta_opt is .None { return false }
+    let meta = meta_opt ?? TrSnapMeta { version: 0, fetched_at: "", fetched_at_epoch: 0, attempted_epoch: 0, ok: false, success: false, error: "", urls: [] }
+    if cc.trips.loaded && meta.version > 0 && cc.trips.snapshot_version == meta.version { return false }
+    let bodies = tr_read_snap_bodies(def.id, "trips", meta.urls.len())
+    let any = false
+    for b in bodies { if b is .Some(_) { any = true } }
+    if !tr_snapshot_eligible(true, true, any, meta.attempted_epoch, now_epoch) { return false }
+    tr_apply_trip_bodies(mut cc.trips, meta, bodies)
+}
+
+pub fn tr_snapshot_sync_alerts(mut cc: TransitCityState, def: TransitCityDef, now_epoch: u64) -> bool needs { std.sys.Fs } {
+    let meta_opt = tr_read_snap_meta(def.id, "alerts")
+    if meta_opt is .None { return false }
+    let meta = meta_opt ?? TrSnapMeta { version: 0, fetched_at: "", fetched_at_epoch: 0, attempted_epoch: 0, ok: false, success: false, error: "", urls: [] }
+    if cc.alerts.loaded && meta.version > 0 && cc.alerts.snapshot_version == meta.version { return false }
+    let bodies = tr_read_snap_bodies(def.id, "alerts", meta.urls.len())
+    let any = false
+    for b in bodies { if b is .Some(_) { any = true } }
+    if !tr_snapshot_eligible(true, true, any, meta.attempted_epoch, now_epoch) { return false }
+    tr_apply_alert_bodies(mut cc.alerts, meta, bodies)
+}
+
+pub fn tr_snapshot_apply_vehicles(mut cc: TransitCityState, def: TransitCityDef, now_epoch: u64) -> bool needs { std.sys.Fs } {
+    let meta_opt = tr_read_snap_meta(def.id, "vehicles")
+    if meta_opt is .None { return false }
+    let meta = meta_opt ?? TrSnapMeta { version: 0, fetched_at: "", fetched_at_epoch: 0, attempted_epoch: 0, ok: false, success: false, error: "", urls: [] }
+    let n = meta.urls.len()
+    let bodies = tr_read_snap_bodies(def.id, "vehicles", n)
+    let any = false
+    for b in bodies { if b is .Some(_) { any = true } }
+    if !tr_snapshot_eligible(true, true, any, meta.attempted_epoch, now_epoch) { return false }
+    let _ = tr_apply_vehicle_bodies(mut cc.vehicles, meta, bodies)
+    cc.vehicles.loaded
+}
+
+pub fn tr_snapshot_apply_trips(mut cc: TransitCityState, def: TransitCityDef, now_epoch: u64) -> bool needs { std.sys.Fs } {
+    let meta_opt = tr_read_snap_meta(def.id, "trips")
+    if meta_opt is .None { return false }
+    let meta = meta_opt ?? TrSnapMeta { version: 0, fetched_at: "", fetched_at_epoch: 0, attempted_epoch: 0, ok: false, success: false, error: "", urls: [] }
+    let n = meta.urls.len()
+    let bodies = tr_read_snap_bodies(def.id, "trips", n)
+    let any = false
+    for b in bodies { if b is .Some(_) { any = true } }
+    if !tr_snapshot_eligible(true, true, any, meta.attempted_epoch, now_epoch) { return false }
+    let _ = tr_apply_trip_bodies(mut cc.trips, meta, bodies)
+    cc.trips.loaded
+}
+
+pub fn tr_snapshot_apply_alerts(mut cc: TransitCityState, def: TransitCityDef, now_epoch: u64) -> bool needs { std.sys.Fs } {
+    let meta_opt = tr_read_snap_meta(def.id, "alerts")
+    if meta_opt is .None { return false }
+    let meta = meta_opt ?? TrSnapMeta { version: 0, fetched_at: "", fetched_at_epoch: 0, attempted_epoch: 0, ok: false, success: false, error: "", urls: [] }
+    let n = meta.urls.len()
+    let bodies = tr_read_snap_bodies(def.id, "alerts", n)
+    let any = false
+    for b in bodies { if b is .Some(_) { any = true } }
+    if !tr_snapshot_eligible(true, true, any, meta.attempted_epoch, now_epoch) { return false }
+    let _ = tr_apply_alert_bodies(mut cc.alerts, meta, bodies)
+    cc.alerts.loaded
+}
+
+// ------------------------------------------------------------ presentation helpers
+
+fn tr_find(s: str, needle: str) -> Option<u64> {
+    let out: Option<u64> = try {
+        .Some(s.find(needle)?)
+    } catch {
+        err => {
+            let _ = err
+            .None
+        }
+    }
+    out
+}
+
+fn tr_truncate_utf8(s: str, max_bytes: u64) -> str {
+    if s.len() <= max_bytes { return s.clone() }
+    let cut = if max_bytes > 3 { max_bytes - 3 } else { 0 }
+    let end = cut
+    while end > 0 {
+        let b = s.byte(end)
+        if (b & 0xC0) != 0x80 { break }
+        end -= 1
+    }
+    let head: str = s[..end].clone()
+    "${head}..."
+}
+
+fn tr_html_to_text(s: str) -> str {
+    let has_markup = s.contains("<") || s.contains("&")
+    if !has_markup {
+        return s.trim().clone()
+    }
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    let n = s.len()
+    let i = 0
+    while i < n {
+        let c = s.byte(i)
+        if c == '<' {
+            let rest: str = s[i..].clone()
+            let low = tr_lower(rest)
+            if low.starts_with("<br") || low.starts_with("</p") || low.starts_with("</div") || low.starts_with("</li") || low.starts_with("</h") || low.starts_with("<p") || low.starts_with("<div") || low.starts_with("<li") {
+                out.push_byte('\n')
+            }
+            let j = i + 1
+            let closed = false
+            while j < n {
+                if s.byte(j) == '>' {
+                    closed = true
+                    break
+                }
+                j += 1
+            }
+            if closed {
+                i = j + 1
+            } else {
+                i = n
+            }
+        } else if c == '&' {
+            let rest: str = s[i..].clone()
+            let matched = false
+            if rest.starts_with("&amp;") {
+                out.push_byte('&')
+                i += 5
+                matched = true
+            } else if rest.starts_with("&lt;") {
+                out.push_byte('<')
+                i += 4
+                matched = true
+            } else if rest.starts_with("&gt;") {
+                out.push_byte('>')
+                i += 4
+                matched = true
+            } else if rest.starts_with("&quot;") {
+                out.push_byte('"')
+                i += 6
+                matched = true
+            } else if rest.starts_with("&#39;") || rest.starts_with("&apos;") {
+                out.push_byte('\'')
+                if rest.starts_with("&#39;") { i += 5 } else { i += 6 }
+                matched = true
+            } else if rest.starts_with("&nbsp;") {
+                out.push_byte(' ')
+                i += 6
+                matched = true
+            } else if rest.starts_with("&#x") || rest.starts_with("&#X") {
+                let semi = tr_find(rest, ";")
+                if semi is .Some(si) {
+                    let hex = rest[3..si].clone()
+                    let parsed: Option<u64> = try { .Some(std.num.parse_u64_radix(hex, 16)?) } catch { std.Malformed { .. } => .None, std.Overflow {} => .None }
+                    if parsed is .Some(cp) {
+                        if cp >= 32 && cp < 127 {
+                            out.push_byte(cp.to_u8())
+                        }
+                        i += si + 1
+                        matched = true
+                    }
+                }
+            } else if rest.starts_with("&#") {
+                let semi = tr_find(rest, ";")
+                if semi is .Some(si) {
+                    let dec = rest[2..si].clone()
+                    let parsed: Option<u64> = try { .Some(std.num.parse_u64(dec)?) } catch { std.Malformed { .. } => .None, std.Overflow {} => .None }
+                    if parsed is .Some(cp) {
+                        if cp >= 32 && cp < 127 {
+                            out.push_byte(cp.to_u8())
+                        }
+                        i += si + 1
+                        matched = true
+                    }
+                }
+            }
+            if !matched {
+                out.push_byte(c)
+                i += 1
+            }
+        } else if c == '\r' {
+            i += 1
+        } else {
+            out.push_byte(c)
+            i += 1
+        }
+    }
+    let raw = out.to_str() ?? ""
+    // collapse spaces and excess blank lines, trim
+    let res = std.bytes.Bytes.with_capacity(raw.len())
+    let prev_space = false
+    let newlines: u64 = 0
+    let k = 0
+    while k < raw.len() {
+        let c = raw.byte(k)
+        if c == '\n' {
+            if newlines < 2 {
+                res.push_byte('\n')
+            }
+            newlines += 1
+            prev_space = false
+            k += 1
+        } else if c == ' ' || c == '\t' {
+            if !prev_space && newlines < 2 {
+                res.push_byte(' ')
+            }
+            prev_space = true
+            k += 1
+        } else {
+            res.push_byte(c)
+            prev_space = false
+            newlines = 0
+            k += 1
+        }
+    }
+    let text = res.to_str() ?? ""
+    text.trim().clone()
+}
+
+fn tr_effect_name(e: u64) -> str {
+    if e == 1 { "NO_SERVICE" }
+    else if e == 2 { "REDUCED_SERVICE" }
+    else if e == 3 { "SIGNIFICANT_DELAYS" }
+    else if e == 4 { "DETOUR" }
+    else if e == 5 { "ADDITIONAL_SERVICE" }
+    else if e == 6 { "MODIFIED_SERVICE" }
+    else if e == 7 { "OTHER_EFFECT" }
+    else if e == 8 { "UNKNOWN_EFFECT" }
+    else if e == 9 { "STOP_MOVED" }
+    else if e == 10 { "NO_EFFECT" }
+    else if e == 11 { "ACCESSIBILITY_ISSUE" }
+    else { "UNKNOWN_EFFECT" }
+}
+
+fn tr_effect_label(e: u64) -> str {
+    if e == 1 { "No service" }
+    else if e == 2 { "Reduced service" }
+    else if e == 3 { "Significant delays" }
+    else if e == 4 { "Detour" }
+    else if e == 5 { "Additional service" }
+    else if e == 6 { "Modified service" }
+    else if e == 7 { "Other effect" }
+    else if e == 8 { "Unknown" }
+    else if e == 9 { "Stop moved" }
+    else if e == 10 { "No effect" }
+    else if e == 11 { "Accessibility issue" }
+    else { "Unknown" }
+}
+
+fn tr_effect_from_name(name: str) -> u64 {
+    let n = tr_lower(name.trim())
+    if n == "no_service" { 1 }
+    else if n == "reduced_service" { 2 }
+    else if n == "significant_delays" { 3 }
+    else if n == "detour" { 4 }
+    else if n == "additional_service" { 5 }
+    else if n == "modified_service" { 6 }
+    else if n == "other_effect" { 7 }
+    else if n == "unknown_effect" { 8 }
+    else if n == "stop_moved" { 9 }
+    else if n == "no_effect" { 10 }
+    else if n == "accessibility_issue" { 11 }
+    else { 0 }
+}
+
+fn tr_cause_name(c: u64) -> str {
+    if c == 1 { "UNKNOWN" } else if c == 2 { "OTHER" } else if c == 3 { "TECHNICAL" }
+    else if c == 4 { "STRIKE" } else if c == 5 { "DEMONSTRATION" } else if c == 6 { "ACCIDENT" }
+    else if c == 7 { "HOLIDAY" } else if c == 8 { "WEATHER" } else if c == 9 { "MAINTENANCE" }
+    else if c == 10 { "CONSTRUCTION" } else if c == 11 { "POLICE" } else if c == 12 { "MEDICAL" }
+    else if c == 13 { "SPECIAL_EVENT" } else { "UNKNOWN" }
+}
+
+fn tr_severity_name(s: u64) -> str {
+    if s == 1 { "UNKNOWN" } else if s == 2 { "INFO" } else if s == 3 { "WARNING" } else if s == 4 { "SEVERE" } else { "UNKNOWN" }
+}
+
+/// Calgary-style HTML descriptions carry the effect in a `data-effect="..."` attribute.
+pub fn tr_effect_from_html(html: str) -> u64 {
+    let low = tr_lower(html)
+    let double_marker = "data-effect=\""
+    let single_marker = "data-effect='"
+    let pos_opt = tr_find(low, double_marker)
+    if pos_opt is .Some(p) {
+        let rest: str = low[p + double_marker.len()..].clone()
+        if tr_find(rest, "\"") is .Some(e) {
+            let val: str = rest[..e].clone()
+            let e2 = tr_effect_from_name(val)
+            if e2 > 0 { return e2 }
+        }
+    }
+    let pos1 = tr_find(low, single_marker)
+    if pos1 is .Some(p) {
+        let rest: str = low[p + single_marker.len()..].clone()
+        if tr_find(rest, "'") is .Some(e) {
+            let val: str = rest[..e].clone()
+            let e2 = tr_effect_from_name(val)
+            if e2 > 0 { return e2 }
+        }
+    }
+    0
+}
+
+fn tr_alert_effect(al: RtAlert) -> u64 {
+    if tr_effect_from_html(al.desc_en) > 0 {
+        return tr_effect_from_html(al.desc_en)
+    }
+    if tr_effect_from_html(al.desc_fr) > 0 {
+        return tr_effect_from_html(al.desc_fr)
+    }
+    if al.has_effect && al.effect > 0 { al.effect } else { 8 }
+}
+
+fn tr_alert_title(al: RtAlert, effect: u64, desc_plain: str, cache: TransitStaticCache, city: str) -> str {
+    if !al.header_en.trim().is_empty() { return al.header_en.trim().clone() }
+    if !al.header_fr.trim().is_empty() { return al.header_fr.trim().clone() }
+    if !desc_plain.is_empty() {
+        // first sentence or line of the plain description
+        let n = desc_plain.len()
+        let cut = if n > 110 { 110 } else { n }
+        let first_line_opt = tr_find(desc_plain, "\n")
+        let trim_len = if first_line_opt is .Some(fl) && fl > 0 && fl < cut { fl } else { cut }
+        let cand: str = desc_plain[..trim_len].clone()
+        let dot = tr_find(cand, ". ")
+        if dot is .Some(d) { cand = cand[..d + 1].clone() }
+        let cand2 = tr_truncate_utf8(cand.trim(), 120)
+        if !cand2.is_empty() {
+            return cand2
+        }
+    }
+    let elabel = tr_effect_label(effect)
+    if al.route_ids.len() > 0 {
+        let rid = al.route_ids[0].clone()
+        let lbl = tr_route_label(cache, rid.clone(), city)
+        if !lbl.is_empty() {
+            return "${lbl} — ${elabel}"
+        }
+        return "${rid} — ${elabel}"
+    }
+    elabel.clone()
+}
+
+fn tr_alert_active_now(al: RtAlert, now_epoch: u64) -> bool {
+    if al.periods.len() == 0 { return true }
+    for i in 0..al.periods.len() {
+        let p = al.periods[i]
+        let after_start = p.start == 0 || now_epoch >= p.start
+        let before_end = p.end == 0 || now_epoch <= p.end
+        if after_start && before_end { return true }
+    }
+    false
+}
+
+fn tr_alert_active_bounds(al: RtAlert) -> (u64, u64) {
+    let from: u64 = 0
+    let until: u64 = 0
+    for i in 0..al.periods.len() {
+        let p = al.periods[i]
+        if p.start > 0 && p.start <= TR_MAX_EPOCH && (from == 0 || p.start < from) { from = p.start }
+        if p.end > until && p.end <= TR_MAX_EPOCH { until = p.end }
+    }
+    (from, until)
+}
+
+fn tr_route_mode_fallback(city: str, route_id: str) -> str {
+    if city == "toronto" {
+        let r = route_id.trim()
+        if r == "1" || r == "2" || r == "4" { return "subway" }
+        if r == "5" || r == "6" { return "streetcar" }
+        "bus"
+    } else if city == "calgary" || city == "edmonton" || city == "ottawa" {
+        // CTrain / Metro Line / O-Train route ids are typically 3-digit or prefixed;
+        // static route_type is preferred when available.
+        "bus"
+    } else {
+        "bus"
+    }
+}
+
+fn tr_vec_has_u64(v: [u64], x: u64) -> bool {
+    for i in 0..v.len() {
+        if v[i] == x { return true }
+    }
+    false
+}
+
+/// Resolve a feed route ref to static route indices: exact route_id first,
+/// then case-insensitive/trimmed fallback against route short label / name
+/// (e.g. Calgary alerts use "1" while routes.txt has "1-20800", "1-20803").
+/// Returns all matching static variants, exact first, deduped.
+pub fn tr_route_indices_for_ref(cache: TransitStaticCache, ref_id: str) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let key = ref_id.trim().clone()
+    if key.is_empty() { return out }
+    let exact_opt = cache.route_index.get_cloned(key.clone())
+    if exact_opt is .Some(idx) {
+        if !tr_vec_has_u64(out, idx) { out.push(idx) }
+    }
+    let want = tr_lower(key)
+    for i in 0..cache.routes.len() {
+        let r = cache.routes[i]
+        let lbl = tr_lower(r.label.trim())
+        let nm = tr_lower(r.name.trim())
+        if (lbl == want || nm == want) && !tr_vec_has_u64(out, i) {
+            out.push(i)
+        }
+    }
+    out
+}
+
+fn tr_route_first_idx(cache: TransitStaticCache, rid: str) -> Option<u64> {
+    let idxs = tr_route_indices_for_ref(cache, rid)
+    if idxs.len() > 0 { .Some(idxs[0]) } else { .None }
+}
+
+fn tr_route_label(cache: TransitStaticCache, rid: str, city: str) -> str {
+    let _ = city
+    if rid.is_empty() { return "" }
+    let idx_opt = tr_route_first_idx(cache, rid.clone())
+    if idx_opt is .Some(idx) {
+        let r = cache.routes[idx]
+        return r.label.clone()
+    }
+    rid.clone()
+}
+
+fn tr_route_name(cache: TransitStaticCache, rid: str) -> str {
+    if rid.is_empty() { return "" }
+    let idx_opt = tr_route_first_idx(cache, rid.clone())
+    if idx_opt is .Some(idx) {
+        let r = cache.routes[idx]
+        return r.name.clone()
+    }
+    ""
+}
+
+fn tr_route_mode(cache: TransitStaticCache, rid: str, city: str) -> str {
+    if rid.is_empty() { return tr_route_mode_fallback(city, rid) }
+    let idx_opt = tr_route_first_idx(cache, rid.clone())
+    if idx_opt is .Some(idx) {
+        let r = cache.routes[idx]
+        return r.mode.clone()
+    }
+    tr_route_mode_fallback(city, rid)
+}
+
+fn tr_stop_xy(cache: TransitStaticCache, sid: str) -> Option<(f64, f64)> {
+    let idx_opt = cache.stop_index.get_cloned(sid.clone())
+    if idx_opt is .Some(idx) {
+        let s = cache.stops[idx]
+        return .Some((s.x, s.y))
+    }
+    .None
+}
+
+fn tr_stop_name(cache: TransitStaticCache, sid: str) -> str {
+    let idx_opt = cache.stop_index.get_cloned(sid.clone())
+    if idx_opt is .Some(idx) {
+        let s = cache.stops[idx]
+        return s.name.clone()
+    }
+    ""
+}
+
+fn tr_status_from_code(code: u64) -> str {
+    if code == 0 { "INCOMING_AT" }
+    else if code == 1 { "STOPPED_AT" }
+    else if code == 2 { "IN_TRANSIT_TO" }
+    else { "" }
+}
+
+fn tr_current_status_from_code(code: u64) -> str {
+    if code == 0 { "INCOMING_AT" }
+    else if code == 1 { "STOPPED_AT" }
+    else if code == 2 { "IN_TRANSIT_TO" }
+    else { "" }
+}
+
+fn tr_occupancy_name(code: u64) -> str {
+    if code == 1 { "MANY_SEATS" } else if code == 2 { "FEW_SEATS" } else if code == 3 { "STANDING_ROOM" }
+    else if code == 4 { "CRUSHED_STANDING_ROOM" } else if code == 5 { "FULL" } else if code == 6 { "NOT_ACCEPTING_PASSENGERS" }
+    else if code == 7 { "NO_DATA" } else if code == 8 { "NOT_BOARDABLE" } else { "" }
+}
+
+fn tr_bump_mode(mut counts: Map<str, u64>, mode: str) {
+    let cur = counts.get_cloned(mode.clone())
+    if cur is .Some(v) {
+        counts.insert(mode.clone(), v + 1)
+    } else {
+        counts.insert(mode.clone(), 1)
+    }
+}
+
+pub struct TrVehicleOut {
+    pub id: str
+    pub vehicle: str
+    pub route_id: str
+    pub route_label: str
+    pub route_name: str
+    pub mode: str
+    pub x: f64
+    pub y: f64
+    pub has_bearing: bool
+    pub bearing: f64
+    pub has_speed: bool
+    pub speed: f64
+    pub trip_id: str
+    pub headsign: str
+    pub direction: str
+    pub current_status: str
+    pub stop_id: str
+    pub has_next_stop: bool
+    pub next_stop_id: str
+    pub next_stop_name: str
+    pub next_stop_x: f64
+    pub next_stop_y: f64
+    pub next_stop_eta: u64
+    pub estimated: bool
+    pub occupancy: str
+}
+
+fn tr_trip_index(trips: TransitTripCache) -> Map<str, u64> {
+    let m: Map<str, u64> = Map.new()
+    for i in 0..trips.updates.len() {
+        let tid = trips.updates[i].trip_id.clone()
+        if !tid.is_empty() {
+            m.insert(tid, i)
+        }
+    }
+    m
+}
+
+fn tr_predicted_time(stu: RtStopTimeUpdate) -> u64 {
+    if stu.schedule_relationship == 1 { return 0 }
+    if stu.arrival_time > 0 { return stu.arrival_time }
+    if stu.departure_time > 0 { return stu.departure_time }
+    0
+}
+
+/// True when `t` is a plausible arrival time for `now_epoch`: not in the past
+/// beyond a 60 s grace window and at most 90 minutes ahead. Uses subtraction
+/// only (never `t + k` / `now + k`) so crafted extreme upstream timestamps
+/// cannot overflow.
+pub fn tr_arrival_time_in_window(t: u64, now_epoch: u64) -> bool {
+    if t == 0 { return false }
+    if t < now_epoch {
+        return now_epoch - t <= 60
+    }
+    t - now_epoch <= 5400
+}
+
+/// True when `t` is non-zero and not older than the 60 s grace window (no
+/// upper bound; used for vehicle next-stop selection).
+pub fn tr_time_recent_or_future(t: u64, now_epoch: u64) -> bool {
+    if t == 0 { return false }
+    if t >= now_epoch { return true }
+    now_epoch - t <= 60
+}
+
+/// Minutes until `t`, rounded up (0 when in the past). Overflow-safe for any u64.
+pub fn tr_arrival_minutes(t: u64, now_epoch: u64) -> u64 {
+    if t <= now_epoch { return 0 }
+    let d = t - now_epoch
+    (d - 1) / 60 + 1
+}
+
+fn tr_trip_next_stop(trips: TransitTripCache, tidx: Map<str, u64>, trip_id: str, want_stop: str, now_epoch: u64) -> Option<(str, u64)> {
+    if trip_id.is_empty() { return .None }
+    let idx_opt = tidx.get_cloned(trip_id.clone())
+    if idx_opt is .None { return .None }
+    let idx = idx_opt ?? 0
+    if idx >= trips.updates.len() { return .None }
+    let up = trips.updates[idx]
+    if !want_stop.is_empty() {
+        for j in 0..up.stop_updates.len() {
+            let stu = up.stop_updates[j]
+            if stu.stop_id == want_stop {
+                let t = tr_predicted_time(stu)
+                if t > 0 { return .Some((stu.stop_id.clone(), t)) }
+            }
+        }
+    }
+    for j in 0..up.stop_updates.len() {
+        let stu = up.stop_updates[j]
+        if stu.stop_id.is_empty() { continue }
+        let t = tr_predicted_time(stu)
+        if tr_time_recent_or_future(t, now_epoch) {
+            return .Some((stu.stop_id.clone(), t))
+        }
+    }
+    .None
+}
+
+fn tr_polyline_project(poly: [Pt], p: Pt) -> (f64, f64) {
+    if poly.len() == 0 { return (0.0, 0.0) }
+    if poly.len() == 1 {
+        let dx = p.x - poly[0].x
+        let dy = p.y - poly[0].y
+        return (0.0, (dx * dx + dy * dy).sqrt())
+    }
+    let total_len: f64 = 0.0
+    for i in 1..poly.len() {
+        let dx = poly[i].x - poly[i - 1].x
+        let dy = poly[i].y - poly[i - 1].y
+        total_len += (dx * dx + dy * dy).sqrt()
+    }
+    if total_len <= 1e-9 { return (0.0, 0.0) }
+    let best_d = std.f64.INFINITY
+    let best_frac = 0.0
+    let cum: f64 = 0.0
+    for i in 1..poly.len() {
+        let a = poly[i - 1]
+        let b = poly[i]
+        let dx = b.x - a.x
+        let dy = b.y - a.y
+        let seg = (dx * dx + dy * dy).sqrt()
+        if seg > 1e-12 {
+            let t = ((p.x - a.x) * dx + (p.y - a.y) * dy) / (seg * seg)
+            let tc = if t < 0.0 { 0.0 } else if t > 1.0 { 1.0 } else { t }
+            let qx = a.x + dx * tc
+            let qy = a.y + dy * tc
+            let ex = p.x - qx
+            let ey = p.y - qy
+            let d = (ex * ex + ey * ey).sqrt()
+            if d < best_d {
+                best_d = d
+                best_frac = (cum + seg * tc) / total_len
+            }
+        }
+        cum += seg
+    }
+    (best_frac, best_d)
+}
+
+fn tr_polyline_point(poly: [Pt], frac: f64) -> Pt {
+    if poly.len() == 0 { return Pt { x: 0.0, y: 0.0 } }
+    if poly.len() == 1 { return poly[0] }
+    let total_len: f64 = 0.0
+    for i in 1..poly.len() {
+        let dx = poly[i].x - poly[i - 1].x
+        let dy = poly[i].y - poly[i - 1].y
+        total_len += (dx * dx + dy * dy).sqrt()
+    }
+    if total_len <= 1e-9 { return poly[0] }
+    let target = frac * total_len
+    let cum: f64 = 0.0
+    for i in 1..poly.len() {
+        let a = poly[i - 1]
+        let b = poly[i]
+        let dx = b.x - a.x
+        let dy = b.y - a.y
+        let seg = (dx * dx + dy * dy).sqrt()
+        if seg > 1e-12 && cum + seg >= target {
+            let t = (target - cum) / seg
+            return Pt { x: a.x + dx * t, y: a.y + dy * t }
+        }
+        cum += seg
+    }
+    poly[poly.len() - 1]
+}
+
+fn tr_bearing_between(a: Pt, b: Pt) -> f64 {
+    let dx = b.x - a.x
+    let dy = b.y - a.y
+    if dx == 0.0 && dy == 0.0 { return 0.0 }
+    let deg = (dx.atan2(dy) * 180.0 / PI) % 360.0
+    if deg < 0.0 { deg += 360.0 }
+    deg
+}
+
+// ------------------------------------------------------------ vehicles assembly
+
+fn tr_vehicle_out_from_rt(
+    city: str,
+    cache: TransitStaticCache,
+    trips: TransitTripCache,
+    tidx: Map<str, u64>,
+    raw: RtVehicle,
+    now_epoch: u64,
+) -> Option<TrVehicleOut> {
+    if raw.lat < 35.0 || raw.lat > 85.0 || raw.lon < -145.0 || raw.lon > -45.0 {
+        return .None
+    }
+    let route_id = raw.route_id.clone()
+    let rid = route_id
+    let headsign = ""
+    let direction = raw.direction_id.clone()
+    if !raw.trip_id.is_empty() {
+        let t_opt = cache.trip_map.get_cloned(raw.trip_id.clone())
+        if t_opt is .Some(t) {
+            if rid.is_empty() { rid = t.route_id.clone() }
+            headsign = t.headsign.clone()
+            if direction.is_empty() { direction = t.direction.clone() }
+        }
+    }
+    if rid.is_empty() {
+        // fall back to trip updates route_id (e.g. feeds without static cache)
+        let u_opt = tidx.get_cloned(raw.trip_id.clone())
+        if u_opt is .Some(ui) && ui < trips.updates.len() {
+            let up = trips.updates[ui]
+            if !up.route_id.is_empty() { rid = up.route_id.clone() }
+        }
+    }
+    let mode = tr_route_mode(cache, rid.clone(), city)
+    let rlabel = tr_route_label(cache, rid.clone(), city)
+    let rname = tr_route_name(cache, rid.clone())
+    let lcc = Lcc.new()
+    let pt = project(lcc, raw.lon, raw.lat)
+    let next_id = raw.stop_id.clone()
+    let next_eta: u64 = 0
+    if !raw.trip_id.is_empty() {
+        let ns = tr_trip_next_stop(trips, tidx, raw.trip_id.clone(), next_id.clone(), now_epoch)
+        if ns is .Some(pair) {
+            if next_id.is_empty() { next_id = pair.0.clone() }
+            next_eta = pair.1
+        }
+    }
+    let has_next = false
+    let nx = 0.0
+    let ny = 0.0
+    let nname = ""
+    if !next_id.is_empty() {
+        let xy_opt = tr_stop_xy(cache, next_id.clone())
+        if xy_opt is .Some(xy) {
+            has_next = true
+            nx = xy.0
+            ny = xy.1
+            nname = tr_stop_name(cache, next_id.clone())
+        } else {
+            next_id = ""
+        }
+    }
+    .Some(TrVehicleOut {
+        id: raw.id.clone(),
+        vehicle: raw.vehicle.clone(),
+        route_id: rid.clone(),
+        route_label: rlabel,
+        route_name: rname,
+        mode: mode.clone(),
+        x: pt.x,
+        y: pt.y,
+        has_bearing: raw.has_bearing,
+        bearing: raw.bearing,
+        has_speed: raw.has_speed,
+        speed: raw.speed,
+        trip_id: raw.trip_id.clone(),
+        headsign,
+        direction,
+        current_status: tr_current_status_from_code(raw.current_status),
+        stop_id: raw.stop_id.clone(),
+        has_next_stop: has_next,
+        next_stop_id: next_id,
+        next_stop_name: nname,
+        next_stop_x: nx,
+        next_stop_y: ny,
+        next_stop_eta: next_eta,
+        estimated: false,
+        occupancy: tr_occupancy_name(raw.occupancy),
+    })
+}
+
+struct TrSubRouteStops {
+    key: str
+    route_id: str
+    dir: str
+    shape_id: str
+    stop_ids: Vec<str>,
+    poly: Vec<Pt>,
+    fracs: Vec<f64>,
+}
+
+fn tr_sub_find_route(routes: Vec<TrSubRouteStops>, key: str) -> Option<u64> {
+    for i in 0..routes.len() {
+        if routes[i].key == key { return .Some(i) }
+    }
+    .None
+}
+
+fn tr_sub_poly(cache: TransitStaticCache, route_id: str, dir: str, shape_id: str) -> Vec<Pt> {
+    let sid = shape_id.clone()
+    if sid.is_empty() {
+        let key = "${route_id}|${dir}"
+        let s_opt = cache.route_dir_shape.get_cloned(key)
+        if s_opt is .Some(s) { sid = s }
+    }
+    if !sid.is_empty() {
+        let p_opt = cache.shape_polylines.get_cloned(sid.clone())
+        if p_opt is .Some(p) {
+            if p.len() >= 2 { return p }
+        }
+    }
+    let ridx_opt = cache.route_index.get_cloned(route_id.clone())
+    if ridx_opt is .Some(ridx) {
+        let r = cache.routes[ridx]
+        if r.polylines.len() > 0 {
+            if r.polylines[0].len() >= 2 { return r.polylines[0].clone() }
+        }
+    }
+    []
+}
+
+/// TTC subway feed has no vehicle positions: synthesize `estimated: true`
+/// train markers from trip updates, static shapes and derived station order.
+pub fn tr_synthesize_subway(cache: TransitStaticCache, trips: TransitTripCache, now_epoch: u64) -> Vec<TrVehicleOut> {
+    let routes: Vec<TrSubRouteStops> = []
+    // First pass: collect route/direction station sets + shape polylines.
+    for i in 0..trips.updates.len() {
+        let up = trips.updates[i]
+        if !up.from_subway { continue }
+        let rid0 = up.route_id.clone()
+        let rid = rid0
+        let dir = up.direction_id.clone()
+        let shape = up.shape_id.clone()
+        let t_opt = cache.trip_map.get_cloned(up.trip_id.clone())
+        if t_opt is .Some(t) {
+            if rid.is_empty() { rid = t.route_id.clone() }
+            if dir.is_empty() { dir = t.direction.clone() }
+            if shape.is_empty() { shape = t.shape_id.clone() }
+        }
+        if rid.is_empty() { continue }
+        let key = "${rid}|${dir}"
+        let entries = routes
+        let idx_opt = tr_sub_find_route(entries, key.clone())
+        if idx_opt is .None {
+            let poly = tr_sub_poly(cache, rid.clone(), dir.clone(), shape.clone())
+            routes.push(TrSubRouteStops { key: key.clone(), route_id: rid.clone(), dir: dir.clone(), shape_id: shape.clone(), stop_ids: [], poly, fracs: [] })
+        }
+        if idx_opt is .Some(ri) {
+            for j in 0..up.stop_updates.len() {
+                let sid = up.stop_updates[j].stop_id.clone()
+                if sid.is_empty() { continue }
+                let exists = false
+                for k in 0..routes[ri].stop_ids.len() {
+                    if routes[ri].stop_ids[k] == sid { exists = true }
+                }
+                if !exists { routes[ri].stop_ids.push(sid.clone()) }
+            }
+        }
+    }
+    // Sort station ids along each route shape (direction-aware via direction shape).
+    for elem in mut routes {
+        let poly = elem.poly.clone()
+        let sids = elem.stop_ids.clone()
+        let order: Vec<(f64, str)> = []
+        for j in 0..sids.len() {
+            let xy_opt = tr_stop_xy(cache, sids[j].clone())
+            let frac = if xy_opt is .Some(xy) && poly.len() >= 2 {
+                tr_polyline_project(poly, Pt { x: xy.0, y: xy.1 }).0
+            } else {
+                j.to_f64()
+            }
+            order.push((frac, sids[j].clone()))
+        }
+        order.sort_by { a, b => if a.0 < b.0 { .Less } else if a.0 > b.0 { .Greater } else { .Equal } }
+        let sorted: Vec<str> = []
+        let fracs: Vec<f64> = []
+        for j in 0..order.len() {
+            sorted.push(order[j].1.clone())
+            fracs.push(order[j].0)
+        }
+        elem.stop_ids = sorted
+        elem.fracs = fracs
+    }
+    let outs: Vec<TrVehicleOut> = []
+    let seen: Map<str, bool> = Map.new()
+    for i in 0..trips.updates.len() {
+        let up = trips.updates[i]
+        if !up.from_subway { continue }
+        if up.stop_updates.len() == 0 { continue }
+        let rid = up.route_id.clone()
+        let dir = up.direction_id.clone()
+        let headsign = ""
+        let shape = up.shape_id.clone()
+        let t_opt = cache.trip_map.get_cloned(up.trip_id.clone())
+        if t_opt is .Some(t) {
+            if rid.is_empty() { rid = t.route_id.clone() }
+            if dir.is_empty() { dir = t.direction.clone() }
+            headsign = t.headsign.clone()
+            if shape.is_empty() { shape = t.shape_id.clone() }
+        }
+        if rid.is_empty() { continue }
+        let key = "${rid}|${dir}"
+        let ri_opt = tr_sub_find_route(routes, key.clone())
+        if ri_opt is .None { continue }
+        let ri = ri_opt ?? 0
+        // next stop = first stop_time_update with a resolvable stop
+        let next_idx: u64 = 0
+        let found = false
+        let next_time: u64 = 0
+        for j in 0..up.stop_updates.len() {
+            let sid = up.stop_updates[j].stop_id.clone()
+            if sid.is_empty() { continue }
+            if tr_stop_xy(cache, sid.clone()) is .Some(_) {
+                next_idx = j
+                found = true
+                next_time = tr_predicted_time(up.stop_updates[j])
+                break
+            }
+        }
+        if !found { continue }
+        let next_id = up.stop_updates[next_idx].stop_id.clone()
+        let xy_opt = tr_stop_xy(cache, next_id.clone())
+        if xy_opt is .None { continue }
+        let nxy = xy_opt ?? (0.0, 0.0)
+        let poly = routes[ri].poly.clone()
+        let sids = routes[ri].stop_ids.clone()
+        let fracs = routes[ri].fracs.clone()
+        let px = nxy.0
+        let py = nxy.1
+        let has_bearing = false
+        let bearing = 0.0
+        // station index of next stop
+        let si: Option<u64> = .None
+        for k in 0..sids.len() {
+            if sids[k] == next_id { si = .Some(k); break }
+        }
+        if si is .Some(k) && k > 0 && poly.len() >= 2 && next_time > 0 {
+            let prev_id = sids[k - 1].clone()
+            let pxy_opt = tr_stop_xy(cache, prev_id)
+            if pxy_opt is .Some(pxy) {
+                let t_prev = fracs[k - 1]
+                let t_next = fracs[k]
+                if t_next > t_prev + 1e-9 {
+                    let eta_min = if next_time > now_epoch { (next_time - now_epoch).to_f64() / 60.0 } else { 0.0 }
+                    let leg_min: f64 = 1.5
+                    let prog = if eta_min >= leg_min { 0.0 } else { 1.0 - eta_min / leg_min }
+                    let frac = t_prev + (t_next - t_prev) * prog
+                    let pt = tr_polyline_point(poly, frac)
+                    px = pt.x
+                    py = pt.y
+                    let f2 = if frac + 0.01 > 1.0 { 1.0 } else { frac + 0.01 }
+                    let f1 = if frac < 0.01 { 0.0 } else { frac - 0.01 }
+                    bearing = tr_bearing_between(tr_polyline_point(poly, f1), tr_polyline_point(poly, f2))
+                }
+            }
+        }
+        let vid = up.vehicle_id.clone()
+        if vid.is_empty() { vid = up.vehicle_label.clone() }
+        if vid.is_empty() { vid = "subway-${up.trip_id}" }
+        if seen.contains_str(vid) { continue }
+        seen.insert(vid.clone(), true)
+        let vehicle_label = if !up.vehicle_label.is_empty() { up.vehicle_label.clone() } else { vid.clone() }
+        let mode = tr_route_mode(cache, rid.clone(), "toronto")
+        let rlabel = tr_route_label(cache, rid.clone(), "toronto")
+        let rname = tr_route_name(cache, rid.clone())
+        let nname = tr_stop_name(cache, next_id.clone())
+        outs.push(TrVehicleOut {
+            id: vid.clone(),
+            vehicle: vehicle_label,
+            route_id: rid.clone(),
+            route_label: rlabel,
+            route_name: rname,
+            mode,
+            x: px,
+            y: py,
+            has_bearing,
+            bearing,
+            has_speed: false,
+            speed: 0.0,
+            trip_id: up.trip_id.clone(),
+            headsign,
+            direction: dir,
+            current_status: "IN_TRANSIT_TO",
+            stop_id: next_id.clone(),
+            has_next_stop: true,
+            next_stop_id: next_id.clone(),
+            next_stop_name: nname,
+            next_stop_x: nxy.0,
+            next_stop_y: nxy.1,
+            next_stop_eta: next_time,
+            estimated: true,
+            occupancy: "",
+        })
+    }
+    outs
+}
+
+fn tr_write_vehicle_json(mut w: std.json.Writer, v: TrVehicleOut) {
+    w.begin_object()
+    w.field_str("id", v.id.clone())
+    w.field_str("vehicle", v.vehicle.clone())
+    w.field_str("route_id", v.route_id.clone())
+    w.field_str("route_label", v.route_label.clone())
+    w.field_str("route_name", v.route_name.clone())
+    w.field_str("mode", v.mode.clone())
+    w.field_f64("x", round2(v.x))
+    w.field_f64("y", round2(v.y))
+    if v.has_bearing { w.field_f64("bearing", round2(v.bearing)) }
+    if v.has_speed { w.field_f64("speed_mps", round2(v.speed)) }
+    if !v.trip_id.is_empty() { w.field_str("trip_id", v.trip_id.clone()) }
+    if !v.headsign.is_empty() { w.field_str("headsign", v.headsign.clone()) }
+    if !v.direction.is_empty() { w.field_str("direction", v.direction.clone()) }
+    if !v.current_status.is_empty() { w.field_str("current_status", v.current_status.clone()) }
+    if !v.stop_id.is_empty() { w.field_str("stop_id", v.stop_id.clone()) }
+    if v.has_next_stop {
+        w.key("next_stop")
+        w.begin_object()
+        w.field_str("id", v.next_stop_id.clone())
+        w.field_str("name", v.next_stop_name.clone())
+        w.field_f64("x", round2(v.next_stop_x))
+        w.field_f64("y", round2(v.next_stop_y))
+        if v.next_stop_eta > 0 { w.field_u64("eta", v.next_stop_eta) }
+        w.end_object()
+    } else {
+        w.field_null("next_stop")
+    }
+    w.field_bool("estimated", v.estimated)
+    if !v.occupancy.is_empty() { w.field_str("occupancy", v.occupancy.clone()) }
+    w.end_object()
+}
+
+pub fn tr_build_vehicles_json(
+    city: str,
+    cache: TransitStaticCache,
+    vc: TransitVehicleCache,
+    trips: TransitTripCache,
+    now_epoch: u64,
+) -> str {
+    let tidx = tr_trip_index(trips)
+    let outs: Vec<TrVehicleOut> = []
+    for i in 0..vc.vehicles.len() {
+        let raw = vc.vehicles[i]
+        let out_opt = tr_vehicle_out_from_rt(city, cache, trips, tidx, raw, now_epoch)
+        if out_opt is .Some(o) { outs.push(o) }
+    }
+    if city == "toronto" {
+        let synth = tr_synthesize_subway(cache, trips, now_epoch)
+        for o in move synth { outs.push(o) }
+    }
+    let total = outs.len()
+    let counts: Map<str, u64> = Map.new()
+    let notices: Vec<str> = []
+    for i in 0..vc.notices.len() { notices.push(vc.notices[i].clone()) }
+    if !vc.error.is_empty() { notices.push(vc.error.clone()) }
+    let updated = if vc.header_epoch > 0 { tr_iso_from_epoch(vc.header_epoch) } else { vc.fetched_at.clone() }
+    let stale = vc.stale || !vc.loaded
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("city", city)
+    w.field_str("updated", updated)
+    w.field_str("fetched_at", vc.fetched_at.clone())
+    w.field_bool("stale", stale)
+    w.key("vehicles")
+    w.begin_array()
+    for v in move outs {
+        let mode = v.mode.clone()
+        tr_bump_mode(mut counts, mode)
+        tr_write_vehicle_json(mut w, v)
+    }
+    w.end_array()
+    w.key("counts")
+    w.begin_object()
+    w.field_u64("total", total)
+    w.key("by_mode")
+    w.begin_object()
+    let modelist: [str; 6] = ["bus", "streetcar", "subway", "rail", "ferry", "other"]
+    for i in 0..modelist.len() {
+        let m = modelist[i]
+        let c_opt = counts.get_cloned(m)
+        if c_opt is .Some(c) {
+            if c > 0 { w.field_u64(m, c) }
+        }
+    }
+    w.end_object()
+    w.end_object()
+    if notices.len() > 0 {
+        w.key("notices")
+        w.begin_array()
+        for n in notices { w.str(n) }
+        w.end_array()
+    }
+    w.end_object()
+    w.finish()
+}
+
+// ------------------------------------------------------------ alerts output
+
+fn tr_alert_plain_desc(al: RtAlert) -> str {
+    let en = tr_html_to_text(al.desc_en)
+    if !en.is_empty() { return en }
+    tr_html_to_text(al.desc_fr)
+}
+
+fn tr_alert_route_labels(al: RtAlert, cache: TransitStaticCache, city: str) -> Vec<str> {
+    let _ = city
+    let out: Vec<str> = []
+    for i in 0..al.route_ids.len() {
+        let rid = al.route_ids[i].clone()
+        let idxs = tr_route_indices_for_ref(cache, rid.clone())
+        if idxs.len() > 0 {
+            for k in 0..idxs.len() {
+                let lbl = cache.routes[idxs[k]].label.clone()
+                let mut_has = false
+                for m in 0..out.len() {
+                    if out[m] == lbl { mut_has = true }
+                }
+                if !lbl.is_empty() && !mut_has { out.push(lbl) }
+            }
+        } else if !rid.trim().is_empty() {
+            let has = false
+            for m in 0..out.len() {
+                if out[m] == rid { has = true }
+            }
+            if !has { out.push(rid) }
+        }
+    }
+    out
+}
+
+fn tr_marker_add(mut markers: Vec<(f64, f64)>, x: f64, y: f64) {
+    if markers.len() >= 24 { return }
+    for i in 0..markers.len() {
+        let dx = markers[i].0 - x
+        let dy = markers[i].1 - y
+        if dx * dx + dy * dy < 8000.0 * 8000.0 { return }
+    }
+    markers.push((x, y))
+}
+
+fn tr_alert_markers(al: RtAlert, cache: TransitStaticCache, city: str) -> Vec<(f64, f64)> {
+    let markers: Vec<(f64, f64)> = []
+    // stop markers first (up to 12), then representative route shape points
+    let stop_added: u64 = 0
+    for i in 0..al.stop_ids.len() {
+        if stop_added >= 12 { break }
+        let xy_opt = tr_stop_xy(cache, al.stop_ids[i].clone())
+        if xy_opt is .Some(xy) {
+            let before = markers.len()
+            tr_marker_add(mut markers, xy.0, xy.1)
+            if markers.len() > before { stop_added += 1 }
+        }
+    }
+    let marker_route_idxs: Vec<u64> = []
+    for i in 0..al.route_ids.len() {
+        let rid = al.route_ids[i].clone()
+        let idxs = tr_route_indices_for_ref(cache, rid)
+        for k in 0..idxs.len() {
+            if !tr_vec_has_u64(marker_route_idxs, idxs[k]) {
+                marker_route_idxs.push(idxs[k])
+            }
+        }
+    }
+    for m in 0..marker_route_idxs.len() {
+        let ridx = marker_route_idxs[m]
+        let r = cache.routes[ridx]
+        for j in 0..r.polylines.len() {
+            let poly = r.polylines[j]
+            if poly.len() >= 2 {
+                let mid = tr_polyline_point(poly, 0.5)
+                tr_marker_add(mut markers, mid.x, mid.y)
+            }
+        }
+    }
+    markers
+}
+
+fn tr_write_str_array(mut w: std.json.Writer, items: [str]) {
+    w.begin_array()
+    for i in 0..items.len() { w.str(items[i]) }
+    w.end_array()
+}
+
+fn tr_write_alert_common(
+    mut w: std.json.Writer,
+    al: RtAlert,
+    cache: TransitStaticCache,
+    city: str,
+    now_epoch: u64,
+) {
+    let effect = tr_alert_effect(al)
+    let desc_plain = tr_alert_plain_desc(al)
+    let title = tr_alert_title(al, effect, desc_plain.clone(), cache, city)
+    let summary = tr_truncate_utf8(desc_plain.clone(), 240)
+    let final_summary = if summary.is_empty() { tr_truncate_utf8(title.clone(), 240) } else { summary }
+    let active_now = tr_alert_active_now(al, now_epoch)
+    let bounds = tr_alert_active_bounds(al)
+    let labels = tr_alert_route_labels(al, cache, city)
+    let markers = tr_alert_markers(al, cache, city)
+    w.begin_object()
+    w.field_str("id", al.id.clone())
+    w.field_str("title", title)
+    w.field_str("summary", final_summary)
+    w.key("route_ids")
+    tr_write_str_array(mut w, al.route_ids)
+    w.key("route_labels")
+    tr_write_str_array(mut w, labels)
+    w.key("stop_ids")
+    tr_write_str_array(mut w, al.stop_ids)
+    w.field_str("effect", tr_effect_name(effect))
+    w.field_str("effect_label", tr_effect_label(effect))
+    if al.has_cause && al.cause > 0 {
+        w.field_str("cause", tr_cause_name(al.cause))
+    }
+    if al.has_severity && al.severity > 0 {
+        w.field_str("severity", tr_severity_name(al.severity))
+    }
+    if bounds.0 > 0 { w.field_str("active_from", tr_iso_from_epoch(bounds.0)) }
+    if bounds.1 > 0 { w.field_str("active_until", tr_iso_from_epoch(bounds.1)) }
+    w.field_bool("active_now", active_now)
+    w.key("markers")
+    w.begin_array()
+    for i in 0..markers.len() {
+        w.begin_array()
+        w.f64(round2(markers[i].0))
+        w.f64(round2(markers[i].1))
+        w.end_array()
+    }
+    w.end_array()
+    w.field_str("detail_url", "/api/transit/${city}/alerts/${al.id}")
+}
+
+fn tr_write_alert_detail_json(
+    mut w: std.json.Writer,
+    al: RtAlert,
+    cache: TransitStaticCache,
+    city: str,
+    now_epoch: u64,
+) {
+    tr_write_alert_common(mut w, al, cache, city, now_epoch)
+    w.field_str("description", tr_alert_plain_desc(al))
+    if !al.url.is_empty() { w.field_str("url", al.url.clone()) }
+    w.key("active_periods")
+    w.begin_array()
+    for i in 0..al.periods.len() {
+        let p = al.periods[i]
+        w.begin_object()
+        let siso = tr_iso_from_epoch(p.start)
+        let eiso = tr_iso_from_epoch(p.end)
+        if !siso.is_empty() { w.field_str("start", siso) } else { w.field_null("start") }
+        if !eiso.is_empty() { w.field_str("end", eiso) } else { w.field_null("end") }
+        w.end_object()
+    }
+    w.end_array()
+    w.key("informed")
+    w.begin_object()
+    w.key("routes")
+    tr_write_str_array(mut w, al.route_ids)
+    w.key("stops")
+    tr_write_str_array(mut w, al.stop_ids)
+    w.key("agencies")
+    tr_write_str_array(mut w, al.agency_ids)
+    w.key("trip_ids")
+    tr_write_str_array(mut w, al.trip_ids)
+    w.end_object()
+    // resolved affected stops
+    w.key("stops")
+    w.begin_array()
+    for i in 0..al.stop_ids.len() {
+        let sid = al.stop_ids[i].clone()
+        let idx_opt = cache.stop_index.get_cloned(sid)
+        if idx_opt is .Some(sidx) {
+            let s = cache.stops[sidx]
+            w.begin_object()
+            w.field_str("id", s.id.clone())
+            w.field_str("name", s.name.clone())
+            w.field_f64("x", round2(s.x))
+            w.field_f64("y", round2(s.y))
+            w.end_object()
+        }
+    }
+    w.end_array()
+    // resolved affected routes with simplified polylines (exact id then label fallback, deduped)
+    let detail_route_idxs: Vec<u64> = []
+    for i in 0..al.route_ids.len() {
+        let rid = al.route_ids[i].clone()
+        let idxs = tr_route_indices_for_ref(cache, rid)
+        for k in 0..idxs.len() {
+            if !tr_vec_has_u64(detail_route_idxs, idxs[k]) {
+                detail_route_idxs.push(idxs[k])
+            }
+        }
+    }
+    w.key("routes")
+    w.begin_array()
+    for m in 0..detail_route_idxs.len() {
+        let ridx = detail_route_idxs[m]
+        tr_write_route_json(mut w, cache.routes[ridx])
+    }
+    w.end_array()
+    w.end_object()
+}
+
+pub fn tr_build_alerts_json(
+    city: str,
+    def: TransitCityDef,
+    ac: TransitAlertCache,
+    cache: TransitStaticCache,
+    now_epoch: u64,
+) -> str {
+    let updated = if ac.header_epoch > 0 { tr_iso_from_epoch(ac.header_epoch) } else { ac.fetched_at.clone() }
+    let stale = if def.alerts_supported { ac.stale || !ac.loaded } else { false }
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("city", city)
+    w.field_str("updated", updated)
+    w.field_str("fetched_at", ac.fetched_at.clone())
+    w.field_bool("stale", stale)
+    w.field_bool("supported", def.alerts_supported)
+    w.key("alerts")
+    w.begin_array()
+    if def.alerts_supported {
+        for i in 0..ac.alerts.len() {
+            tr_write_alert_common(mut w, ac.alerts[i], cache, city, now_epoch)
+            w.end_object()
+        }
+    }
+    w.end_array()
+    w.field_u64("count", if def.alerts_supported { ac.alerts.len() } else { 0 })
+    let notices: Vec<str> = []
+    for i in 0..ac.notices.len() { notices.push(ac.notices[i].clone()) }
+    if !ac.error.is_empty() { notices.push(ac.error.clone()) }
+    if notices.len() > 0 {
+        w.key("notices")
+        tr_write_str_array(mut w, notices)
+    }
+    w.end_object()
+    w.finish()
+}
+
+priv fn tr_alert_index(ac: TransitAlertCache, id: str) -> Option<u64> {
+    for i in 0..ac.alerts.len() {
+        if ac.alerts[i].id == id { return .Some(i) }
+    }
+    .None
+}
+
+pub fn tr_build_alert_detail_json(
+    city: str,
+    ac: TransitAlertCache,
+    idx: u64,
+    cache: TransitStaticCache,
+    now_epoch: u64,
+) -> str {
+    let w = std.json.Writer.new()
+    if idx < ac.alerts.len() {
+        tr_write_alert_detail_json(mut w, ac.alerts[idx], cache, city, now_epoch)
+    } else {
+        w.null()
+    }
+    w.finish()
+}
+
+// ------------------------------------------------------------ arrivals
+
+pub struct TrArrivalOut {
+    pub route_id: str
+    pub route_label: str
+    pub route_name: str
+    pub mode: str
+    pub headsign: str
+    pub direction: str
+    pub trip_id: str
+    pub vehicle: str
+    pub time: u64
+    pub schedule_relationship: str
+}
+
+fn tr_sched_rel_name(code: u64) -> str {
+    if code == 1 { "SKIPPED" } else if code == 2 { "NO_DATA" } else if code == 3 { "UNSCHEDULED" }
+    else if code == 5 { "CANCELED" } else if code == 6 { "REPLACEMENT" } else if code == 7 { "DUPLICATED" }
+    else if code == 8 { "NEW" } else if code == 0 { "SCHEDULED" } else { "" }
+}
+
+priv fn tr_build_arrivals_json(
+    city: str,
+    stop_idx: u64,
+    cache: TransitStaticCache,
+    trips: TransitTripCache,
+    now_epoch: u64,
+) -> str {
+    let stop = cache.stops[stop_idx]
+    let entries: Vec<TrArrivalOut> = []
+    let seen_trips: Map<str, bool> = Map.new()
+    for i in 0..trips.updates.len() {
+        let up = trips.updates[i]
+        if up.stop_updates.len() == 0 { continue }
+        let up_trip_id = up.trip_id.clone()
+        let mut_rid = up.route_id.clone()
+        let mut_headsign = "".clone()
+        let mut_direction = up.direction_id.clone()
+        if !up_trip_id.is_empty() {
+            let t_opt = cache.trip_map.get_cloned(up_trip_id.clone())
+            if t_opt is .Some(t) {
+                if mut_rid.is_empty() { mut_rid = t.route_id.clone() }
+                mut_headsign = t.headsign.clone()
+                if mut_direction.is_empty() { mut_direction = t.direction.clone() }
+            }
+        }
+        for j in 0..up.stop_updates.len() {
+            let stu = up.stop_updates[j]
+            if stu.stop_id != stop.id { continue }
+            if stu.schedule_relationship == 1 { continue }
+            let t = tr_predicted_time(stu)
+            if !tr_arrival_time_in_window(t, now_epoch) { continue }
+            let key = if !up_trip_id.is_empty() { up_trip_id.clone() } else { "trip-${i}-${j}" }
+            if seen_trips.contains_str(key) { continue }
+            seen_trips.insert(key.clone(), true)
+            let mode = tr_route_mode(cache, mut_rid.clone(), city)
+            let rlabel = tr_route_label(cache, mut_rid.clone(), city)
+            let rname = tr_route_name(cache, mut_rid.clone())
+            let veh = if !up.vehicle_label.is_empty() { up.vehicle_label.clone() } else { up.vehicle_id.clone() }
+            entries.push(TrArrivalOut {
+                route_id: mut_rid.clone(),
+                route_label: rlabel,
+                route_name: rname,
+                mode,
+                headsign: mut_headsign.clone(),
+                direction: mut_direction.clone(),
+                trip_id: up_trip_id.clone(),
+                vehicle: veh,
+                time: t,
+                schedule_relationship: tr_sched_rel_name(stu.schedule_relationship),
+            })
+        }
+    }
+    entries.sort_by { a, b => if a.time != b.time {
+        if a.time < b.time { .Less } else { .Greater }
+    } else if a.route_label != b.route_label {
+        if a.route_label < b.route_label { .Less } else { .Greater }
+    } else if a.trip_id < b.trip_id { .Less } else if a.trip_id > b.trip_id { .Greater } else { .Equal } }
+    let cap = if entries.len() > 60 { 60 } else { entries.len() }
+    let updated = if trips.header_epoch > 0 { tr_iso_from_epoch(trips.header_epoch) } else { trips.fetched_at.clone() }
+    let stale = trips.stale || !trips.loaded
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("city", city)
+    w.key("stop")
+    w.begin_object()
+    w.field_str("id", stop.id.clone())
+    w.field_str("name", stop.name.clone())
+    w.field_f64("x", round2(stop.x))
+    w.field_f64("y", round2(stop.y))
+    w.end_object()
+    w.field_str("updated", updated)
+    w.field_str("fetched_at", trips.fetched_at.clone())
+    w.field_bool("stale", stale)
+    w.key("arrivals")
+    w.begin_array()
+    for i in 0..cap {
+        let a = entries[i]
+        w.begin_object()
+        w.field_str("route_id", a.route_id.clone())
+        w.field_str("route_label", a.route_label.clone())
+        w.field_str("route_name", a.route_name.clone())
+        w.field_str("mode", a.mode.clone())
+        if !a.headsign.is_empty() { w.field_str("headsign", a.headsign.clone()) }
+        if !a.direction.is_empty() { w.field_str("direction", a.direction.clone()) }
+        w.field_str("trip_id", a.trip_id.clone())
+        if !a.vehicle.is_empty() { w.field_str("vehicle", a.vehicle.clone()) }
+        w.field_u64("time", a.time)
+        w.field_str("iso", tr_iso_from_epoch(a.time))
+        let mins = tr_arrival_minutes(a.time, now_epoch)
+        w.field_u64("minutes", mins)
+        if !a.schedule_relationship.is_empty() && a.schedule_relationship != "SCHEDULED" {
+            w.field_str("schedule_relationship", a.schedule_relationship.clone())
+        }
+        w.field_bool("estimated", true)
+        w.end_object()
+    }
+    w.end_array()
+    w.field_u64("count", cap)
+    let notices: Vec<str> = []
+    for i in 0..trips.notices.len() { notices.push(trips.notices[i].clone()) }
+    if !trips.error.is_empty() { notices.push(trips.error.clone()) }
+    if notices.len() > 0 {
+        w.key("notices")
+        tr_write_str_array(mut w, notices)
+    }
+    w.end_object()
+    w.finish()
+}
+
+// ------------------------------------------------------------ cities / summary / status
+
+fn tr_city_bbox(def: TransitCityDef) -> (f64, f64, f64, f64) {
+    let lcc = Lcc.new()
+    let sw = project(lcc, def.lon_min, def.lat_min)
+    let ne = project(lcc, def.lon_max, def.lat_max)
+    (sw.x, sw.y, ne.x, ne.y)
+}
+
+fn tr_write_city_common(mut w: std.json.Writer, def: TransitCityDef) {
+    let lcc = Lcc.new()
+    let sw = project(lcc, def.lon_min, def.lat_min)
+    let ne = project(lcc, def.lon_max, def.lat_max)
+    let cx = (sw.x + ne.x) / 2.0
+    let cy = (sw.y + ne.y) / 2.0
+    w.field_str("id", def.id.clone())
+    w.field_str("name", def.name.clone())
+    w.field_str("agency", def.agency.clone())
+    w.field_str("province", def.province.clone())
+    w.key("center")
+    w.begin_array()
+    w.f64(round2(cx))
+    w.f64(round2(cy))
+    w.end_array()
+    w.key("bbox")
+    w.begin_array()
+    w.f64(round2(sw.x))
+    w.f64(round2(sw.y))
+    w.f64(round2(ne.x))
+    w.f64(round2(ne.y))
+    w.end_array()
+    w.field_f64("metro_m", def.metro_m)
+    w.field_f64("street_m", def.street_m)
+    w.key("modes")
+    tr_write_str_array(mut w, def.modes)
+    w.key("feeds")
+    w.begin_object()
+    w.field_bool("vehicles", true)
+    w.field_bool("predictions", true)
+    w.field_bool("alerts", def.alerts_supported)
+    w.end_object()
+    w.field_str("timezone", def.timezone.clone())
+    w.field_str("attribution", def.attribution.clone())
+    w.key("source_urls")
+    tr_write_str_array(mut w, def.source_urls)
+    w.field_str("license_url", def.license_url.clone())
+    if !def.note.is_empty() { w.field_str("note", def.note.clone()) }
+}
+
+fn tr_write_route_json(mut w: std.json.Writer, r: TransitRoute) {
+    w.begin_object()
+    w.field_str("id", r.id.clone())
+    w.field_str("label", r.label.clone())
+    w.field_str("name", r.name.clone())
+    w.field_str("colour", r.colour.clone())
+    w.field_str("text_colour", r.text_colour.clone())
+    w.field_str("mode", r.mode.clone())
+    w.field_u64("route_type", r.route_type)
+    w.key("polylines")
+    w.begin_array()
+    for j in 0..r.polylines.len() {
+        tr_write_polyline_json(mut w, r.polylines[j])
+    }
+    w.end_array()
+    w.end_object()
+}
+
+pub fn tr_build_route_json(city: str, cache: TransitStaticCache, ridx: u64) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("city", city)
+    w.field_str("updated", cache.fetched_at.clone())
+    w.key("route")
+    if ridx < cache.routes.len() {
+        tr_write_route_json(mut w, cache.routes[ridx])
+    } else {
+        w.null()
+    }
+    w.end_object()
+    w.finish()
+}
+
+pub fn tr_build_cities_json(state: TransitState) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.key("cities")
+    w.begin_array()
+    for i in 0..state.cities.len() {
+        let id = state.cities[i].id.clone()
+        let def_opt = transit_city_def(state, id)
+        if def_opt is .Some(def) {
+            w.begin_object()
+            tr_write_city_common(mut w, def)
+            w.end_object()
+        }
+    }
+    w.end_array()
+    w.field_u64("count", state.cities.len())
+    w.end_object()
+    w.finish()
+}
+
+pub fn tr_build_summary_json(def: TransitCityDef, cc: TransitCityState, now_epoch: u64) -> str {
+    let sc = cc.static_cache
+    let ready = sc.loaded
+    let static_stale = ready && sc.fetched_at_epoch > 0 && now_epoch > sc.fetched_at_epoch + TRANSIT_STATIC_TTL
+    let live_last: u64 = 0
+    if cc.vehicles.loaded && cc.vehicles.fetched_at_epoch > live_last { live_last = cc.vehicles.fetched_at_epoch }
+    if cc.trips.loaded && cc.trips.fetched_at_epoch > live_last { live_last = cc.trips.fetched_at_epoch }
+    if cc.alerts.loaded && cc.alerts.fetched_at_epoch > live_last { live_last = cc.alerts.fetched_at_epoch }
+    let live_ok = cc.vehicles.error.is_empty() && cc.trips.error.is_empty() && (cc.alerts.error.is_empty() || !def.alerts_supported)
+    let w = std.json.Writer.new()
+    w.begin_object()
+    tr_write_city_common(mut w, def.clone())
+    w.field_str("city", def.id.clone())
+    w.key("static")
+    w.begin_object()
+    w.field_bool("ready", ready)
+    w.field_u64("stops_count", sc.stops.len())
+    w.field_u64("routes_count", sc.routes.len())
+    if ready { w.field_str("fetched_at", sc.fetched_at.clone()) } else { w.field_null("fetched_at") }
+    w.field_bool("stale", static_stale)
+    w.field_u64("ttl_s", TRANSIT_STATIC_TTL)
+    w.key("source_urls")
+    tr_write_str_array(mut w, def.static_urls)
+    if !cc.static_error.is_empty() { w.field_str("error", cc.static_error.clone()) }
+    w.end_object()
+    w.key("live")
+    w.begin_object()
+    w.field_bool("configured", true)
+    if live_last > 0 { w.field_str("last_updated", tr_iso_from_epoch(live_last)) } else { w.field_null("last_updated") }
+    w.field_bool("ok", live_ok)
+    if !cc.vehicles.error.is_empty() { w.field_str("note", cc.vehicles.error.clone()) }
+    w.end_object()
+    w.end_object()
+    w.finish()
+}
+
+fn tr_join_strs(items: Vec<str>, sep: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(items.len() * 16)
+    for i in 0..items.len() {
+        if i > 0 { out.push_str(sep) }
+        out.push_str(items[i])
+    }
+    out.to_str() ?? ""
+}
+
+pub fn tr_status_provider(state: TransitState) -> str {
+    let items: Vec<str> = []
+    for i in 0..state.cities.len() {
+        let id = state.cities[i].id.clone()
+        if transit_city_def(state, id) is .Some(def) {
+            items.push(def.provider_short.clone())
+        }
+    }
+    tr_join_strs(items, " · ")
+}
+
+pub fn tr_status_detail(state: TransitState) -> str {
+    let names: Vec<str> = []
+    for i in 0..state.cities.len() {
+        let id = state.cities[i].id.clone()
+        if transit_city_def(state, id) is .Some(def) {
+            names.push(def.name.clone())
+        }
+    }
+    let n = names.len()
+    let label = if n == 1 { "live city" } else { "live cities" }
+    "${n} ${label} · ${tr_join_strs(names, ", ")}"
+}
+
+// ------------------------------------------------------------ API handlers
+
+pub fn tr_handle_cities(state: TransitState) -> Response {
+    Response.json_text(200, tr_build_cities_json(state))
+}
+
+pub fn tr_handle_city(
+    mut state: TransitState,
+    city: str,
+    action: str,
+    item: str,
+    force: bool,
+    now_epoch: u64,
+    accept: str,
+) -> Response needs { std.sys.Fs } {
+    tr_handle_city_ready(mut state, city, action, item, force, now_epoch, accept)
+}

@@ -1,0 +1,1148 @@
+namespace backend
+
+/// Shape of a `/api/*` request path, independent of query and method.
+/// Election routes carry the election id (`"2025"` or `"2021"`); the legacy
+/// `/api/election/...` aliases resolve to `"2025"`.
+pub enum ApiRoute {
+    Status
+    ElectionMeta { eid: str }
+    Riding { eid: str, ed: str }
+    RidingsFill { eid: str }
+    RidingsBorders { eid: str }
+    Poll { eid: str, ed: str }
+    PollFill { eid: str, ed: str }
+    PollBorders { eid: str, ed: str }
+    UnknownElection
+    LandFill
+    LandFillSolid
+    Coastline
+    LakeShores
+    ProvinceBorders
+    Rivers
+    Roads
+    RoadLabels
+    CityWaterManifest
+    CityWaterCity { city: str }
+    CityWaterBuffer { city: str, buffer: str }
+    WeatherAlerts
+    WeatherAlert { id: str }
+    WeatherFill
+    WeatherBorders
+    Temperature
+    TemperatureStations
+    TemperatureFill
+    TemperatureFillLow
+    TransitCities
+    TransitSummary { city: str }
+    TransitVehicles { city: str }
+    TransitAlerts { city: str }
+    TransitAlert { city: str, id: str }
+    TransitStops { city: str }
+    TransitRoutes { city: str }
+    TransitRoute { city: str, route_id: str }
+    TransitArrivals { city: str, stop_id: str }
+    Pick
+    Unknown
+}
+
+/// Elections the backend serves data for.
+pub fn election_known(eid: str) -> bool {
+    eid == "2025" || eid == "2021"
+}
+
+fn city_water_slug_ok(s: str) -> bool {
+    if s.is_empty() || s.len() > 32 {
+        return false
+    }
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        let ok = (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-' || c == '_'
+        if !ok {
+            return false
+        }
+    }
+    true
+}
+
+fn all_digits(s: str) -> bool {
+    if s.is_empty() || s.len() > 9 {
+        return false
+    }
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if c < '0' || c > '9' {
+            return false
+        }
+    }
+    true
+}
+
+/// Match an API path (without query string) to its route.
+pub fn match_api(path: str) -> ApiRoute {
+    if path == "/api/status" {
+        return .Status
+    }
+    if path == "/api/base/geometry/land/fill" {
+        return .LandFill
+    }
+    if path == "/api/base/geometry/land/fill-solid" {
+        return .LandFillSolid
+    }
+    if path == "/api/base/geometry/coastline" {
+        return .Coastline
+    }
+    if path == "/api/base/geometry/lake-shores" {
+        return .LakeShores
+    }
+    if path == "/api/base/geometry/provinces/borders" {
+        return .ProvinceBorders
+    }
+    if path == "/api/base/geometry/rivers" {
+        return .Rivers
+    }
+    if path == "/api/base/geometry/roads" {
+        return .Roads
+    }
+    if path == "/api/base/road-labels" {
+        return .RoadLabels
+    }
+    // Legacy 2025 aliases.
+    if path == "/api/election/meta" {
+        return .ElectionMeta { eid: "2025" }
+    }
+    if path == "/api/election/geometry/ridings/fill" {
+        return .RidingsFill { eid: "2025" }
+    }
+    if path == "/api/election/geometry/ridings/borders" {
+        return .RidingsBorders { eid: "2025" }
+    }
+    let legacy_ridings = "/api/election/ridings/"
+    if path.starts_with(legacy_ridings) {
+        let ed = path[legacy_ridings.len()..].clone()
+        if all_digits(ed) {
+            return .Riding { eid: "2025", ed }
+        }
+        return .Unknown
+    }
+    let legacy_polls = "/api/election/polls/"
+    if path.starts_with(legacy_polls) {
+        let rest = path[legacy_polls.len()..].clone()
+        let parts = rest.split("/")
+        if parts.len() == 1 && all_digits(parts[0]) {
+            return .Poll { eid: "2025", ed: parts[0].clone() }
+        }
+        if parts.len() == 2 && all_digits(parts[0]) {
+            let ed = parts[0].clone()
+            if parts[1] == "fill" {
+                return .PollFill { eid: "2025", ed }
+            }
+            if parts[1] == "borders" {
+                return .PollBorders { eid: "2025", ed }
+            }
+        }
+        return .Unknown
+    }
+    // Generic multi-election routes: /api/elections/<eid>/...
+    let prefix = "/api/elections/"
+    if path.starts_with(prefix) {
+        let rest = path[prefix.len()..].clone()
+        let parts = rest.split("/")
+        if parts.len() == 0 || parts[0].is_empty() {
+            return .Unknown
+        }
+        let eid = parts[0].clone()
+        if !election_known(eid) {
+            return .UnknownElection
+        }
+        if parts.len() == 2 && parts[1] == "meta" {
+            return .ElectionMeta { eid }
+        }
+        if parts.len() == 4 && parts[1] == "geometry" && parts[2] == "ridings" {
+            if parts[3] == "fill" {
+                return .RidingsFill { eid }
+            }
+            if parts[3] == "borders" {
+                return .RidingsBorders { eid }
+            }
+            return .Unknown
+        }
+        if parts.len() == 3 && parts[1] == "ridings" && all_digits(parts[2]) {
+            let ed = parts[2].clone()
+            return .Riding { eid, ed }
+        }
+        if parts.len() >= 3 && parts[1] == "polls" && all_digits(parts[2]) {
+            let ed = parts[2].clone()
+            if parts.len() == 3 {
+                return .Poll { eid, ed }
+            }
+            if parts.len() == 4 && parts[3] == "fill" {
+                return .PollFill { eid, ed }
+            }
+            if parts.len() == 4 && parts[3] == "borders" {
+                return .PollBorders { eid, ed }
+            }
+        }
+        return .Unknown
+    }
+    if path == "/api/base/city-water" {
+        return .CityWaterManifest
+    }
+    let cw_prefix = "/api/base/city-water/"
+    if path.starts_with(cw_prefix) {
+        let rest = path[cw_prefix.len()..].clone()
+        let parts = rest.split("/")
+        if parts.len() == 1 && city_water_slug_ok(parts[0]) {
+            return .CityWaterCity { city: parts[0].clone() }
+        }
+        if parts.len() == 2 && city_water_slug_ok(parts[0]) {
+            let b = parts[1]
+            if b == "fill" || b == "land" || b == "shore" || b == "rivers" {
+                return .CityWaterBuffer { city: parts[0].clone(), buffer: b.clone() }
+            }
+        }
+        return .Unknown
+    }
+    if path == "/api/weather/alerts" {
+        return .WeatherAlerts
+    }
+    let alert_prefix = "/api/weather/alerts/"
+    if path.starts_with(alert_prefix) {
+        let rest = path[alert_prefix.len()..].clone()
+        let parts = rest.split("/")
+        if parts.len() == 1 && !parts[0].is_empty() {
+            return .WeatherAlert { id: parts[0].clone() }
+        }
+        return .Unknown
+    }
+    if path == "/api/weather/geometry/fill" {
+        return .WeatherFill
+    }
+    if path == "/api/weather/geometry/borders" {
+        return .WeatherBorders
+    }
+    if path == "/api/temperature" {
+        return .Temperature
+    }
+    if path == "/api/temperature/stations" {
+        return .TemperatureStations
+    }
+    if path == "/api/temperature/geometry/fill" {
+        return .TemperatureFill
+    }
+    if path == "/api/temperature/geometry/fill-low" {
+        return .TemperatureFillLow
+    }
+    if path == "/api/transit/cities" {
+        return .TransitCities
+    }
+    let transit_prefix = "/api/transit/"
+    if path.starts_with(transit_prefix) {
+        let rest = path[transit_prefix.len()..].clone()
+        let parts = rest.split("/")
+        if parts.len() >= 2 {
+            let city = parts[0].clone()
+            if !city.is_empty() {
+                if parts.len() == 2 {
+                    if parts[1] == "summary" { return .TransitSummary { city } }
+                    if parts[1] == "vehicles" { return .TransitVehicles { city } }
+                    if parts[1] == "alerts" { return .TransitAlerts { city } }
+                    if parts[1] == "stops" { return .TransitStops { city } }
+                    if parts[1] == "routes" { return .TransitRoutes { city } }
+                }
+                if parts.len() == 3 && parts[1] == "alerts" && !parts[2].is_empty() {
+                    return .TransitAlert { city, id: parts[2].clone() }
+                }
+                if parts.len() == 3 && parts[1] == "routes" && !parts[2].is_empty() {
+                    return .TransitRoute { city, route_id: parts[2].clone() }
+                }
+                if parts.len() == 4 && parts[1] == "stops" && !parts[2].is_empty() && parts[3] == "arrivals" {
+                    return .TransitArrivals { city, stop_id: parts[2].clone() }
+                }
+            }
+        }
+        return .Unknown
+    }
+    if path == "/api/pick" {
+        return .Pick
+    }
+    .Unknown
+}
+
+// ------------------------------------------------------------ server state
+
+pub struct Server {
+    pub pick_2025: PickIndex,
+    pub pick_2021: PickIndex,
+    pub weather: WeatherCache,
+    pub temperature: TemperatureCache,
+    pub transit: TransitState,
+    pub dist: str
+}
+
+fn load_pick_index(eid: str) -> PickIndex needs { std.sys.Fs } {
+    let path = "data/derived/elections/${eid}/ridings_pick.bin"
+    let pick_bytes: Option<Vec<u8>> = try {
+        .Some(std.sys.Fs.read(path)?)
+    } catch {
+        std.sys.IoError { .. } => .None
+    }
+    if pick_bytes is .Some(bytes) {
+        PickIndex.parse(bytes) ?? PickIndex.empty()
+    } else {
+        PickIndex.empty()
+    }
+}
+
+/// Load both elections' pick polygons and the weather cache from disk. Missing
+/// files degrade gracefully (no riding picking / weather unavailable/refreshed).
+pub fn Server.load(dist: str) -> Server needs { std.sys.Fs } {
+    let pick_2025 = load_pick_index("2025")
+    let pick_2021 = load_pick_index("2021")
+    let weather = load_cache_from_disk()
+    let temperature = TemperatureCache.empty()
+    let transit = transit_state_with_keys("", "", "")
+    Server { pick_2025, pick_2021, weather, temperature, transit, dist: dist.clone() }
+}
+
+// ------------------------------------------------------------ JSON helpers
+
+fn current_epoch() -> u64 needs { std.sys.Clock } {
+    let ns = std.sys.Clock.wall().ns
+    if ns <= 0 { 0 } else { (ns / 1_000_000_000).to_u64() }
+}
+
+fn weather_is_stale(cache: WeatherCache, now_epoch: u64) -> bool {
+    if !cache.loaded {
+        return true
+    }
+    if now_epoch > cache.fetched_at_epoch {
+        now_epoch - cache.fetched_at_epoch > WEATHER_TTL_SECONDS
+    } else {
+        false
+    }
+}
+
+fn should_attempt_refresh(cache: WeatherCache, now_epoch: u64) -> bool {
+    if cache.last_attempt_epoch == 0 {
+        return true
+    }
+    if now_epoch >= cache.last_attempt_epoch {
+        now_epoch - cache.last_attempt_epoch >= WEATHER_RETRY_SECONDS
+    } else {
+        true
+    }
+}
+
+// ------------------------------------------------------------ worker-ready metadata
+
+pub struct WeatherReadyPtr {
+    pub exists: bool
+    pub generation: u64
+    pub dir: str
+    pub ready: bool
+    pub total: u64
+    pub fetched_at: str
+    pub fetched_at_epoch: u64
+    pub last_attempt_epoch: u64
+    pub last_error: str
+    pub last_failure_epoch: u64
+    pub stale: bool
+}
+
+pub fn WeatherReadyPtr.none() -> WeatherReadyPtr {
+    WeatherReadyPtr {
+        exists: false, generation: 0, dir: "", ready: false, total: 0,
+        fetched_at: "", fetched_at_epoch: 0, last_attempt_epoch: 0,
+        last_error: "", last_failure_epoch: 0, stale: false,
+    }
+}
+
+pub struct TempReadyPtr {
+    pub exists: bool
+    pub generation: u64
+    pub dir: str
+    pub ready: bool
+    pub fetched_at: str
+    pub fetched_at_epoch: u64
+    pub count: u64
+    pub mean: f64
+    pub last_attempt_epoch: u64
+    pub last_error: str
+    pub last_failure_epoch: u64
+    pub stale: bool
+}
+
+pub fn TempReadyPtr.none() -> TempReadyPtr {
+    TempReadyPtr {
+        exists: false, generation: 0, dir: "", ready: false, fetched_at: "",
+        fetched_at_epoch: 0, count: 0, mean: 0.0, last_attempt_epoch: 0,
+        last_error: "", last_failure_epoch: 0, stale: false,
+    }
+}
+
+fn ready_base(root: str, dir: str) -> str {
+    if dir.is_empty() { root.clone() } else { "${root}/${dir}" }
+}
+
+pub fn parse_weather_ready_ptr_bytes(bytes: [u8]) -> WeatherReadyPtr {
+    let parsed: Option<WeatherReadyPtr> = try {
+        let root = std.json.Cursor.new(bytes)
+        let gen = root.opt_u64("generation")? ?? 0
+        let dir = root.opt_str("dir")? ?? ""
+        let r_opt = root.opt_bool("ready")?
+        let ready = if r_opt is .Some(v) { v } else { false }
+        let t = root.opt_u64("total")? ?? 0
+        let f = root.opt_str("fetched_at")? ?? ""
+        let fe = root.opt_u64("fetched_at_epoch")? ?? 0
+        let la = root.opt_u64("last_attempt_epoch")? ?? 0
+        let le = root.opt_str("last_error")? ?? ""
+        let lf = root.opt_u64("last_failure_epoch")? ?? 0
+        let s_opt = root.opt_bool("stale")?
+        let stale = if s_opt is .Some(v) { v } else { false }
+        .Some(WeatherReadyPtr {
+            exists: true, generation: gen, dir, ready, total: t,
+            fetched_at: f, fetched_at_epoch: fe, last_attempt_epoch: la,
+            last_error: le, last_failure_epoch: lf, stale,
+        })
+    } catch {
+        std.json.Bad { .. } => .None
+    }
+    if parsed is .Some(p) { p } else { WeatherReadyPtr.none() }
+}
+
+fn read_weather_ready_ptr() -> WeatherReadyPtr needs { std.sys.Fs } {
+    let b_opt = read_file_opt("data/ready/weather/current.json")
+    if b_opt is .None { return WeatherReadyPtr.none() }
+    parse_weather_ready_ptr_bytes(b_opt ?? [])
+}
+
+pub fn parse_temp_ready_ptr_bytes(bytes: [u8]) -> TempReadyPtr {
+    let parsed: Option<TempReadyPtr> = try {
+        let root = std.json.Cursor.new(bytes)
+        let gen = root.opt_u64("generation")? ?? 0
+        let dir = root.opt_str("dir")? ?? ""
+        let r_opt = root.opt_bool("ready")?
+        let ready = if r_opt is .Some(v) { v } else { false }
+        let f = root.opt_str("fetched_at")? ?? ""
+        let fe = root.opt_u64("fetched_at_epoch")? ?? 0
+        let c = root.opt_u64("count")? ?? 0
+        let m = root.opt_f64("mean")? ?? 0.0
+        let la = root.opt_u64("last_attempt_epoch")? ?? 0
+        let le = root.opt_str("last_error")? ?? ""
+        let lf = root.opt_u64("last_failure_epoch")? ?? 0
+        let s_opt = root.opt_bool("stale")?
+        let stale = if s_opt is .Some(v) { v } else { false }
+        .Some(TempReadyPtr {
+            exists: true, generation: gen, dir, ready, fetched_at: f,
+            fetched_at_epoch: fe, count: c, mean: m, last_attempt_epoch: la,
+            last_error: le, last_failure_epoch: lf, stale,
+        })
+    } catch {
+        std.json.Bad { .. } => .None
+    }
+    if parsed is .Some(p) { p } else { TempReadyPtr.none() }
+}
+
+fn read_temp_ready_ptr() -> TempReadyPtr needs { std.sys.Fs } {
+    let b_opt = read_file_opt("data/ready/temperature/current.json")
+    if b_opt is .None { return TempReadyPtr.none() }
+    parse_temp_ready_ptr_bytes(b_opt ?? [])
+}
+
+fn with_gen_value(move resp: Response, gen: u64) -> Response {
+    if gen > 0 { resp.with_extra_header("X-Data-Generation", "${gen}") } else { resp }
+}
+
+pub struct WorkerRoleHealth {
+    pub running: bool
+    pub pid: u64
+    pub last_error: str
+    pub last_failure_epoch: u64
+    pub stale: bool
+}
+
+fn worker_role_state(role: str, now_epoch: u64) -> WorkerRoleHealth needs { std.sys.Fs } {
+    let b_opt = read_file_opt("data/transit/tmp/heartbeat-${role}.json")
+    if b_opt is .None { return WorkerRoleHealth { running: false, pid: 0, last_error: "", last_failure_epoch: 0, stale: false } }
+    let parsed: Option<WorkerRoleHealth> = try {
+        let root = std.json.Cursor.new(b_opt ?? [])
+        let p = root.opt_u64("pid")? ?? 0
+        let ts = root.opt_u64("ts")? ?? 0
+        let err = root.opt_str("last_error")? ?? ""
+        let lf = root.opt_u64("last_failure_epoch")? ?? 0
+        let s_opt = root.opt_bool("stale")?
+        let stale = if s_opt is .Some(v) { v } else { false }
+        let alive_proc = path_exists("/proc/${p}")
+        let fresh = ts > 0 && now_epoch <= ts + 30
+        .Some(WorkerRoleHealth { running: alive_proc && fresh, pid: p, last_error: err, last_failure_epoch: lf, stale })
+    } catch {
+        std.json.Bad { .. } => .None
+    }
+    if parsed is .Some(h) { h } else { WorkerRoleHealth { running: false, pid: 0, last_error: "", last_failure_epoch: 0, stale: false } }
+}
+
+// ------------------------------------------------------------ /api/status
+
+priv fn path_exists(path: str) -> bool needs { std.sys.Fs } {
+    try {
+        std.sys.Fs.exists(path)?
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+}
+
+fn handle_status(srv: Server) -> Response needs { std.sys.Clock, std.sys.Fs } {
+    let now = std.time.format_rfc3339(std.sys.Clock.wall())
+    let election_2025_ready = path_exists("data/derived/elections/2025/meta.json")
+    let election_2021_ready = path_exists("data/derived/elections/2021/meta.json")
+    let base_ready = path_exists("data/derived/land_fill.bin")
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_bool("ok", true)
+    w.field_str("name", "situation-monitor-canada")
+    w.field_str("time", now)
+    w.key("sources")
+    w.begin_array()
+    w.begin_object()
+    w.field_str("id", "election-2025")
+    w.field_str("kind", "election")
+    w.field_str("eid", "2025")
+    w.field_bool("map", true)
+    w.field_str("label", "2025 GENERAL ELECTION")
+    w.field_str("group", "POLITICAL")
+    w.field_str("name", "2025 Canadian federal election")
+    w.field_str("provider", "Elections Canada")
+    w.field_str("url", "https://www.elections.ca/")
+    w.field_bool("ready", election_2025_ready)
+    w.field_str("updated", "2025-04-28")
+    w.field_str("detail", "343 ridings · official voting results")
+    w.end_object()
+    w.begin_object()
+    w.field_str("id", "election-2021")
+    w.field_str("kind", "election")
+    w.field_str("eid", "2021")
+    w.field_bool("map", true)
+    w.field_str("label", "2021 GENERAL ELECTION")
+    w.field_str("group", "POLITICAL")
+    w.field_str("name", "2021 Canadian federal election")
+    w.field_str("provider", "Elections Canada")
+    w.field_str("url", "https://www.elections.ca/")
+    w.field_bool("ready", election_2021_ready)
+    w.field_str("updated", "2021-09-20")
+    w.field_str("detail", "338 ridings · official voting results")
+    w.end_object()
+    w.begin_object()
+    w.field_str("id", "weather-alerts")
+    w.field_str("kind", "weather")
+    w.field_bool("map", true)
+    w.field_str("label", "WEATHER WARNINGS")
+    w.field_str("group", "WEATHER")
+    w.field_str("name", "Weather alerts")
+    w.field_str("provider", "Environment and Climate Change Canada")
+    w.field_str("url", "https://weather.gc.ca/")
+    let wm = read_weather_ready_ptr()
+    let w_ready = wm.exists && wm.ready
+    w.field_bool("ready", w_ready)
+    if w_ready {
+        w.field_str("updated", wm.fetched_at.clone())
+        let detail = if wm.stale { "${wm.total} active alerts · stale (refresh failed)" } else { "${wm.total} active alerts" }
+        w.field_str("detail", detail)
+    } else {
+        w.field_null("updated")
+        w.field_str("detail", "no cache")
+    }
+    w.field_bool("stale", w_ready && wm.stale)
+    w.field_str("error", wm.last_error.clone())
+    w.field_u64("last_failure_epoch", wm.last_failure_epoch)
+    w.end_object()
+    w.begin_object()
+    w.field_str("id", "temperature")
+    w.field_str("kind", "temperature")
+    w.field_bool("map", true)
+    w.field_str("label", "TEMPERATURE")
+    w.field_str("group", "WEATHER")
+    w.field_str("name", "Current temperatures")
+    w.field_str("provider", "Environment and Climate Change Canada")
+    w.field_str("url", "https://weather.gc.ca/")
+    let tm = read_temp_ready_ptr()
+    let t_ready = tm.exists && tm.ready
+    w.field_bool("ready", t_ready)
+    if t_ready {
+        w.field_str("updated", tm.fetched_at.clone())
+        let detail = if tm.stale { "${tm.count} stations · mean ${fmt_1dp(tm.mean)} °C · stale (refresh failed)" } else { "${tm.count} stations · mean ${fmt_1dp(tm.mean)} °C" }
+        w.field_str("detail", detail)
+    } else {
+        w.field_null("updated")
+        w.field_str("detail", "no cache")
+    }
+    w.field_bool("stale", t_ready && tm.stale)
+    w.field_str("error", tm.last_error.clone())
+    w.field_u64("last_failure_epoch", tm.last_failure_epoch)
+    w.end_object()
+    w.begin_object()
+    w.field_str("id", "transit")
+    w.field_str("kind", "transit")
+    w.field_str("eid", "transit")
+    w.field_bool("map", true)
+    w.field_str("label", "LIVE TRANSIT")
+    w.field_str("group", "TRANSIT")
+    w.field_str("name", "Live Transit")
+    w.field_str("provider", tr_status_provider(srv.transit))
+    w.field_str("url", "https://www.ttc.ca/")
+    w.field_bool("ready", true)
+    w.field_str("updated", now.clone())
+    w.field_str("detail", tr_status_detail(srv.transit))
+    w.end_object()
+    w.begin_object()
+    w.field_str("id", "base-map")
+    w.field_str("kind", "basemap")
+    w.field_bool("map", false)
+    w.field_str("label", "CANADA BASE MAP")
+    w.field_str("name", "Canada base map")
+    w.field_str("provider", "Natural Earth")
+    w.field_str("url", "https://www.naturalearthdata.com/")
+    w.field_bool("ready", base_ready)
+    w.field_null("updated")
+    w.field_str("detail", "Natural Earth land/lakes · NRCan rivers · StatCan NRN roads · provincial borders · OSM city hydrography")
+    w.end_object()
+    w.end_array()
+    let now_epoch = current_epoch()
+    let tw = worker_role_state("transit", now_epoch)
+    let rw = worker_role_state("refresh", now_epoch)
+    w.key("worker")
+    w.begin_object()
+    w.field_bool("running", tw.running && rw.running)
+    w.key("roles")
+    w.begin_object()
+    w.key("transit")
+    w.begin_object()
+    w.field_bool("running", tw.running)
+    if tw.running { w.field_u64("pid", tw.pid) } else { w.field_null("pid") }
+    w.field_str("last_error", tw.last_error.clone())
+    w.field_u64("last_failure_epoch", tw.last_failure_epoch)
+    w.field_bool("stale", tw.running && tw.stale)
+    w.end_object()
+    w.key("refresh")
+    w.begin_object()
+    w.field_bool("running", rw.running)
+    if rw.running { w.field_u64("pid", rw.pid) } else { w.field_null("pid") }
+    w.field_str("last_error", rw.last_error.clone())
+    w.field_u64("last_failure_epoch", rw.last_failure_epoch)
+    w.field_bool("stale", rw.running && rw.stale)
+    w.end_object()
+    w.end_object()
+    w.end_object()
+    w.end_object()
+    Response.json_text(200, w.finish())
+}
+
+// ------------------------------------------------------------ election files
+
+pub fn read_file_opt(path: str) -> Option<Vec<u8>> needs { std.sys.Fs } {
+    try {
+        .Some(std.sys.Fs.read(path)?)
+    } catch {
+        std.sys.IoError { .. } => .None
+    }
+}
+
+/// Serve a file from disk with precompressed-sibling negotiation.
+/// `want`: 2 = br (`.br`), 1 = gzip (`.gz`), 0 = identity/raw. Falls back to
+/// the raw file when the sibling is missing. Returns `.None` when nothing
+/// exists at `path`.
+/// Whether `raw_path` exists and `sib_path` exists, is non-empty and at least
+/// as new as the raw file (guards against stale precompressed siblings).
+pub fn sibling_fresh(raw_path: str, sib_path: str) -> bool needs { std.sys.Fs } {
+    let raw_opt: Option<std.sys.Stat> = try {
+        .Some(std.sys.Fs.stat(raw_path)?)
+    } catch {
+        std.sys.IoError { .. } => .None
+    }
+    let sib_opt: Option<std.sys.Stat> = try {
+        .Some(std.sys.Fs.stat(sib_path)?)
+    } catch {
+        std.sys.IoError { .. } => .None
+    }
+    if raw_opt is .Some(rs) && sib_opt is .Some(ss) {
+        ss.kind == std.sys.FileKind.File && ss.len > 0 && ss.modified.ns >= rs.modified.ns
+    } else {
+        false
+    }
+}
+
+fn serve_fresh_sibling(raw_path: str, content_type: str, want: u8, cache: str, api: bool) -> Option<Response> needs { std.sys.Fs } {
+    if want == 2 && sibling_fresh(raw_path, "${raw_path}.br") {
+        if read_file_opt("${raw_path}.br") is .Some(bytes) {
+            return .Some(Response.bytes(200, content_type, move bytes, api).with_encoding("br").with_cache(cache))
+        }
+    } else if want == 1 && sibling_fresh(raw_path, "${raw_path}.gz") {
+        if read_file_opt("${raw_path}.gz") is .Some(bytes) {
+            return .Some(Response.bytes(200, content_type, move bytes, api).with_encoding("gzip").with_cache(cache))
+        }
+    }
+    .None
+}
+
+pub fn serve_disk_path(path: str, content_type: str, api: bool, want: u8, cache: str) -> Option<Response> needs { std.sys.Fs } {
+    if want == 2 {
+        if sibling_fresh(path, "${path}.br") {
+            if read_file_opt("${path}.br") is .Some(bytes) {
+                return .Some(Response.bytes(200, content_type, move bytes, api).with_encoding("br").with_cache(cache))
+            }
+        }
+    } else if want == 1 {
+        if sibling_fresh(path, "${path}.gz") {
+            if read_file_opt("${path}.gz") is .Some(bytes) {
+                return .Some(Response.bytes(200, content_type, move bytes, api).with_encoding("gzip").with_cache(cache))
+            }
+        }
+    }
+    if read_file_opt(path) is .Some(bytes) {
+        return .Some(Response.bytes(200, content_type, move bytes, api).with_vary().with_cache(cache))
+    }
+    .None
+}
+
+fn serve_derived_file(rel: str, content_type: str, api: bool, want: u8, cache: str) -> Option<Response> needs { std.sys.Fs } {
+    let path = std.path.join("data/derived", rel)
+    serve_disk_path(path, content_type, api, want, cache)
+}
+
+fn json_file_response(rel: str, missing_status: u16, missing_msg: str, want: u8) -> Response needs { std.sys.Fs } {
+    let found = serve_derived_file(rel, "application/json; charset=utf-8", true, want, CACHE_API_DATA)
+    if found is .Some(resp) {
+        resp
+    } else {
+        json_error(missing_status, missing_msg)
+    }
+}
+
+fn binary_file_response(rel: str, want: u8) -> Response needs { std.sys.Fs } {
+    let found = serve_derived_file(rel, "application/octet-stream", true, want, CACHE_API_DATA)
+    if found is .Some(resp) {
+        resp
+    } else {
+        json_error(500, "derived geometry file missing")
+    }
+}
+
+// ------------------------------------------------------------ city water hydrography endpoints
+
+fn handle_city_water_manifest(want: u8) -> Response needs { std.sys.Fs } {
+    json_file_response("city_water/index.json", 404, "city water manifest unavailable", want)
+}
+
+fn handle_city_water_city(city: str, want: u8) -> Response needs { std.sys.Fs } {
+    let rel = "city_water/${city}.json"
+    let found = serve_derived_file(rel, "application/json; charset=utf-8", true, want, CACHE_API_DATA)
+    if found is .Some(resp) {
+        resp
+    } else {
+        json_error(404, "city water not found")
+    }
+}
+
+fn handle_city_water_buffer(city: str, buffer: str, want: u8) -> Response needs { std.sys.Fs } {
+    let rel = "city_water/${city}.${buffer}.bin"
+    let found = serve_derived_file(rel, "application/octet-stream", true, want, CACHE_API_DATA)
+    if found is .Some(resp) {
+        resp
+    } else {
+        json_error(404, "city water buffer not found")
+    }
+}
+
+// ------------------------------------------------------------ weather endpoints
+
+fn handle_weather_alerts(query: str, accept: str, now_epoch: u64) -> Response needs { std.sys.Fs } {
+    let force = query_is(query, "refresh", "1")
+    let _ = now_epoch
+    let ptr = read_weather_ready_ptr()
+    if force { tr_ready_marker_refresh("weather") }
+    if !ptr.exists || !ptr.ready {
+        tr_ready_marker_refresh("weather")
+        return json_error(503, "weather cache unavailable")
+    }
+    let base = ready_base("data/ready/weather", ptr.dir)
+    let ready_path = "${base}/alerts.json"
+    if !path_exists(ready_path) {
+        tr_ready_marker_refresh("weather")
+        return json_error(503, "weather cache unavailable")
+    }
+    let served = tr_serve_ready_json_path(ready_path, "application/json; charset=utf-8", accept)
+    if served is .Some(r0) {
+        let r1 = with_gen_value(r0, ptr.generation)
+        if force { r1.with_extra_header("X-Refreshing", "1") } else { r1 }
+    } else {
+        json_error(503, "weather cache unavailable")
+    }
+}
+
+/// `GET /api/weather/alerts/<id>` — full alert (summary + text + rings) from
+/// the in-memory active cache.
+priv fn handle_weather_alert(cache: WeatherCache, id: str) -> Response {
+    if !cache.loaded {
+        return json_error(503, "weather cache unavailable")
+    }
+    if find_alert_detail(cache, id) is .Some(detail) {
+        Response.bytes(200, "application/json; charset=utf-8", std.bytes.of_str(detail), true)
+    } else {
+        json_error(404, "alert not found")
+    }
+}
+
+fn handle_weather_alert_ready(id: str, accept: str) -> Response needs { std.sys.Fs } {
+    let ptr = read_weather_ready_ptr()
+    let base = ready_base("data/ready/weather", ptr.dir)
+    if !ptr.exists || !ptr.ready || !path_exists("${base}/alerts.json") {
+        tr_ready_marker_refresh("weather")
+        return json_error(503, "weather cache unavailable")
+    }
+    let hash = tr_hash_hex(id)
+    let path = "${base}/alerts/${hash}.json"
+    let served = tr_serve_ready_json_path(path, "application/json; charset=utf-8", accept)
+    if served is .Some(r0) {
+        with_gen_value(r0, ptr.generation)
+    } else {
+        json_error(404, "alert not found")
+    }
+}
+
+priv fn handle_weather_geometry(fill: bool, accept: str) -> Response needs { std.sys.Fs } {
+    let name = if fill { "fill.bin" } else { "borders.bin" }
+    let ptr = read_weather_ready_ptr()
+    let base = ready_base("data/ready/weather", ptr.dir)
+    let path = "${base}/${name}"
+    let served = tr_serve_ready_bin_path(path, "application/octet-stream", accept)
+    if served is .Some(r0) {
+        with_gen_value(r0, ptr.generation)
+    } else {
+        tr_ready_marker_refresh("weather")
+        json_error(503, "weather cache unavailable")
+    }
+}
+
+priv fn temperature_is_stale(cache: TemperatureCache, now_epoch: u64) -> bool {
+    if !cache.loaded {
+        return true
+    }
+    if now_epoch > cache.fetched_at_epoch {
+        now_epoch - cache.fetched_at_epoch > TEMP_TTL_SECONDS
+    } else {
+        false
+    }
+}
+
+fn should_attempt_temperature_refresh(cache: TemperatureCache, now_epoch: u64) -> bool {
+    if cache.last_attempt_epoch == 0 {
+        return true
+    }
+    if now_epoch >= cache.last_attempt_epoch {
+        now_epoch - cache.last_attempt_epoch >= TEMP_RETRY_SECONDS
+    } else {
+        true
+    }
+}
+
+fn handle_temperature(query: str, accept: str, now_epoch: u64) -> Response needs { std.sys.Fs } {
+    let force = query_is(query, "refresh", "1")
+    if force { tr_ready_marker_refresh("temperature") }
+    let ptr = read_temp_ready_ptr()
+    if !ptr.exists || !ptr.ready {
+        tr_ready_marker_refresh("temperature")
+        return json_error(503, "temperature cache unavailable")
+    }
+    let stale = now_epoch > ptr.fetched_at_epoch && now_epoch - ptr.fetched_at_epoch > TEMP_TTL_SECONDS
+    let file = if stale { "summary-stale.json" } else { "summary-fresh.json" }
+    let base = ready_base("data/ready/temperature", ptr.dir)
+    let served = tr_serve_ready_json_path("${base}/${file}", "application/json; charset=utf-8", accept)
+    if served is .Some(r0) {
+        let r1 = with_gen_value(r0, ptr.generation)
+        if force { r1.with_extra_header("X-Refreshing", "1") } else { r1 }
+    } else {
+        json_error(503, "temperature cache unavailable")
+    }
+}
+
+/// Summary doc chosen for the current cache age (fresh or stale:true variant).
+priv fn temperature_summary_for(cache: TemperatureCache, now_epoch: u64) -> str {
+    if !cache.loaded {
+        return ""
+    }
+    if temperature_is_stale(cache, now_epoch) {
+        cache.summary_stale.clone()
+    } else {
+        cache.summary_fresh.clone()
+    }
+}
+
+/// `GET /api/temperature/stations` — full station list + providers from cache.
+priv fn handle_temperature_stations(cache: TemperatureCache) -> Response {
+    if cache.loaded {
+        Response.bytes(200, "application/json; charset=utf-8", std.bytes.of_str(cache.stations_doc), true)
+    } else {
+        json_error(503, "temperature cache unavailable")
+    }
+}
+
+fn handle_temperature_stations_ready(accept: str) -> Response needs { std.sys.Fs } {
+    let ptr = read_temp_ready_ptr()
+    let base = ready_base("data/ready/temperature", ptr.dir)
+    let served = tr_serve_ready_json_path("${base}/stations.json", "application/json; charset=utf-8", accept)
+    if served is .Some(r0) {
+        with_gen_value(r0, ptr.generation)
+    } else {
+        tr_ready_marker_refresh("temperature")
+        json_error(503, "temperature cache unavailable")
+    }
+}
+
+priv fn handle_temperature_geometry(low: bool, accept: str) -> Response needs { std.sys.Fs } {
+    let name = if low { "fill_low.bin" } else { "fill.bin" }
+    let ptr = read_temp_ready_ptr()
+    let base = ready_base("data/ready/temperature", ptr.dir)
+    let served = tr_serve_ready_bin_path("${base}/${name}", "application/octet-stream", accept)
+    if served is .Some(r0) {
+        with_gen_value(r0, ptr.generation)
+    } else {
+        tr_ready_marker_refresh("temperature")
+        json_error(503, "temperature cache unavailable")
+    }
+}
+
+// ------------------------------------------------------------ /api/pick
+
+/// Optional `election` query parameter: `.Some(eid)` for a known election
+/// (default `"2025"`), `.None` when an unknown value was supplied.
+pub fn pick_election(query: str) -> Option<str> {
+    let v = query_param(query, "election")
+    if v is .Some(s) {
+        if election_known(s) {
+            .Some(s)
+        } else {
+            .None
+        }
+    } else {
+        .Some("2025")
+    }
+}
+
+fn handle_pick(srv: Server, query: str) -> Response {
+    let election = pick_election(query)
+    if election is .None {
+        return json_error(400, "unknown election")
+    }
+    let eid = election ?? "2025"
+    let x_opt = query_param(query, "x")
+    let y_opt = query_param(query, "y")
+    let x_val: Option<f64> = if x_opt is .Some(s) { parse_finite_f64(s) } else { .None }
+    let y_val: Option<f64> = if y_opt is .Some(s) { parse_finite_f64(s) } else { .None }
+    if !(x_val is .Some(x) && y_val is .Some(y)) {
+        return json_error(400, "x and y are required numbers")
+    }
+    let .Some(x) = x_val else { return json_error(400, "x and y are required numbers") }
+    let .Some(y) = y_val else { return json_error(400, "x and y are required numbers") }
+    let riding = if eid == "2021" {
+        srv.pick_2021.pick(x, y)
+    } else {
+        srv.pick_2025.pick(x, y)
+    }
+    let alerts = pick_alerts(srv.weather, x, y)
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_f64("x", x)
+    w.field_f64("y", y)
+    w.key("riding")
+    if riding is .Some(ed) {
+        w.u64(ed.to_u64())
+    } else {
+        w.null()
+    }
+    w.key("alerts")
+    w.begin_array()
+    for id in alerts {
+        w.str(id)
+    }
+    w.end_array()
+    w.end_object()
+    Response.json_text(200, w.finish())
+}
+
+// ------------------------------------------------------------ /api dispatch
+
+fn api_timing_header(elapsed_ns: u64) -> str {
+    let us = (elapsed_ns + 500) / 1000
+    let ms = us / 1000
+    let frac = us % 1000
+    let f1 = (frac / 100) % 10
+    let f2 = (frac / 10) % 10
+    let f3 = frac % 10
+    "gen;dur=${ms}.${f1}${f2}${f3}"
+}
+
+fn handle_api_inner(mut srv: Server, path: str, query: str, accept: str) -> Response needs { std.sys.Fs, std.sys.Clock } {
+    let want = choose_encoding(accept)
+    let gz = accepts_gzip(accept)
+    match match_api(path) {
+        .Status => gzip_dynamic(handle_status(srv), gz),
+        .ElectionMeta { eid } => {
+            let rel = "elections/${eid}/meta.json"
+            json_file_response(rel, 500, "election metadata unavailable", want)
+        },
+        .Riding { eid, ed } => {
+            let rel = "elections/${eid}/ridings/${ed}.json"
+            json_file_response(rel, 404, "riding not found", want)
+        },
+        .RidingsFill { eid } => {
+            let rel = "elections/${eid}/ridings_fill.bin"
+            binary_file_response(rel, want)
+        },
+        .RidingsBorders { eid } => {
+            let rel = "elections/${eid}/ridings_borders.bin"
+            binary_file_response(rel, want)
+        },
+        .Poll { eid, ed } => {
+            let rel = "elections/${eid}/polls/${ed}.json"
+            json_file_response(rel, 404, "poll data not found", want)
+        },
+        .PollFill { eid, ed } => {
+            let rel = "elections/${eid}/polls/${ed}_fill.bin"
+            binary_file_response(rel, want)
+        },
+        .PollBorders { eid, ed } => {
+            let rel = "elections/${eid}/polls/${ed}_borders.bin"
+            binary_file_response(rel, want)
+        },
+        .UnknownElection => json_error(404, "unknown election"),
+        .LandFill => binary_file_response("land_fill.bin", want),
+        .LandFillSolid => binary_file_response("land_fill_solid.bin", want),
+        .Coastline => binary_file_response("coastline.bin", want),
+        .LakeShores => binary_file_response("lake_shores.bin", want),
+        .ProvinceBorders => binary_file_response("province_borders.bin", want),
+        .Rivers => binary_file_response("rivers.bin", want),
+        .Roads => binary_file_response("roads.bin", want),
+        .RoadLabels => json_file_response("road_labels.json", 404, "road labels unavailable", want),
+        .CityWaterManifest => handle_city_water_manifest(want),
+        .CityWaterCity { city } => handle_city_water_city(city, want),
+        .CityWaterBuffer { city, buffer } => handle_city_water_buffer(city, buffer, want),
+        .WeatherAlerts => handle_weather_alerts(query, accept, current_epoch()),
+        .WeatherAlert { id } => handle_weather_alert_ready(id, accept),
+        .WeatherFill => handle_weather_geometry(true, accept),
+        .WeatherBorders => handle_weather_geometry(false, accept),
+        .Temperature => handle_temperature(query, accept, current_epoch()),
+        .TemperatureStations => handle_temperature_stations_ready(accept),
+        .TemperatureFill => handle_temperature_geometry(false, accept),
+        .TemperatureFillLow => handle_temperature_geometry(true, accept),
+        .TransitCities => gzip_dynamic(tr_handle_cities(srv.transit), gz),
+        .TransitSummary { city } => tr_handle_city(mut srv.transit, city, "summary", "", query_is(query, "refresh", "1"), current_epoch(), accept),
+        .TransitVehicles { city } => tr_handle_city(mut srv.transit, city, "vehicles", "", query_is(query, "refresh", "1"), current_epoch(), accept),
+        .TransitAlerts { city } => tr_handle_city(mut srv.transit, city, "alerts", "", query_is(query, "refresh", "1"), current_epoch(), accept),
+        .TransitAlert { city, id } => tr_handle_city(mut srv.transit, city, "alert", id, query_is(query, "refresh", "1"), current_epoch(), accept),
+        .TransitStops { city } => tr_handle_city(mut srv.transit, city, "stops", "", query_is(query, "refresh", "1"), current_epoch(), accept),
+        .TransitRoutes { city } => tr_handle_city(mut srv.transit, city, "routes", "", query_is(query, "refresh", "1"), current_epoch(), accept),
+        .TransitRoute { city, route_id } => tr_handle_city(mut srv.transit, city, "route", route_id, query_is(query, "refresh", "1"), current_epoch(), accept),
+        .TransitArrivals { city, stop_id } => tr_handle_city(mut srv.transit, city, "arrivals", stop_id, query_is(query, "refresh", "1"), current_epoch(), accept),
+        .Pick => gzip_dynamic(handle_pick(srv, query), gz),
+        .Unknown => json_error(404, "not found"),
+    }
+}
+
+fn handle_api(mut srv: Server, path: str, query: str, accept: str) -> Response needs { std.sys.Fs, std.sys.Clock } {
+    let t0 = std.sys.Clock.now()
+    let resp = handle_api_inner(mut srv, path, query, accept)
+    let t1 = std.sys.Clock.now()
+    let elapsed = if t1 >= t0 { t1 - t0 } else { 0 }
+    resp.with_server_timing(api_timing_header(elapsed))
+}
+
+// ------------------------------------------------------------ static files
+
+const PLACEHOLDER_HTML: str = "<!doctype html>\n<html lang=\"en\"><head><meta charset=\"utf-8\"><title>Situation Monitor Canada</title></head>\n<body style=\"font-family:monospace;padding:2rem\"><h1>Situation Monitor Canada</h1>\n<p>The frontend is not built yet. Run <code>npm run build</code> in <code>frontend/</code>, then reload this page.</p>\n<p>The API is running: <a href=\"/api/status\">/api/status</a></p></body></html>\n"
+
+priv fn plain_not_found() -> Response {
+    let r = json_error(404, "not found")
+    r.api = false
+    r
+}
+
+fn placeholder_page() -> Response {
+    Response.text(200, "text/html; charset=utf-8", PLACEHOLDER_HTML).with_cache(CACHE_STATIC)
+}
+
+fn serve_index(dist: str, want: u8) -> Response needs { std.sys.Fs } {
+    let index_path = static_target(dist, "index.html") ?? ""
+    let exists: bool = try {
+        std.sys.Fs.exists(index_path)?
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+    if !exists {
+        return placeholder_page()
+    }
+    let found = serve_disk_path(index_path, "text/html; charset=utf-8", false, want, CACHE_STATIC)
+    if found is .Some(resp) {
+        resp
+    } else {
+        placeholder_page()
+    }
+}
+
+fn serve_static(srv: Server, rel: str, want: u8) -> Response needs { std.sys.Fs } {
+    let dist = srv.dist
+    let target_opt = static_target(dist, rel)
+    if target_opt is .None {
+        return plain_not_found()
+    }
+    let target = target_opt ?? ""
+    let stat_opt: Option<std.sys.Stat> = try {
+        .Some(std.sys.Fs.stat(target)?)
+    } catch {
+        std.sys.IoError { .. } => .None
+    }
+    if stat_opt is .Some(st) && st.kind == std.sys.FileKind.File {
+        // Content-hashed Vite assets are immutable; everything else revalidates.
+        let cache = if rel.starts_with("assets/") { CACHE_IMMUTABLE } else { CACHE_STATIC }
+        let found = serve_disk_path(target, mime_for(rel), false, want, cache)
+        if found is .Some(resp) {
+            return resp
+        }
+    }
+    // The root document missing means the frontend is not built (or dist is
+    // misconfigured): serve the placeholder page instead of a 404.
+    if rel == "index.html" {
+        return placeholder_page()
+    }
+    // Never fall back for missing assets or for any path whose last segment
+    // has an extension (e.g. /assets/app.js, /favicon.ico, /missing.css).
+    if is_static_404(rel) {
+        return plain_not_found()
+    }
+    serve_index(dist, want)
+}
+
+// ------------------------------------------------------------ entry point
+
+/// Handle one parsed HTTP request (GET/HEAD) and return the response.
+pub fn Server.handle(mut srv: Server, method: str, target: str, accept_encoding: str) -> Response needs { std.sys.Fs, std.sys.Clock } {
+    let (path, query) = split_target(target)
+    let is_api = path.starts_with("/api/")
+    if method != "GET" && method != "HEAD" {
+        let resp = json_error(405, "method not allowed")
+        resp.api = is_api
+        return resp
+    }
+    if is_api {
+        return handle_api(mut srv, path, query, accept_encoding)
+    }
+    if !path.starts_with("/") {
+        let r = json_error(400, "bad request")
+        r.api = false
+        return r
+    }
+    let rel_opt = static_rel_path(path)
+    if rel_opt is .None {
+        return plain_not_found()
+    }
+    let rel = rel_opt ?? "index.html"
+    serve_static(srv, rel, choose_encoding(accept_encoding))
+}

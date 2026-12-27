@@ -1,0 +1,1184 @@
+namespace backend
+
+// Ready-to-serve transit artifacts published by the background worker and
+// served purely from disk/memory by the HTTP server (no parsing/compression on
+// the request path).
+
+pub const TR_READY_BASE: str = "data/ready/transit"
+pub const TR_REFRESH_DIR: str = "data/ready/refresh"
+pub const SMC_READY_GENERATION_GRACE_SECONDS: u64 = 2
+
+/// Outcome of a weather/temperature refresh attempt by the refresh worker.
+pub enum RefreshOutcome {
+    Ok
+    Failed { message: str }
+    Aborted
+}
+
+pub fn smc_proc_alive(pid: u64) -> bool needs { std.sys.Fs } {
+    if pid == 0 { return false }
+    tr_file_exists("/proc/${pid}")
+}
+
+/// True when the worker owns a server pid that has disappeared.
+pub fn smc_abort_requested(server_pid: u64) -> bool needs { std.sys.Fs } {
+    if server_pid == 0 { return false }
+    !tr_file_exists("/proc/${server_pid}")
+}
+
+/// Monotonic wall-clock-based generation id (epoch milliseconds * 1000 + seq).
+pub fn smc_next_generation(prev: u64) -> u64 needs { std.sys.Clock } {
+    let ns = std.sys.Clock.wall().ns
+    let base = if ns <= 0 { 0 } else { (ns / 1_000_000).to_u64() * 1000 }
+    let cur = if base > prev { base } else { prev }
+    cur + 1
+}
+
+pub fn tr_hash_u64(s: str) -> u64 {
+    let h1: u64 = 5381
+    let h2: u64 = 216613
+    for i in 0..s.len() {
+        let b = s.byte(i).to_u64()
+        h1 = (h1 * 33 + b) % 1000000007
+        h2 = (h2 * 131 + b) % 1000000007
+    }
+    (h1 << 32) | h2
+}
+
+pub fn tr_hash_hex(s: str) -> str {
+    let h = tr_hash_u64(s)
+    let digits = "0123456789abcdef"
+    let out = std.bytes.Bytes.with_capacity(16)
+    let sh: u32 = 60
+    while true {
+        out.push_byte(digits.byte(((h >> sh) & 15).to_u8().to_u64()))
+        if sh == 0 { break }
+        sh -= 4
+    }
+    out.to_str() ?? ""
+}
+
+fn read_u64_le(d: [u8], at: u64) -> u64 {
+    let v: u64 = 0
+    for k in 0..8 {
+        v |= d[at + k].to_u64() << (8 * k)
+    }
+    v
+}
+
+fn tr_fs_dir(path: str) needs { std.sys.Fs } {
+    let _ = try { std.sys.Fs.make_dir_all(path)?; true } catch { std.sys.IoError { .. } => false }
+}
+
+fn tr_file_exists(path: str) -> bool needs { std.sys.Fs } {
+    let ok: bool = try {
+        std.sys.Fs.exists(path)?
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+    ok
+}
+
+fn tr_fs_write(path: str, bytes: [u8]) -> bool needs { std.sys.Fs } {
+    try {
+        std.sys.Fs.write_atomic(path, bytes)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+}
+
+fn tr_fs_read(path: str) -> Option<Vec<u8>> needs { std.sys.Fs } {
+    let out: Option<Vec<u8>> = try {
+        .Some(std.sys.Fs.read(path)?)
+    } catch {
+        std.sys.IoError { .. } => .None
+    }
+    out
+}
+
+fn tr_fs_remove(path: str) needs { std.sys.Fs } {
+    let _ = try { std.sys.Fs.remove(path)?; true } catch { std.sys.IoError { .. } => false }
+}
+
+fn tr_fs_remove_tree(path: str) needs { std.sys.Fs } {
+    let _ = try { std.sys.Fs.remove_tree(path)?; true } catch { std.sys.IoError { .. } => false }
+}
+
+fn tr_fs_link_or_copy(from: str, to: str) -> bool needs { std.sys.Fs } {
+    let linked: bool = try {
+        std.sys.Fs.link_os(std.path.OsPath.from_str(from), std.path.OsPath.from_str(to))?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+    if linked { return true }
+    let copied: bool = try {
+        let _ = std.sys.Fs.copy_file(from, to)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+    copied
+}
+
+fn tr_fs_file_nonempty(path: str) -> bool needs { std.sys.Fs } {
+    let st_opt: Option<std.sys.Stat> = try {
+        .Some(std.sys.Fs.stat(path)?)
+    } catch {
+        std.sys.IoError { .. } => .None
+    }
+    if st_opt is .Some(st) {
+        st.kind == std.sys.FileKind.File && st.len > 0
+    } else {
+        false
+    }
+}
+
+/// Write raw JSON and pre-gzipped sibling atomically (worker side only).
+pub fn tr_ready_write_json(path: str, json: str) -> bool needs { std.sys.Fs } {
+    let bytes = std.bytes.of_str(json)
+    let ok_raw = tr_fs_write(path, bytes)
+    let gz = std.compress.gzip.compress_level(bytes, 9)
+    let ok_gz = tr_fs_write("${path}.gz", gz)
+    ok_raw && ok_gz
+}
+
+pub fn tr_ready_write_raw(path: str, json: str) -> bool needs { std.sys.Fs } {
+    tr_fs_remove("${path}.gz")
+    tr_fs_remove("${path}.br")
+    let bytes = std.bytes.of_str(json)
+    tr_fs_write(path, bytes)
+}
+
+fn tr_ready_write_json_nogzip(path: str, json: str) -> bool needs { std.sys.Fs } {
+    let bytes = std.bytes.of_str(json)
+    tr_fs_write(path, bytes)
+}
+
+pub struct TrReadyPointer {
+    pub exists: bool
+    pub generation: u64
+    pub dir: str
+    pub static_ready: bool
+    pub vehicles_ready: bool
+    pub trips_ready: bool
+    pub alerts_ready: bool
+    pub summary_ready: bool
+}
+
+pub fn TrReadyPointer.none() -> TrReadyPointer {
+    TrReadyPointer { exists: false, generation: 0, dir: "", static_ready: false, vehicles_ready: false, trips_ready: false, alerts_ready: false, summary_ready: false }
+}
+
+fn tr_ready_bool(c: std.json.Cursor, key: str) -> bool fails { std.json.Bad } {
+    let v = c.opt_bool(key)?
+    if v is .Some(b) { b } else { false }
+}
+
+pub fn tr_read_ready_pointer(city: str) -> TrReadyPointer needs { std.sys.Fs } {
+    let path = "${TR_READY_BASE}/${city}/current.json"
+    let txt_opt = tr_read_text_opt(path)
+    if txt_opt is .None { return TrReadyPointer.none() }
+    let parsed: Option<TrReadyPointer> = try {
+        let root = std.json.Cursor.new(std.bytes.of_str(txt_opt ?? ""))
+        let gen = root.opt_u64("generation")? ?? 0
+        let dir = root.opt_str("dir")? ?? ""
+        .Some(TrReadyPointer {
+            exists: true, generation: gen, dir,
+            static_ready: tr_ready_bool(root, "static_ready")?,
+            vehicles_ready: tr_ready_bool(root, "vehicles_ready")?,
+            trips_ready: tr_ready_bool(root, "trips_ready")?,
+            alerts_ready: tr_ready_bool(root, "alerts_ready")?,
+            summary_ready: tr_ready_bool(root, "summary_ready")?,
+        })
+    } catch {
+        std.json.Bad { .. } => .None
+    }
+    if parsed is .Some(p) { p } else { TrReadyPointer.none() }
+}
+
+/// Path prefix for a city's currently published generation. New workers write
+/// immutable `g<gen>/` subdirectories referenced by `current.json`; the empty
+/// `dir` fallback keeps pre-versioned flat layouts readable during migration.
+pub fn tr_ready_city_base(city: str, ptr: TrReadyPointer) -> str {
+    if ptr.dir.is_empty() {
+        "${TR_READY_BASE}/${city}"
+    } else {
+        "${TR_READY_BASE}/${city}/${ptr.dir}"
+    }
+}
+
+pub fn tr_ready_generation_dir(root: str, generation: u64) -> str {
+    "${root}/g${generation}"
+}
+
+pub fn tr_ready_write_pointer(city: str, generation: u64) needs { std.sys.Fs } {
+    let city_dir = "${TR_READY_BASE}/${city}"
+    let out_dir = tr_ready_generation_dir(city_dir, generation)
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_u64("generation", generation)
+    w.field_str("dir", "g${generation}")
+    w.field_bool("static_ready", tr_file_exists("${out_dir}/stops.json") && tr_file_exists("${out_dir}/routes.json"))
+    w.field_bool("vehicles_ready", tr_file_exists("${out_dir}/vehicles.json"))
+    w.field_bool("trips_ready", tr_file_exists("${out_dir}/trips-meta.json"))
+    w.field_bool("alerts_ready", tr_file_exists("${out_dir}/alerts.json"))
+    w.field_bool("summary_ready", tr_file_exists("${out_dir}/summary.json"))
+    w.end_object()
+    let _ = tr_fs_write("${city_dir}/current.json", std.bytes.of_str(w.finish()))
+}
+
+/// Serve a prebuilt JSON artifact from `data/ready/.../<base>` with negotiated
+/// precompressed siblings (br -> gzip -> raw). No compression on this path.
+pub fn tr_serve_ready_json_path(base: str, content_type: str, accept: str) -> Option<Response> needs { std.sys.Fs } {
+    let enc = choose_encoding(accept)
+    if enc == 2 {
+        let br_opt = tr_fs_read("${base}.br")
+        if br_opt is .Some(b) {
+            return .Some(Response.bytes(200, content_type, b, true).with_encoding("br"))
+        }
+    }
+    if enc == 1 || (enc == 2 && accepts_gzip(accept)) {
+        let gz_opt = tr_fs_read("${base}.gz")
+        if gz_opt is .Some(g) {
+            return .Some(Response.bytes(200, content_type, g, true).with_encoding("gzip"))
+        }
+    }
+    let raw_opt = tr_fs_read(base)
+    if raw_opt is .Some(raw) {
+        let r0 = Response.bytes(200, content_type, raw, true)
+        if accepts_gzip(accept) && r0.body.len() < 8192 {
+            return .Some(gzip_dynamic(r0, true))
+        }
+        return .Some(r0)
+    }
+    .None
+}
+
+pub fn tr_serve_ready_bin_path(base: str, content_type: str, accept: str) -> Option<Response> needs { std.sys.Fs } {
+    let enc = choose_encoding(accept)
+    if enc == 2 {
+        let br_opt = tr_fs_read("${base}.br")
+        if br_opt is .Some(b) {
+            return .Some(Response.bytes(200, content_type, b, true).with_encoding("br"))
+        }
+    }
+    if enc == 1 || (enc == 2 && accepts_gzip(accept)) {
+        let gz_opt = tr_fs_read("${base}.gz")
+        if gz_opt is .Some(g) {
+            return .Some(Response.bytes(200, content_type, g, true).with_encoding("gzip"))
+        }
+    }
+    let raw_opt = tr_fs_read(base)
+    if raw_opt is .Some(raw) {
+        return .Some(Response.bytes(200, content_type, raw, false))
+    }
+    .None
+}
+
+/// Write a refresh-request marker for the worker role.
+pub fn tr_ready_marker_refresh(name: str) needs { std.sys.Fs } {
+    tr_fs_dir(TR_REFRESH_DIR)
+    let _ = tr_fs_write("${TR_REFRESH_DIR}/${name}.json", std.bytes.of_str("1"))
+}
+
+// ------------------------------------------------------------ transit worker rendering
+
+pub struct TrReadyWorker {
+    pub state: TransitState
+    pub generation: u64,
+    pub last_static_epoch: Map<str, u64>
+    pub last_veh_ver: Map<str, u64>
+    pub last_trip_ver: Map<str, u64>
+    pub last_alert_ver: Map<str, u64>
+    pub prev_arrivals: Map<str, Vec<str>>
+    pub prev_alerts: Map<str, Vec<str>>
+    pub retry: Map<str, bool>
+    pub last_static_check: u64
+    pub server_pid: u64
+}
+
+fn tr_w_map_get(m: Map<str, u64>, k: str) -> u64 {
+    let v = m.get_cloned(k.clone())
+    if v is .Some(x) { x } else { 0 }
+}
+
+fn tr_w_has(m: Map<str, bool>, k: str) -> bool {
+    m.contains_str(k)
+}
+
+fn tr_worker_write_prefetch_config(state: TransitState, worker_pid: u64) -> bool needs { std.sys.Fs, std.sys.Stdio } {
+    tr_fs_dir("data/transit/tmp")
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_u64("server_pid", worker_pid)
+    w.field_u64("vehicles_ttl_s", TRANSIT_VEHICLES_TTL)
+    w.field_u64("trips_ttl_s", TRANSIT_TRIPS_TTL)
+    w.field_u64("alerts_ttl_s", TRANSIT_ALERTS_TTL)
+    w.key("cities")
+    w.begin_array()
+    for i in 0..state.cities.len() {
+        let id = state.cities[i].id.clone()
+        let def_opt = transit_city_def(state, id)
+        if def_opt is .Some(def) {
+            w.begin_object()
+            w.field_str("id", def.id.clone())
+            w.field_bool("alerts_supported", def.alerts_supported)
+            for feed in ["vehicles", "trips", "alerts"] {
+                let urls = if feed == "vehicles" {
+                    def.vehicle_urls
+                } else if feed == "trips" {
+                    def.trip_urls
+                } else {
+                    def.alert_urls
+                }
+                w.key(feed)
+                w.begin_array()
+                for j in 0..urls.len() {
+                    let u = urls[j]
+                    w.begin_object()
+                    w.field_str("url", u.url.clone())
+                    w.key("headers")
+                    w.begin_object()
+                    for h in 0..u.headers.len() {
+                        w.key(u.headers[h].0)
+                        w.str(u.headers[h].1)
+                    }
+                    w.end_object()
+                    let from_sub = tr_lower(u.url).contains("subway")
+                    w.field_bool("from_subway", from_sub)
+                    w.end_object()
+                }
+                w.end_array()
+            }
+            w.end_object()
+        }
+    }
+    w.end_array()
+    w.end_object()
+    let json = w.finish()
+    let path = "data/transit/tmp/prefetch-config.json"
+    let ok = tr_fs_write(path, std.bytes.of_str(json))
+    if !ok {
+        std.sys.Stdio.eprintln("transit worker: could not write prefetch config")
+    }
+    ok
+}
+
+fn tr_worker_spawn_prefetcher() needs { std.sys.Process, std.sys.Stdio } {
+    let cmd = std.sys.command("sh")
+    std.sys.arg(mut cmd, "-c")
+    std.sys.arg(mut cmd, "node scripts/transit_prefetch.mjs >/dev/null 2>&1 &")
+    let out_opt: Option<std.sys.Output> = try {
+        .Some(std.sys.Process.run_status(cmd)?)
+    } catch {
+        std.sys.IoError { .. } => .None
+    }
+    if out_opt is .None {
+        std.sys.Stdio.eprintln("transit worker: could not start prefetcher")
+    }
+}
+
+fn tr_worker_trigger_prefetch(city: str, kinds: Vec<str>) needs { std.sys.Fs } {
+    tr_fs_dir("data/transit/tmp")
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("city", city)
+    w.key("kinds")
+    w.begin_array()
+    for i in 0..kinds.len() { w.str(kinds[i]) }
+    w.end_array()
+    w.end_object()
+    let _ = tr_fs_write("data/transit/tmp/prefetch-trigger.json", std.bytes.of_str(w.finish()))
+}
+
+fn tr_worker_write_static_artifacts(city: str, dir: str, sc: TransitStaticCache) -> bool needs { std.sys.Fs } {
+    tr_fs_dir(dir)
+    tr_fs_remove_tree("${dir}/routes-detail")
+    tr_fs_dir("${dir}/routes-detail")
+    let ok1 = tr_ready_write_raw("${dir}/stops.json", sc.stops_json.clone())
+    let ok2 = tr_ready_write_raw("${dir}/routes.json", sc.routes_json.clone())
+    // Compact binary stop-fragment store: stops.idx (sorted hash/offset/len) + stops.frag.
+    let frag = std.bytes.Bytes.with_capacity(sc.stops.len() * 96)
+    let entries: Vec<(u64, u64, u32)> = []
+    for i in 0..sc.stops.len() {
+        let stp = sc.stops[i]
+        let w = std.json.Writer.new()
+        w.begin_object()
+        w.field_str("id", stp.id.clone())
+        w.field_str("name", stp.name.clone())
+        w.field_f64("x", round2(stp.x))
+        w.field_f64("y", round2(stp.y))
+        w.end_object()
+        let frag_str = w.finish()
+        let off = frag.len()
+        frag.push_str(frag_str)
+        let flen = frag.len() - off
+        entries.push((tr_hash_u64(stp.id.clone()), off, flen.to_u32()))
+    }
+    entries.sort_by { a, b => if a.0 < b.0 { .Less } else if a.0 > b.0 { .Greater } else { .Equal } }
+    let idx = std.bytes.Bytes.with_capacity(entries.len() * 20)
+    for i in 0..entries.len() {
+        idx.push_u64_le(entries[i].0)
+        idx.push_u64_le(entries[i].1)
+        idx.push_u32_le(entries[i].2)
+    }
+    let _ = tr_fs_write("${dir}/stops.frag", frag.view_of())
+    let _ = tr_fs_write("${dir}/stops.idx", idx.view_of())
+    // route detail records (few hundred per city)
+    for i in 0..sc.routes.len() {
+        let rid = sc.routes[i].id.clone()
+        let hash = tr_hash_hex(rid.clone())
+        let body = tr_build_route_json(city, sc, i)
+        let _ = tr_ready_write_raw("${dir}/routes-detail/${hash}.json", body)
+    }
+    ok1 && ok2
+}
+
+fn tr_worker_write_trips_meta(dir: str, tc: TransitTripCache) -> bool needs { std.sys.Fs } {
+    let updated = if tc.header_epoch > 0 { tr_iso_from_epoch(tc.header_epoch) } else { tc.fetched_at.clone() }
+    // Prebuilt JSON field fragment used by the server for empty-arrival responses.
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("updated", updated)
+    w.field_str("fetched_at", tc.fetched_at.clone())
+    w.field_bool("stale", tc.stale || !tc.loaded)
+    w.key("notices")
+    w.begin_array()
+    for i in 0..tc.notices.len() { w.str(tc.notices[i]) }
+    if !tc.error.is_empty() { w.str(tc.error) }
+    w.end_array()
+    w.end_object()
+    let full = w.finish()
+    // strip outer braces for fragment concatenation
+    let fragment: str = if full.len() >= 2 { full[1..full.len() - 1].clone() } else { full.clone() }
+    tr_fs_write("${dir}/trips-meta.json", std.bytes.of_str(fragment))
+}
+
+fn tr_arrivals_grouped_json(city: str, stop: TransitStop, tc: TransitTripCache, move entries: Vec<TrArrivalOut>, now_epoch: u64) -> str {
+    entries.sort_by { a, b => if a.time != b.time {
+        if a.time < b.time { .Less } else { .Greater }
+    } else if a.route_label != b.route_label {
+        if a.route_label < b.route_label { .Less } else { .Greater }
+    } else if a.trip_id < b.trip_id { .Less } else if a.trip_id > b.trip_id { .Greater } else { .Equal } }
+    let cap = if entries.len() > 60 { 60 } else { entries.len() }
+    let updated = if tc.header_epoch > 0 { tr_iso_from_epoch(tc.header_epoch) } else { tc.fetched_at.clone() }
+    let stale = tc.stale || !tc.loaded
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("city", city)
+    w.key("stop")
+    w.begin_object()
+    w.field_str("id", stop.id.clone())
+    w.field_str("name", stop.name.clone())
+    w.field_f64("x", round2(stop.x))
+    w.field_f64("y", round2(stop.y))
+    w.end_object()
+    w.field_str("updated", updated)
+    w.field_str("fetched_at", tc.fetched_at.clone())
+    w.field_bool("stale", stale)
+    w.key("arrivals")
+    w.begin_array()
+    for i in 0..cap {
+        let a = entries[i]
+        w.begin_object()
+        w.field_str("route_id", a.route_id.clone())
+        w.field_str("route_label", a.route_label.clone())
+        w.field_str("route_name", a.route_name.clone())
+        w.field_str("mode", a.mode.clone())
+        if !a.headsign.is_empty() { w.field_str("headsign", a.headsign.clone()) }
+        if !a.direction.is_empty() { w.field_str("direction", a.direction.clone()) }
+        w.field_str("trip_id", a.trip_id.clone())
+        if !a.vehicle.is_empty() { w.field_str("vehicle", a.vehicle.clone()) }
+        w.field_u64("time", a.time)
+        w.field_str("iso", tr_iso_from_epoch(a.time))
+        let mins = tr_arrival_minutes(a.time, now_epoch)
+        w.field_u64("minutes", mins)
+        if !a.schedule_relationship.is_empty() && a.schedule_relationship != "SCHEDULED" {
+            w.field_str("schedule_relationship", a.schedule_relationship.clone())
+        }
+        w.field_bool("estimated", true)
+        w.end_object()
+    }
+    w.end_array()
+    w.field_u64("count", cap)
+    let notices: Vec<str> = []
+    for i in 0..tc.notices.len() { notices.push(tc.notices[i].clone()) }
+    if !tc.error.is_empty() { notices.push(tc.error.clone()) }
+    if notices.len() > 0 {
+        w.key("notices")
+        w.begin_array()
+        for n in notices { w.str(n) }
+        w.end_array()
+    }
+    w.end_object()
+    w.finish()
+}
+
+fn tr_worker_write_arrivals(dir: str, city: str, sc: TransitStaticCache, tc: TransitTripCache, now_epoch: u64) needs { std.sys.Fs } {
+    let groups: Map<str, Vec<TrArrivalOut>> = Map.new()
+    let seen: Map<str, bool> = Map.new()
+    if tc.loaded {
+        for i in 0..tc.updates.len() {
+            let up = tc.updates[i]
+            if up.stop_updates.len() == 0 { continue }
+            let up_trip_id = up.trip_id.clone()
+            let mut_rid = up.route_id.clone()
+            let mut_headsign = "".clone()
+            let mut_direction = up.direction_id.clone()
+            if !up_trip_id.is_empty() {
+                let t_opt = sc.trip_map.get_cloned(up_trip_id.clone())
+                if t_opt is .Some(t) {
+                    if mut_rid.is_empty() { mut_rid = t.route_id.clone() }
+                    mut_headsign = t.headsign.clone()
+                    if mut_direction.is_empty() { mut_direction = t.direction.clone() }
+                }
+            }
+            let mode = tr_route_mode(sc, mut_rid.clone(), city)
+            let rlabel = tr_route_label(sc, mut_rid.clone(), city)
+            let rname = tr_route_name(sc, mut_rid.clone())
+            let veh = if !up.vehicle_label.is_empty() { up.vehicle_label.clone() } else { up.vehicle_id.clone() }
+            for j in 0..up.stop_updates.len() {
+                let stu = up.stop_updates[j]
+                if stu.stop_id.is_empty() { continue }
+                if stu.schedule_relationship == 1 { continue }
+                let t = tr_predicted_time(stu)
+                if !tr_arrival_time_in_window(t, now_epoch) { continue }
+                if sc.stop_index.get_cloned(stu.stop_id.clone()) is .None { continue }
+                let dedupe = "${stu.stop_id}|${up_trip_id}|${i}|${j}"
+                let _ = dedupe
+                let trip_key = if !up_trip_id.is_empty() {
+                    "${stu.stop_id}|${up_trip_id}"
+                } else {
+                    "${stu.stop_id}|trip-${i}"
+                }
+                if seen.contains_str(trip_key) { continue }
+                seen.insert(trip_key, true)
+                groups.push_entry(stu.stop_id.clone(), TrArrivalOut {
+                    route_id: mut_rid.clone(),
+                    route_label: rlabel.clone(),
+                    route_name: rname.clone(),
+                    mode: mode.clone(),
+                    headsign: mut_headsign.clone(),
+                    direction: mut_direction.clone(),
+                    trip_id: up_trip_id.clone(),
+                    vehicle: veh.clone(),
+                    time: t,
+                    schedule_relationship: tr_sched_rel_name(stu.schedule_relationship),
+                })
+            }
+        }
+    }
+    let blob = std.bytes.Bytes.with_capacity(4096)
+    let entries: Vec<(u64, u64, u32, u64, u32)> = []
+    let stop_keys = groups.keys()
+    for k in 0..stop_keys.len() {
+        let sid = stop_keys[k].clone()
+        let sidx_opt = sc.stop_index.get_cloned(sid.clone())
+        if sidx_opt is .None { continue }
+        let sidx = sidx_opt ?? 0
+        let grp_opt = groups.get_cloned(sid.clone())
+        if grp_opt is .None { continue }
+        let grp = grp_opt ?? []
+        let stop = sc.stops[sidx]
+        let body = tr_arrivals_grouped_json(city, stop, tc, grp, now_epoch)
+        let raw_bytes = std.bytes.of_str(body)
+        let raw_off = blob.len()
+        blob.push_bytes(raw_bytes)
+        let raw_len = raw_bytes.len().to_u32()
+        // Precompute the gzip slice at publish time so the server never
+        // compresses arrivals on the request path.
+        let gz_bytes = std.compress.gzip.compress_level(raw_bytes, 6)
+        let gz_off = blob.len()
+        blob.push_bytes(gz_bytes)
+        let gz_len = gz_bytes.len().to_u32()
+        entries.push((tr_hash_u64(sid), raw_off, raw_len, gz_off, gz_len))
+    }
+    entries.sort_by { a, b => if a.0 < b.0 { .Less } else if a.0 > b.0 { .Greater } else { .Equal } }
+    let idx = std.bytes.Bytes.with_capacity(entries.len() * 32)
+    for i in 0..entries.len() {
+        idx.push_u64_le(entries[i].0)
+        idx.push_u64_le(entries[i].1)
+        idx.push_u32_le(entries[i].2)
+        idx.push_u64_le(entries[i].3)
+        idx.push_u32_le(entries[i].4)
+    }
+    let _ = tr_fs_write("${dir}/arrivals.bin", blob.view_of())
+    let _ = tr_fs_write("${dir}/arrivals.idx", idx.view_of())
+}
+
+fn tr_worker_write_alerts(city: str, out_dir: str, def: TransitCityDef, ac: TransitAlertCache, sc: TransitStaticCache, now_epoch: u64) -> (bool, Vec<str>) needs { std.sys.Fs } {
+    let dir = "${out_dir}/alerts"
+    tr_fs_remove_tree(dir)
+    tr_fs_dir(dir)
+    let list_json = tr_build_alerts_json(city, def, ac, sc, now_epoch)
+    let ok = tr_ready_write_raw("${out_dir}/alerts.json", list_json)
+    let written: Vec<str> = []
+    if def.alerts_supported && ac.loaded {
+        for i in 0..ac.alerts.len() {
+            let aid = ac.alerts[i].id.clone()
+            let hash = tr_hash_hex(aid.clone())
+            let body = tr_build_alert_detail_json(city, ac, i, sc, now_epoch)
+            let _ = tr_ready_write_raw("${dir}/${hash}.json", body)
+            written.push(hash)
+        }
+    }
+    (ok, written)
+}
+
+pub fn tr_ready_worker_new(move state: TransitState) -> TrReadyWorker {
+    TrReadyWorker {
+        state,
+        generation: 0,
+        last_static_epoch: Map.new(),
+        last_veh_ver: Map.new(),
+        last_trip_ver: Map.new(),
+        last_alert_ver: Map.new(),
+        prev_arrivals: Map.new(),
+        prev_alerts: Map.new(),
+        retry: Map.new(),
+        last_static_check: 0,
+        server_pid: 0,
+    }
+}
+
+/// Worker startup: spawn prefetcher (with private config), load/download static
+/// GTFS caches for configured cities. Live snapshots are rendered by the loop.
+pub fn tr_ready_worker_init(mut w: TrReadyWorker) -> bool needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Process } {
+    tr_fs_dir("data/transit/tmp")
+    tr_fs_dir("data/ready")
+    let pid = std.sys.Process.pid().to_u64()
+    let cfg_ok = tr_worker_write_prefetch_config(w.state, pid)
+    if cfg_ok { tr_worker_spawn_prefetcher() }
+    let now = tr_now_epoch()
+    for i in 0..w.state.cities.len() {
+        let id = w.state.cities[i].id.clone()
+        let def_opt = transit_city_def(w.state, id)
+        if def_opt is .Some(def) {
+            tr_ensure_static(mut w.state.cities[i], def, true, now)
+        }
+    }
+    cfg_ok
+}
+
+fn tr_ready_next_gen(mut w: TrReadyWorker) -> u64 needs { std.sys.Clock } {
+    let g = smc_next_generation(w.generation)
+    w.generation = g
+    g
+}
+
+fn tr_ready_copy_prev_tree(prev_dir: str, out_dir: str) needs { std.sys.Fs } {
+    let entries_opt: Option<Vec<std.sys.DirEntry>> = try {
+        .Some(std.sys.Fs.list(prev_dir)?)
+    } catch {
+        std.sys.IoError { .. } => .None
+    }
+    if entries_opt is .None { return }
+    let entries = entries_opt ?? []
+    for i in 0..entries.len() {
+        let name = entries[i].name.clone()
+        let src = "${prev_dir}/${name}"
+        let dst = "${out_dir}/${name}"
+        if entries[i].kind == std.sys.FileKind.Dir {
+            tr_fs_dir(dst)
+            tr_ready_copy_prev_tree(src, dst)
+        } else if entries[i].kind == std.sys.FileKind.File {
+            let _ = tr_fs_link_or_copy(src, dst)
+        }
+    }
+}
+
+fn tr_ready_cleanup_generations(city_dir: str, current_gen: u64) needs { std.sys.Fs, std.sys.Clock } {
+    let entries_opt: Option<Vec<std.sys.DirEntry>> = try {
+        .Some(std.sys.Fs.list(city_dir)?)
+    } catch {
+        std.sys.IoError { .. } => .None
+    }
+    if entries_opt is .None { return }
+    let entries = entries_opt ?? []
+    let gens: Vec<(u64, str)> = []
+    for i in 0..entries.len() {
+        let name = entries[i].name.clone()
+        if entries[i].kind != std.sys.FileKind.Dir || !name.starts_with("g") { continue }
+        let suffix = name[1..].clone()
+        let parsed: Option<u64> = try {
+            .Some(std.num.parse_u64(suffix)?)
+        } catch {
+            std.Malformed { .. } => .None,
+            std.Overflow {} => .None
+        }
+        if parsed is .Some(g) { gens.push((g, name)) }
+    }
+    gens.sort_by { a, b => if a.0 > b.0 { .Less } else if a.0 < b.0 { .Greater } else { .Equal } }
+    let now_ns = std.sys.Clock.wall().ns
+    let grace_ns: i64 = (SMC_READY_GENERATION_GRACE_SECONDS * 1_000_000_000).to_i64()
+    for i in 0..gens.len() {
+        let g = gens[i].0
+        if g == current_gen { continue }
+        // Keep the previous three generations unconditionally, plus anything
+        // touched within the short time grace, so in-flight readers of an old
+        // pointer never lose files; bound disk use during rapid refreshes.
+        if i < 4 { continue }
+        let path = "${city_dir}/${gens[i].1}"
+        let st_opt: Option<std.sys.Stat> = try {
+            .Some(std.sys.Fs.stat(path.clone())?)
+        } catch {
+            std.sys.IoError { .. } => .None
+        }
+        let mut_old = false
+        if st_opt is .Some(st) {
+            let mt = st.modified.ns
+            if now_ns > mt && now_ns - mt > grace_ns { mut_old = true }
+        }
+        if mut_old { tr_fs_remove_tree(path) }
+    }
+}
+priv fn tr_worker_render_city(
+    mut w: TrReadyWorker,
+    idx: u64,
+    def: TransitCityDef,
+    now_epoch: u64,
+    do_static: bool,
+    do_veh: bool,
+    do_trips: bool,
+    do_alerts: bool,
+    do_summary: bool,
+) needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    let city = w.state.cities[idx].id.clone()
+    let city_dir = "${TR_READY_BASE}/${city}"
+    tr_fs_dir(city_dir)
+    let prev_ptr = tr_read_ready_pointer(city.clone())
+    let gen = tr_ready_next_gen(mut w)
+    let out_dir = tr_ready_generation_dir(city_dir.clone(), gen)
+    tr_fs_dir(out_dir)
+    if prev_ptr.exists && !prev_ptr.dir.is_empty() {
+        let prev_dir = tr_ready_city_base(city.clone(), prev_ptr)
+        if tr_file_exists(prev_dir) {
+            tr_ready_copy_prev_tree(prev_dir, out_dir.clone())
+        }
+    }
+    let city_arg = city.clone()
+    let out_arg = out_dir.clone()
+    let br_paths: Vec<str> = []
+    if do_static {
+        if w.state.cities[idx].static_cache.loaded {
+            if tr_worker_write_static_artifacts(city_arg.clone(), out_arg.clone(), w.state.cities[idx].static_cache) {
+                br_paths.push("${out_arg}/stops.json")
+                br_paths.push("${out_arg}/routes.json")
+            }
+        }
+    }
+    if do_veh && w.state.cities[idx].vehicles.loaded {
+        let body = tr_build_vehicles_json(city_arg.clone(), w.state.cities[idx].static_cache, w.state.cities[idx].vehicles, w.state.cities[idx].trips, now_epoch)
+        let _ = tr_ready_write_raw("${out_arg}/vehicles.json", body)
+        br_paths.push("${out_arg}/vehicles.json")
+    }
+    if do_trips && w.state.cities[idx].trips.loaded {
+        let _ = tr_worker_write_trips_meta(out_arg.clone(), w.state.cities[idx].trips)
+        tr_worker_write_arrivals(out_arg.clone(), city_arg.clone(), w.state.cities[idx].static_cache, w.state.cities[idx].trips, now_epoch)
+    }
+    if do_alerts && (w.state.cities[idx].alerts.loaded || !def.alerts_supported) {
+        let res = tr_worker_write_alerts(city_arg.clone(), out_arg.clone(), def, w.state.cities[idx].alerts, w.state.cities[idx].static_cache, now_epoch)
+        if res.0 {
+            br_paths.push("${out_arg}/alerts.json")
+            for h in 0..res.1.len() {
+                br_paths.push("${out_arg}/alerts/${res.1[h]}.json")
+            }
+        }
+        w.prev_alerts.insert(city_arg.clone(), res.1)
+    }
+    if do_summary {
+        let summary = tr_build_summary_json(def, w.state.cities[idx], now_epoch)
+        let _ = tr_ready_write_raw("${out_arg}/summary.json", summary)
+        br_paths.push("${out_arg}/summary.json")
+    }
+    let compressed = true
+    if br_paths.len() > 0 {
+        if !worker_compress_files_q(br_paths.clone(), 5) {
+            compressed = false
+        }
+        if compressed {
+            for i in 0..br_paths.len() {
+                let p = br_paths[i].clone()
+                if !tr_fs_file_nonempty("${p}.br") || !tr_fs_file_nonempty("${p}.gz") {
+                    compressed = false
+                }
+            }
+        }
+    }
+    if !compressed {
+        w.retry.insert(city_arg.clone(), true)
+        return
+    }
+    tr_ready_write_pointer(city_arg.clone(), gen)
+    tr_ready_cleanup_generations(city_dir.clone(), gen)
+    let _ = w.retry.remove(city_arg)
+}
+
+/// One worker loop pass: poll raw snapshot versions, refresh markers, and
+/// render changed cities atomically.
+pub fn tr_ready_worker_process(mut w: TrReadyWorker) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Process } {
+    let now_epoch = tr_now_epoch()
+    for idx in 0..w.state.cities.len() {
+        if w.server_pid > 0 && !worker_proc_alive(w.server_pid) { break }
+        let city = w.state.cities[idx].id.clone()
+        let def_opt = transit_city_def(w.state, city)
+        if def_opt is .None { continue }
+        let def = def_opt ?? TransitCityDef {
+            id: "", name: "", agency: "", provider_short: "", province: "", timezone: "", attribution: "", license_url: "",
+            source_urls: [], modes: [], metro_m: 0.0, street_m: 0.0, lon_min: 0.0, lon_max: 0.0, lat_min: 0.0, lat_max: 0.0,
+            vehicle_urls: [], trip_urls: [], alert_urls: [], alerts_supported: false, static_urls: [], note: "",
+        }
+        let marker = "${TR_REFRESH_DIR}/transit-${city}.json"
+        if tr_file_exists(marker) {
+            tr_fs_remove(marker)
+            let kinds: Vec<str> = ["vehicles".clone(), "trips".clone(), "alerts".clone()]
+            tr_worker_trigger_prefetch(city.clone(), kinds)
+        }
+        // Retry static load occasionally if it was missing at startup.
+        if !w.state.cities[idx].static_cache.loaded {
+            if now_epoch > w.last_static_check + 10 {
+                w.last_static_check = now_epoch
+                tr_ensure_static(mut w.state.cities[idx], def, true, now_epoch)
+                if w.state.cities[idx].static_cache.loaded {
+                    let ep = w.state.cities[idx].static_cache.fetched_at_epoch
+                    w.last_static_epoch.insert(city.clone(), ep)
+                    let dirty_v = w.state.cities[idx].vehicles.loaded
+                    let dirty_t = w.state.cities[idx].trips.loaded
+                    let dirty_a = w.state.cities[idx].alerts.loaded || !def.alerts_supported
+                    tr_worker_render_city(mut w, idx, def, now_epoch, true, dirty_v, dirty_t, dirty_a, true)
+                    continue
+                }
+            }
+        }
+        let do_static = false
+        let do_veh = false
+        let do_trips = false
+        let do_alerts = false
+        // static cache epoch change (loaded at init vs last published)
+        let static_ep = w.state.cities[idx].static_cache.fetched_at_epoch
+        let last_static = tr_w_map_get(w.last_static_epoch, city.clone())
+        if w.state.cities[idx].static_cache.loaded && static_ep != last_static {
+            w.last_static_epoch.insert(city.clone(), static_ep)
+            do_static = true
+            do_veh = w.state.cities[idx].vehicles.loaded
+            do_trips = w.state.cities[idx].trips.loaded
+            do_alerts = true
+        }
+        if tr_snapshot_sync_vehicles(mut w.state.cities[idx], def, now_epoch) {
+            do_veh = true
+        }
+        if tr_snapshot_sync_trips(mut w.state.cities[idx], def, now_epoch) {
+            do_trips = true
+            if city == "toronto" { do_veh = true }
+            if w.state.cities[idx].vehicles.loaded { do_veh = true }
+        }
+        if def.alerts_supported && tr_snapshot_sync_alerts(mut w.state.cities[idx], def, now_epoch) {
+            do_alerts = true
+        }
+        if w.retry.contains_str(city.clone()) {
+            if w.state.cities[idx].static_cache.loaded { do_static = true }
+            if w.state.cities[idx].vehicles.loaded { do_veh = true }
+            if w.state.cities[idx].trips.loaded { do_trips = true }
+            if w.state.cities[idx].alerts.loaded || !def.alerts_supported { do_alerts = true }
+        }
+        // First-time static publish handled above; also publish if snapshots arrived before static was loaded.
+        if w.state.cities[idx].static_cache.loaded && static_ep == 0 && last_static == 0 {
+            // no-op
+        }
+        if do_static || do_veh || do_trips || do_alerts {
+            let summary = true
+            tr_worker_render_city(mut w, idx, def, now_epoch, do_static, do_veh, do_trips, do_alerts, summary)
+        } else if tr_file_exists("${TR_READY_BASE}/${city}/current.json") == false && w.state.cities[idx].static_cache.loaded {
+            // Ensure initial summary/pointer even with no live snapshots yet.
+            let dirty_v = w.state.cities[idx].vehicles.loaded
+            let dirty_t = w.state.cities[idx].trips.loaded
+            let dirty_a = w.state.cities[idx].alerts.loaded || !def.alerts_supported
+            tr_worker_render_city(mut w, idx, def, now_epoch, false, dirty_v, dirty_t, dirty_a, true)
+        }
+    }
+}
+
+// ------------------------------------------------------------ server-side transit serving
+
+fn tr_loading_response(city: str, kind: str) -> Response {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("city", city)
+    w.field_str("loading", "true")
+    w.field_str("error", "transit data loading")
+    w.end_object()
+    let _ = kind
+    Response.json_text(503, w.finish())
+}
+
+fn tr_serve_ready_city_file(base_dir: str, base: str, accept: str) -> Option<Response> needs { std.sys.Fs } {
+    let path = "${base_dir}/${base}"
+    tr_serve_ready_json_path(path, "application/json; charset=utf-8", accept)
+}
+
+fn tr_read_small_text(path: str) -> str needs { std.sys.Fs } {
+    let o = tr_read_text_opt(path)
+    if o is .Some(s) { s } else { "".clone() }
+}
+
+fn tr_find_index_record(idx: [u8], hash: u64, rec_size: u64) -> Option<u64> {
+    if rec_size == 0 || idx.len() < rec_size { return .None }
+    let n = idx.len() / rec_size
+    let lo = 0
+    let hi = n
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        let off = mid * rec_size
+        let h = read_u64_le(idx, off)
+        if h == hash { return .Some(off) }
+        if h < hash { lo = mid + 1 } else { hi = mid }
+    }
+    .None
+}
+
+fn tr_read_slice_try(path: str, off: u64, len: u64) -> Vec<u8> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, std.sys.OpenHow.Read)?
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.Fs.read_exact_at(fd, off, len)?
+}
+
+/// Read exactly one slice from `path` with pread; never loads the whole file.
+fn tr_read_slice(path: str, off: u64, len: u64) -> Option<Vec<u8>> needs { std.sys.Fs } {
+    if len == 0 { return .Some([]) }
+    let out: Option<Vec<u8>> = try {
+        .Some(tr_read_slice_try(path, off, len)?)
+    } catch {
+        std.sys.IoError { .. } => .None
+    }
+    out
+}
+
+pub fn tr_handle_city_ready(mut state: TransitState, city: str, action: str, item: str, force: bool, now_epoch: u64, accept: str) -> Response needs { std.sys.Fs } {
+    let idx_opt = transit_state_city_idx(state, city)
+    if idx_opt is .None { return json_error(404, "unknown city") }
+    let city_idx = idx_opt ?? 0
+    let def_opt = transit_city_def(state, city)
+    if def_opt is .None { return json_error(404, "unknown city") }
+    let def = def_opt ?? TransitCityDef {
+        id: "", name: "", agency: "", provider_short: "", province: "", timezone: "", attribution: "", license_url: "",
+        source_urls: [], modes: [], metro_m: 0.0, street_m: 0.0, lon_min: 0.0, lon_max: 0.0, lat_min: 0.0, lat_max: 0.0,
+        vehicle_urls: [], trip_urls: [], alert_urls: [], alerts_supported: false, static_urls: [], note: "",
+    }
+    let ptr = tr_read_ready_pointer(city)
+    let base_dir = tr_ready_city_base(city, ptr)
+    let resp: Option<Response> = .None
+    if action == "summary" {
+        if ptr.summary_ready {
+            resp = tr_serve_ready_city_file(base_dir.clone(), "summary.json", accept)
+        }
+        if resp is .None {
+            // immediate lightweight loading summary from registry metadata
+            let w = std.json.Writer.new()
+            w.begin_object()
+            tr_write_city_common(mut w, def)
+            w.field_str("city", city)
+            w.key("static")
+            w.begin_object()
+            w.field_bool("ready", false)
+            w.field_u64("stops_count", 0)
+            w.field_u64("routes_count", 0)
+            w.field_null("fetched_at")
+            w.field_bool("stale", false)
+            w.field_u64("ttl_s", TRANSIT_STATIC_TTL)
+            w.key("source_urls")
+            tr_write_str_array(mut w, def.static_urls)
+            w.field_str("error", "loading")
+            w.end_object()
+            w.key("live")
+            w.begin_object()
+            w.field_bool("configured", true)
+            w.field_null("last_updated")
+            w.field_bool("ok", false)
+            w.field_str("note", "loading")
+            w.end_object()
+            w.field_bool("loading", true)
+            w.end_object()
+            let body = w.finish()
+            resp = .Some(Response.json_text(200, body))
+            tr_ready_marker_refresh("transit-${city}")
+        }
+    } else if action == "vehicles" {
+        if ptr.vehicles_ready {
+            resp = tr_serve_ready_city_file(base_dir.clone(), "vehicles.json", accept)
+        }
+        if resp is .None {
+            let w = std.json.Writer.new()
+            w.begin_object()
+            w.field_str("city", city)
+            w.field_str("updated", "")
+            w.field_str("fetched_at", "")
+            w.field_bool("stale", true)
+            w.key("vehicles")
+            w.begin_array()
+            w.end_array()
+            w.key("counts")
+            w.begin_object()
+            w.field_u64("total", 0)
+            w.key("by_mode")
+            w.begin_object()
+            w.end_object()
+            w.end_object()
+            w.key("notices")
+            w.begin_array()
+            w.str("loading live data")
+            w.end_array()
+            w.field_bool("loading", true)
+            w.end_object()
+            resp = .Some(Response.json_text(200, w.finish()))
+            tr_ready_marker_refresh("transit-${city}")
+        }
+    } else if action == "alerts" {
+        if ptr.alerts_ready {
+            resp = tr_serve_ready_city_file(base_dir.clone(), "alerts.json", accept)
+        }
+        if resp is .None {
+            let w = std.json.Writer.new()
+            w.begin_object()
+            w.field_str("city", city)
+            w.field_str("updated", "")
+            w.field_str("fetched_at", "")
+            w.field_bool("stale", true)
+            w.field_bool("supported", def.alerts_supported)
+            w.key("alerts")
+            w.begin_array()
+            w.end_array()
+            w.field_u64("count", 0)
+            if def.alerts_supported {
+                w.key("notices")
+                w.begin_array()
+                w.str("loading live data")
+                w.end_array()
+                tr_ready_marker_refresh("transit-${city}")
+            }
+            w.field_bool("loading", true)
+            w.end_object()
+            resp = .Some(Response.json_text(200, w.finish()))
+        }
+    } else if action == "alert" {
+        if !def.alerts_supported { return json_error(404, "alert not found") }
+        if !ptr.alerts_ready {
+            tr_ready_marker_refresh("transit-${city}")
+            return tr_loading_response(city, "alert")
+        }
+        let hash = tr_hash_hex(item.clone())
+        let path = "${base_dir}/alerts/${hash}.json"
+        resp = tr_serve_ready_json_path(path, "application/json; charset=utf-8", accept)
+        if resp is .None {
+            return json_error(404, "alert not found")
+        }
+    } else if action == "stops" || action == "routes" {
+        if !ptr.static_ready {
+            return tr_loading_response(city, action)
+        }
+        let file = if action == "stops" { "stops.json" } else { "routes.json" }
+        resp = tr_serve_ready_city_file(base_dir.clone(), file, accept)
+        if resp is .None {
+            return tr_loading_response(city, action)
+        }
+    } else if action == "route" {
+        if !ptr.static_ready {
+            return tr_loading_response(city, "route")
+        }
+        let hash = tr_hash_hex(item.clone())
+        let path = "${base_dir}/routes-detail/${hash}.json"
+        resp = tr_serve_ready_json_path(path, "application/json; charset=utf-8", accept)
+        if resp is .None {
+            return json_error(404, "route not found")
+        }
+    } else if action == "arrivals" {
+        if !ptr.static_ready {
+            return tr_loading_response(city, "arrivals")
+        }
+        let hash = tr_hash_u64(item.clone())
+        // Cache the compact binary indexes per published generation; the
+        // multi-MB blob itself is only read via a single pread slice.
+        let cache_ok = state.cities[city_idx].ready_arrivals_gen == ptr.generation && state.cities[city_idx].ready_arrivals_base == base_dir
+        if !cache_ok {
+            let sidx_opt = tr_fs_read("${base_dir}/stops.idx")
+            let aidx_opt = tr_fs_read("${base_dir}/arrivals.idx")
+            state.cities[city_idx].ready_arrivals_gen = ptr.generation
+            state.cities[city_idx].ready_arrivals_base = base_dir.clone()
+            state.cities[city_idx].ready_arrivals_stops_idx = if sidx_opt is .Some(v) { v } else { [] }
+            state.cities[city_idx].ready_arrivals_idx = if aidx_opt is .Some(v) { v } else { [] }
+        }
+        let stops_idx_view = state.cities[city_idx].ready_arrivals_stops_idx.view_of()
+        let stop_pos_opt = tr_find_index_record(stops_idx_view, hash, 20)
+        let stop_frag_opt: Option<str> = .None
+        if stop_pos_opt is .Some(pos) {
+            let data_off = read_u64_le(stops_idx_view, pos + 8)
+            let data_len = read_u32_le(stops_idx_view, pos + 16).to_u64()
+            if tr_read_slice("${base_dir}/stops.frag", data_off, data_len) is .Some(data) {
+                let s_opt: Option<str> = try {
+                    .Some(std.bytes.to_str(data)?.clone())
+                } catch {
+                    std.Malformed { .. } => .None
+                }
+                stop_frag_opt = s_opt
+            }
+        }
+        if stop_frag_opt is .None {
+            return json_error(404, "stop not found")
+        }
+        if ptr.trips_ready {
+            let arrivals_idx_view = state.cities[city_idx].ready_arrivals_idx.view_of()
+            let pos_opt = tr_find_index_record(arrivals_idx_view, hash, 32)
+            if pos_opt is .Some(p) {
+                let raw_off = read_u64_le(arrivals_idx_view, p + 8)
+                let raw_len = read_u32_le(arrivals_idx_view, p + 16).to_u64()
+                let gz_off = read_u64_le(arrivals_idx_view, p + 20)
+                let gz_len = read_u32_le(arrivals_idx_view, p + 28).to_u64()
+                let enc = choose_encoding(accept)
+                let use_gz = (enc == 1 || (enc == 2 && accepts_gzip(accept))) && gz_len > 0
+                let slice = if use_gz {
+                    tr_read_slice("${base_dir}/arrivals.bin", gz_off, gz_len)
+                } else {
+                    tr_read_slice("${base_dir}/arrivals.bin", raw_off, raw_len)
+                }
+                if slice is .Some(data) {
+                    let r0 = Response.bytes(200, "application/json; charset=utf-8", data, true)
+                    if use_gz {
+                        resp = .Some(r0.with_encoding("gzip"))
+                    } else if accepts_gzip(accept) && r0.body.len() < 8192 {
+                        resp = .Some(gzip_dynamic(r0, true))
+                    } else {
+                        resp = .Some(r0)
+                    }
+                }
+            }
+        }
+        if resp is .None {
+            let stop_frag = stop_frag_opt ?? ""
+            let meta_frag = tr_read_small_text("${base_dir}/trips-meta.json")
+            let body = std.bytes.Bytes.with_capacity(512)
+            body.push_str("{\"city\":\"")
+            body.push_str(city)
+            body.push_str("\",\"stop\":")
+            body.push_str(stop_frag)
+            if meta_frag.is_empty() {
+                body.push_str(",\"updated\":\"\",\"fetched_at\":\"\",\"stale\":true,\"arrivals\":[],\"count\":0,\"loading\":true")
+            } else {
+                body.push_str(",")
+                body.push_str(meta_frag)
+                body.push_str(",\"arrivals\":[],\"count\":0")
+            }
+            body.push_str("}")
+            resp = .Some(Response.json_text(200, body.to_str() ?? ""))
+            if !ptr.trips_ready { tr_ready_marker_refresh("transit-${city}") }
+        }
+    }
+    let r = if resp is .Some(x) { x } else { tr_loading_response(city, action) }
+    let rgen = if ptr.generation > 0 { r.with_extra_header("X-Data-Generation", "${ptr.generation}") } else { r }
+    let r2 = if force {
+        tr_ready_marker_refresh("transit-${city}")
+        rgen.with_extra_header("X-Refreshing", "1")
+    } else { rgen }
+    let _ = now_epoch
+    r2
+}

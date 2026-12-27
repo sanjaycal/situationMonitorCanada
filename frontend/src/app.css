@@ -1,0 +1,136 @@
+:root {
+  --bg: #f4f3ee;
+  --panel: #ffffff;
+  --panel-hi: #f0f7f2;
+  --line: #dcd9cf;
+  --line-soft: #ebe8e0;
+  --text: #1b211d;
+  --dim: #63706a;
+  --accent: #0b7a3d;
+  --accent-dim: #9ec9ae;
+  --up: #0b7a3d;
+  --down: #b3261e;
+  --left-w: 360px;
+  --right-w: 380px;
+}
+
+* {
+  box-sizing: border-box;
+  border-radius: 0 !important;
+  scrollbar-width: thin;
+  scrollbar-color: var(--line) transparent;
+}
+
+html,
+body {
+  margin: 0;
+  padding: 0;
+  height: 100%;
+  background: var(--bg);
+  color: var(--text);
+  font-family: 'Share Tech Mono', 'Courier New', monospace;
+  font-size: 16px;
+  -webkit-font-smoothing: antialiased;
+  overflow: hidden;
+  overscroll-behavior: none;
+}
+
+#app {
+  height: 100%;
+}
+
+button {
+  font-family: inherit;
+  color: inherit;
+}
+
+::-webkit-scrollbar {
+  width: 8px;
+  height: 8px;
+}
+
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+::-webkit-scrollbar-thumb {
+  background: var(--line);
+  border: 2px solid var(--panel);
+}
+
+::-webkit-scrollbar-thumb:hover {
+  background: var(--accent-dim);
+}
+
+/* Small uppercase letter-spaced label used throughout both panels. */
+.micro {
+  font-size: 0.62rem;
+  letter-spacing: 0.14em;
+  text-transform: uppercase;
+  color: var(--dim);
+}
+
+/* Square bare button (panel close, etc.). */
+.sq-btn {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 1.6rem;
+  height: 1.6rem;
+  padding: 0;
+  font: inherit;
+  font-size: 1.05rem;
+  line-height: 1;
+  color: var(--dim);
+  background: transparent;
+  border: 1px solid var(--line);
+  cursor: pointer;
+}
+
+.sq-btn:hover,
+.sq-btn:focus-visible {
+  color: var(--accent);
+  border-color: var(--accent);
+  background: var(--panel-hi);
+  outline: none;
+}
+
+/* Text that is drawn twice so it can change colour half way along, at the
+   edge of the coloured part of a bar. Copied from byelectionView. */
+.bar-wrap {
+  position: relative;
+  display: inline-block;
+  max-width: 100%;
+}
+
+.bar-under,
+.bar-over {
+  display: inline;
+  white-space: nowrap;
+}
+
+/* The over copy keeps the full width of the box and is clipped at the fill
+   edge, so both copies lay out identically (otherwise right-aligned numbers
+   re-flow and land under different pixels). Both copies use ellipsis so the
+   truncation matches. */
+.bar-over {
+  position: absolute;
+  left: 0;
+  top: 0;
+  width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  clip-path: inset(0 calc(100% - var(--visible, 0px)) 0 0);
+  color: var(--on-fill);
+  pointer-events: none;
+}
+
+::selection {
+  background: var(--accent);
+  color: #ffffff;
+}
+
+a {
+  color: var(--accent);
+}

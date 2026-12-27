@@ -1,0 +1,542 @@
+namespace backend
+
+// ------------------------------------------------------------ request parsing
+
+/// Index of the "\r\n\r\n" that ends the request head, or `data.len()` when
+/// the head is still incomplete.
+pub fn find_header_end(data: [u8]) -> u64 {
+    let at = std.bytes.find(data, 0, data.len(), b"\r\n\r\n")
+    if at == data.len() { data.len() } else { at }
+}
+
+/// Parse `METHOD target HTTP/1.1` into (method, target, version).
+pub fn parse_request_line(line: str) -> Option<(str, str, str)> {
+    let parts = line.split(" ")
+    if parts.len() != 3 {
+        return .None
+    }
+    let method = parts[0].clone()
+    let target = parts[1].clone()
+    let version = parts[2].clone()
+    if method.is_empty() || target.is_empty() || !version.starts_with("HTTP/") {
+        return .None
+    }
+    .Some((method, target, version))
+}
+
+/// Split `/path?query` into owned path and query strings (query may be empty).
+pub fn split_target(target: str) -> (str, str) {
+    let q = target.find("?") ?? target.len()
+    let path: str = target[..q].clone()
+    if q < target.len() {
+        (path, target[q + 1..].clone())
+    } else {
+        (path, "")
+    }
+}
+
+fn hex_digit(c: u8) -> Option<u8> {
+    if c >= '0' && c <= '9' {
+        .Some(c - '0')
+    } else if c >= 'a' && c <= 'f' {
+        .Some(c - 'a' + 10)
+    } else if c >= 'A' && c <= 'F' {
+        .Some(c - 'A' + 10)
+    } else {
+        .None
+    }
+}
+
+/// Percent-decode a URL component; `+` becomes a space when `plus_as_space`.
+/// Returns `.None` for malformed escapes or invalid UTF-8.
+pub fn percent_decode(raw: str, plus_as_space: bool) -> Option<str> {
+    let out = std.bytes.Bytes.with_capacity(raw.len())
+    let n = raw.len()
+    let i: u64 = 0
+    while i < n {
+        let c = raw.byte(i)
+        if c == '%' {
+            if i + 2 >= n {
+                return .None
+            }
+            let hi = hex_digit(raw.byte(i + 1))
+            let lo = hex_digit(raw.byte(i + 2))
+            if hi is .Some(h) && lo is .Some(l) {
+                out.push_byte((h << 4) | l)
+                i += 3
+            } else {
+                return .None
+            }
+        } else if plus_as_space && c == '+' {
+            out.push_byte(' ')
+            i += 1
+        } else {
+            out.push_byte(c)
+            i += 1
+        }
+    }
+    let decoded: Option<str> = try {
+        .Some(out.to_str()?)
+    } catch {
+        std.Malformed { .. } => .None
+    }
+    decoded
+}
+
+/// First value of query parameter `key` (form-urlencoded), or `.None`.
+pub fn query_param(query: str, key: str) -> Option<str> {
+    if query.is_empty() {
+        return .None
+    }
+    for pair in query.split("&") {
+        if pair.is_empty() {
+            continue
+        }
+        let eq = pair.find("=") ?? pair.len()
+        if pair[..eq] == key {
+            if eq < pair.len() {
+                return percent_decode(pair[eq + 1..], true)
+            }
+            return .Some("")
+        }
+    }
+    .None
+}
+
+pub fn query_is(query: str, key: str, value: str) -> bool {
+    if query_param(query, key) is .Some(v) {
+        v == value
+    } else {
+        false
+    }
+}
+
+/// Parse a finite `f64` query value.
+pub fn parse_finite_f64(text: str) -> Option<f64> {
+    let trimmed = text.trim()
+    if trimmed.is_empty() {
+        return .None
+    }
+    let parsed: Option<f64> = try {
+        .Some(std.num.parse_f64(trimmed)?)
+    } catch {
+        std.Malformed { .. } => .None
+    }
+    if parsed is .Some(v) {
+        if v.is_finite() {
+            .Some(v)
+        } else {
+            .None
+        }
+    } else {
+        .None
+    }
+}
+
+// ------------------------------------------------------------ static paths
+
+/// Sanitise a static request path into a path relative to the dist root.
+/// Rejects traversal (`..` segments), NUL bytes, backslashes, malformed
+/// percent escapes, and multi-slash / encoded-leading-slash forms such as
+/// `//etc/passwd` or `/%2fetc%2fpasswd` (which must never become absolute).
+pub fn static_rel_path(raw_path: str) -> Option<str> {
+    let .Some(decoded) = percent_decode(raw_path, false) else { return .None }
+    if decoded.starts_with("//") {
+        return .None
+    }
+    let rel: str = decoded
+    while rel.starts_with("/") {
+        rel = rel[1..].clone()
+    }
+    if rel.starts_with("/") {
+        return .None
+    }
+    if rel.is_empty() {
+        return .Some("index.html")
+    }
+    for i in 0..rel.len() {
+        let c = rel.byte(i)
+        if c == '\0' || c == '\\' {
+            return .None
+        }
+    }
+    for seg in rel.split("/") {
+        if seg == ".." {
+            return .None
+        }
+    }
+    .Some(rel)
+}
+
+/// Resolve a cleaned relative path under the dist root. Rejects anything that
+/// is not strictly relative (leading slash, `..` segments, backslashes) so
+/// `std.path.join` can never replace the dist prefix with an absolute path.
+pub fn static_target(dist: str, rel: str) -> Option<str> {
+    if rel.is_empty() || rel.starts_with("/") || rel.contains("\\") {
+        return .None
+    }
+    for seg in rel.split("/") {
+        if seg == ".." {
+            return .None
+        }
+    }
+    .Some(std.path.join(dist, rel))
+}
+
+/// Whether a missing path falls back to index.html: only extension-less paths
+/// do; a missing asset such as `/assets/app.js` is a 404.
+pub fn is_spa_fallback(rel: str) -> bool {
+    let slash = rel.rfind("/") ?? 0
+    let base = if rel.contains("/") { rel[slash + 1..] } else { rel }
+    !base.contains(".")
+}
+
+/// Whether a missing static path must be a 404 (missing assets, or any last
+/// segment with an extension) rather than falling back to index.html.
+pub fn is_static_404(rel: str) -> bool {
+    if rel == "assets" || rel.starts_with("assets/") {
+        return true
+    }
+    !is_spa_fallback(rel)
+}
+
+fn ascii_lower(c: u8) -> u8 {
+    if c >= 'A' && c <= 'Z' { c + 32 } else { c }
+}
+
+fn ext_matches(ext: str, lower: str) -> bool {
+    if ext.len() != lower.len() {
+        return false
+    }
+    for i in 0..ext.len() {
+        if ascii_lower(ext.byte(i)) != lower.byte(i) {
+            return false
+        }
+    }
+    true
+}
+
+/// Content-Type for a static file path by its extension.
+pub fn mime_for(path: str) -> str {
+    let slash = path.rfind("/") ?? 0
+    let base = if path.contains("/") { path[slash + 1..] } else { path }
+    let dot = base.rfind(".") ?? base.len()
+    if dot >= base.len() {
+        return "application/octet-stream"
+    }
+    let ext = base[dot + 1..]
+    if ext_matches(ext, "html") || ext_matches(ext, "htm") {
+        "text/html; charset=utf-8"
+    } else if ext_matches(ext, "js") || ext_matches(ext, "mjs") {
+        "text/javascript; charset=utf-8"
+    } else if ext_matches(ext, "css") {
+        "text/css; charset=utf-8"
+    } else if ext_matches(ext, "svg") {
+        "image/svg+xml"
+    } else if ext_matches(ext, "png") {
+        "image/png"
+    } else if ext_matches(ext, "jpg") || ext_matches(ext, "jpeg") {
+        "image/jpeg"
+    } else if ext_matches(ext, "ico") {
+        "image/x-icon"
+    } else if ext_matches(ext, "json") {
+        "application/json; charset=utf-8"
+    } else if ext_matches(ext, "map") {
+        "application/json"
+    } else if ext_matches(ext, "woff") {
+        "font/woff"
+    } else if ext_matches(ext, "woff2") {
+        "font/woff2"
+    } else if ext_matches(ext, "txt") {
+        "text/plain; charset=utf-8"
+    } else {
+        "application/octet-stream"
+    }
+}
+
+// ------------------------------------------------------------ responses
+
+pub const CACHE_IMMUTABLE: str = "public, max-age=31536000, immutable"
+pub const CACHE_STATIC: str = "no-cache"
+pub const CACHE_API_DATA: str = "public, max-age=3600"
+pub const CACHE_DYNAMIC: str = "no-store"
+
+pub struct Response {
+    status: u16
+    content_type: str
+    body: Vec<u8>
+    api: bool
+    cache_control: str
+    content_encoding: str
+    vary: bool
+    server_timing: str
+    extra_headers: Vec<(str, str)>
+}
+
+pub fn Response.with_server_timing(move r: Response, value: str) -> Response {
+    r.server_timing = value.clone()
+    r
+}
+
+pub fn Response.with_extra_header(move r: Response, name: str, value: str) -> Response {
+    r.extra_headers.push((name.clone(), value.clone()))
+    r
+}
+
+pub fn Response.with_cache(move r: Response, cache: str) -> Response {
+    r.cache_control = cache.clone()
+    r
+}
+
+pub fn Response.with_encoding(move r: Response, encoding: str) -> Response {
+    r.content_encoding = encoding.clone()
+    r.vary = true
+    r
+}
+
+pub fn Response.with_vary(move r: Response) -> Response {
+    r.vary = true
+    r
+}
+
+pub fn status_text(code: u16) -> str {
+    if code == 200 {
+        "OK"
+    } else if code == 204 {
+        "No Content"
+    } else if code == 400 {
+        "Bad Request"
+    } else if code == 404 {
+        "Not Found"
+    } else if code == 405 {
+        "Method Not Allowed"
+    } else if code == 500 {
+        "Internal Server Error"
+    } else if code == 503 {
+        "Service Unavailable"
+    } else {
+        "OK"
+    }
+}
+
+pub fn Response.bytes(status: u16, content_type: str, move body: Vec<u8>, api: bool) -> Response {
+    Response {
+        status,
+        content_type: content_type.clone(),
+        body,
+        api,
+        cache_control: CACHE_DYNAMIC,
+        content_encoding: "",
+        vary: false,
+        server_timing: "",
+        extra_headers: [],
+    }
+}
+
+pub fn Response.text(status: u16, content_type: str, body: str) -> Response {
+    Response {
+        status,
+        content_type: content_type.clone(),
+        body: std.bytes.of_str(body),
+        api: false,
+        cache_control: CACHE_DYNAMIC,
+        content_encoding: "",
+        vary: false,
+        server_timing: "",
+        extra_headers: [],
+    }
+}
+
+pub fn Response.json_text(status: u16, body: str) -> Response {
+    Response {
+        status,
+        content_type: "application/json; charset=utf-8",
+        body: std.bytes.of_str(body),
+        api: true,
+        cache_control: CACHE_DYNAMIC,
+        content_encoding: "",
+        vary: false,
+        server_timing: "",
+        extra_headers: [],
+    }
+}
+
+/// Compact `{"error":"..."}` response body with proper JSON escaping.
+pub fn error_json(message: str) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("error", message)
+    w.end_object()
+    w.finish()
+}
+
+pub fn json_error(status: u16, message: str) -> Response {
+    Response.json_text(status, error_json(message))
+}
+
+/// Serialise a response with exact Content-Length (body omitted for HEAD).
+pub fn encode_response(move resp: Response, head_only: bool) -> Vec<u8> {
+    let head = std.bytes.Bytes.with_capacity(256 + resp.body.len())
+    head.push_str("HTTP/1.1 ")
+    head.push_u64(resp.status.to_u64())
+    head.push_str(" ")
+    head.push_str(status_text(resp.status))
+    head.push_str("\r\nContent-Type: ")
+    head.push_str(resp.content_type)
+    head.push_str("\r\nContent-Length: ")
+    head.push_u64(resp.body.len())
+    if resp.content_encoding.len() > 0 {
+        head.push_str("\r\nContent-Encoding: ")
+        head.push_str(resp.content_encoding)
+    }
+    if resp.vary {
+        head.push_str("\r\nVary: Accept-Encoding")
+    }
+    if resp.server_timing.len() > 0 {
+        head.push_str("\r\nServer-Timing: ")
+        head.push_str(resp.server_timing)
+    }
+    for i in 0..resp.extra_headers.len() {
+        head.push_str("\r\n")
+        head.push_str(resp.extra_headers[i].0)
+        head.push_str(": ")
+        head.push_str(resp.extra_headers[i].1)
+    }
+    head.push_str("\r\nCache-Control: ")
+    head.push_str(resp.cache_control)
+    head.push_str("\r\n")
+    if resp.api {
+        head.push_str("Access-Control-Allow-Origin: *\r\n")
+    }
+    if resp.status == 405 {
+        head.push_str("Allow: GET, HEAD\r\n")
+    }
+    head.push_str("Connection: close\r\n\r\n")
+    if !head_only {
+        head.push_bytes(resp.body)
+    }
+    std.bytes.Bytes.into_vec(move head)
+}
+
+// ------------------------------------------------------------ content encoding
+
+fn token_eq_ci(tok: str, lower: str) -> bool {
+    if tok.len() != lower.len() {
+        return false
+    }
+    for i in 0..tok.len() {
+        if ascii_lower(tok.byte(i)) != lower.byte(i) {
+            return false
+        }
+    }
+    true
+}
+
+/// Effective q-values `(br, gzip)` from an `Accept-Encoding` header. An
+/// explicit token's q wins (including q=0); otherwise `*` applies; absent = 0.
+pub fn parse_accept_encoding(header: str) -> (f64, f64) {
+    let q_br = -1.0
+    let q_gzip = -1.0
+    let q_star = -1.0
+    for item in header.split(",") {
+        let trimmed = item.trim()
+        if trimmed.is_empty() {
+            continue
+        }
+        let semi = trimmed.find(";") ?? trimmed.len()
+        let token: str = trimmed[..semi].trim().clone()
+        let q = 1.0
+        if semi < trimmed.len() {
+            let params: str = trimmed[semi + 1..].clone()
+            for param in params.split(";") {
+                let p = param.trim()
+                if p.len() >= 2 && ascii_lower(p.byte(0)) == 'q' && p.byte(1) == '=' {
+                    let parsed = parse_finite_f64(p[2..].trim())
+                    if parsed is .Some(v) {
+                        q = v
+                    }
+                }
+            }
+        }
+        if token_eq_ci(token, "br") {
+            q_br = q
+        } else if token_eq_ci(token, "gzip") || token_eq_ci(token, "x-gzip") {
+            q_gzip = q
+        } else if token == "*" {
+            q_star = q
+        }
+    }
+    let b = if q_br >= 0.0 {
+        q_br
+    } else if q_star >= 0.0 {
+        q_star
+    } else {
+        0.0
+    }
+    let g = if q_gzip >= 0.0 {
+        q_gzip
+    } else if q_star >= 0.0 {
+        q_star
+    } else {
+        0.0
+    }
+    (b, g)
+}
+
+/// Pick a content encoding for precompressed files: 2 = br, 1 = gzip, 0 = identity.
+pub fn choose_encoding(header: str) -> u8 {
+    let q = parse_accept_encoding(header)
+    if q.0 > 0.0 {
+        2
+    } else if q.1 > 0.0 {
+        1
+    } else {
+        0
+    }
+}
+
+/// Whether on-the-fly gzip is acceptable for this `Accept-Encoding` header.
+pub fn accepts_gzip(header: str) -> bool {
+    let q = parse_accept_encoding(header)
+    q.1 > 0.0
+}
+
+/// Value of request header `name_lower` (case-insensitive); multiple headers are
+/// joined with ", ". Returns "" when absent.
+pub fn header_value(lines: [str], name_lower: str) -> str {
+    let out = ""
+    for i in 1..lines.len() {
+        let line = lines[i]
+        let colon = line.find(":") ?? line.len()
+        if colon >= line.len() {
+            continue
+        }
+        let key = line[..colon].trim()
+        if token_eq_ci(key, name_lower) {
+            let val = line[colon + 1..].trim()
+            if out.len() > 0 {
+                out.push(", ")
+            }
+            out.push(val)
+        }
+    }
+    out
+}
+
+/// Gzip a dynamic 200 response on the fly when the client accepts gzip.
+pub fn gzip_dynamic(move resp: Response, accept_gzip: bool) -> Response {
+    let r = resp
+    if r.status != 200 {
+        return r
+    }
+    if r.content_encoding.len() > 0 {
+        return r
+    }
+    r.vary = true
+    if accept_gzip && r.body.len() >= 64 {
+        let gz = std.compress.gzip.compress(r.body)
+        r.body = gz
+        r.content_encoding = "gzip"
+    }
+    r
+}

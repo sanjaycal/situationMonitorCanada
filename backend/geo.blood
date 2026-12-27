@@ -1,0 +1,313 @@
+namespace backend
+
+/// A 2D point in LCC map space (metres, origin-relative).
+@derive(Copy)
+pub struct Pt {
+    x: f64
+    y: f64
+}
+
+pub const PI: f64 = 3.141592653589793
+/// Map-space origin subtracted from Elections Canada LCC false easting/northing.
+pub const ORIGIN_X: f64 = 6338679.0
+pub const ORIGIN_Y: f64 = 3370939.0
+
+/// Precomputed Lambert Conformal Conic (2SP, GRS80) constants used by
+/// Elections Canada's 2025 federal election geometry.
+@derive(Copy)
+pub struct Lcc {
+    e: f64
+    lon0: f64
+    n: f64
+    f_const: f64
+    rho0: f64
+}
+
+fn m_fn(e2: f64, phi: f64) -> f64 {
+    let s = phi.sin()
+    phi.cos() / (1.0 - e2 * s * s).sqrt()
+}
+
+fn t_fn(e: f64, phi: f64) -> f64 {
+    let s = phi.sin()
+    let ratio = (1.0 - e * s) / (1.0 + e * s)
+    (PI / 4.0 - phi / 2.0).tan() / ratio.pow(e / 2.0)
+}
+
+pub fn Lcc.new() -> Lcc {
+    let a = 6378137.0
+    let f = 1.0 / 298.257222101
+    let e2 = 2.0 * f - f * f
+    let e = e2.sqrt()
+    let lat0 = 63.390675 * PI / 180.0
+    let lon0 = -91.86666666666666 * PI / 180.0
+    let lat1 = 49.0 * PI / 180.0
+    let lat2 = 77.0 * PI / 180.0
+    let m1 = m_fn(e2, lat1)
+    let m2 = m_fn(e2, lat2)
+    let t0 = t_fn(e, lat0)
+    let t1 = t_fn(e, lat1)
+    let t2 = t_fn(e, lat2)
+    let n = (m1.ln() - m2.ln()) / (t1.ln() - t2.ln())
+    let f_const = m1 / (n * t1.pow(n))
+    let rho0 = a * f_const * t0.pow(n)
+    Lcc { e, lon0, n, f_const, rho0 }
+}
+
+/// Project lon/lat degrees to origin-relative LCC map space.
+pub fn project(lcc: Lcc, lon: f64, lat: f64) -> Pt {
+    let phi = lat * PI / 180.0
+    let lam = lon * PI / 180.0
+    let rho = 6378137.0 * lcc.f_const * t_fn(lcc.e, phi).pow(lcc.n)
+    let theta = lcc.n * (lam - lcc.lon0)
+    let x = 6200000.0 + rho * theta.sin()
+    let y = 3000000.0 + lcc.rho0 - rho * theta.cos()
+    Pt { x: x - ORIGIN_X, y: y - ORIGIN_Y }
+}
+
+// ------------------------------------------------------------ simplification
+
+fn perp_dist_sq(p: Pt, a: Pt, b: Pt) -> f64 {
+    let dx = b.x - a.x
+    let dy = b.y - a.y
+    let px = p.x - a.x
+    let py = p.y - a.y
+    let len_sq = dx * dx + dy * dy
+    if len_sq == 0.0 {
+        return px * px + py * py
+    }
+    let t = (px * dx + py * dy) / len_sq
+    if t < 0.0 {
+        t = 0.0
+    } else if t > 1.0 {
+        t = 1.0
+    }
+    let cx = px - t * dx
+    let cy = py - t * dy
+    cx * cx + cy * cy
+}
+
+/// Douglas-Peucker on a closed ring of points (no repeated closing point).
+/// The ring is treated as a chain that starts and ends at `points[0]`.
+pub fn simplify_closed(points: [Pt], tolerance: f64) -> Vec<Pt> {
+    let n = points.len()
+    let out: Vec<Pt> = []
+    if n <= 3 {
+        for p in points {
+            out.push(p)
+        }
+        return out
+    }
+    let closed: Vec<Pt> = []
+    for p in points {
+        closed.push(p)
+    }
+    closed.push(points[0])
+    let keep: Vec<u8> = []
+    for _ in 0..closed.len() {
+        keep.push(0)
+    }
+    let last = closed.len() - 1
+    keep[0] = 1
+    keep[last] = 1
+    let tol_sq = tolerance * tolerance
+    let stack: Vec<(u64, u64)> = []
+    stack.push((0, last))
+    while stack.len() > 0 {
+        let top = stack.len() - 1
+        let pair = stack[top]
+        stack.truncate(top)
+        let first = pair.0
+        let end = pair.1
+        let best_d = -1.0
+        let best: Option<u64> = .None
+        let i = first + 1
+        while i < end {
+            let d = perp_dist_sq(closed[i], closed[first], closed[end])
+            if d > best_d {
+                best_d = d
+                best = .Some(i)
+            }
+            i += 1
+        }
+        if best is .Some(idx) && best_d > tol_sq {
+            keep[idx] = 1
+            stack.push((first, idx))
+            stack.push((idx, end))
+        }
+    }
+    for i in 0..last {
+        if keep[i] != 0 {
+            out.push(closed[i])
+        }
+    }
+    out
+}
+
+// ------------------------------------------------------------ ear clipping
+
+fn cross(a: Pt, b: Pt, c: Pt) -> f64 {
+    (b.x - a.x) * (c.y - a.y) - (b.y - a.y) * (c.x - a.x)
+}
+
+/// Signed area of an open ring; positive means counter-clockwise.
+pub fn signed_area(pts: [Pt]) -> f64 {
+    let n = pts.len()
+    let area = 0.0
+    for i in 0..n {
+        let j = (i + 1) % n
+        area += pts[i].x * pts[j].y - pts[j].x * pts[i].y
+    }
+    area / 2.0
+}
+
+fn point_in_triangle(p: Pt, a: Pt, b: Pt, c: Pt) -> bool {
+    cross(a, b, p) >= -1e-9 && cross(b, c, p) >= -1e-9 && cross(c, a, p) >= -1e-9
+}
+
+priv fn drop_index(mut idx: Vec<u64>, at: u64) {
+    let n = idx.len()
+    for j in at..(n - 1) {
+        idx[j] = idx[j + 1]
+    }
+    idx.truncate(n - 1)
+}
+
+/// Ear-clip a simple polygon ring. Returns a flat triangle list (3 points per
+/// triangle). Winding is normalised to CCW; when no clean ear exists the most
+/// convex vertex is clipped anyway so the loop always terminates.
+pub fn ear_clip(ring: [Pt]) -> Vec<Pt> {
+    let pts: Vec<Pt> = []
+    for p in ring {
+        pts.push(p)
+    }
+    if signed_area(pts) < 0.0 {
+        pts.reverse()
+    }
+    let idx: Vec<u64> = []
+    for i in 0..pts.len() {
+        idx.push(i)
+    }
+    let tris: Vec<Pt> = []
+    let guard = pts.len() * pts.len() + 1000
+    while idx.len() > 3 && guard > 0 {
+        guard -= 1
+        let n = idx.len()
+        let clipped = for i in 0..n {
+            let ip = idx[(i + n - 1) % n]
+            let ic = idx[i]
+            let inx = idx[(i + 1) % n]
+            let a = pts[ip]
+            let b = pts[ic]
+            let c = pts[inx]
+            if cross(a, b, c) <= 1e-9 {
+                continue
+            }
+            let ear = for k in 0..n {
+                let iv = idx[k]
+                if iv == ip || iv == ic || iv == inx {
+                    continue
+                }
+                if point_in_triangle(pts[iv], a, b, c) {
+                    break false
+                }
+            } else {
+                true
+            }
+            if ear {
+                tris.push(a)
+                tris.push(b)
+                tris.push(c)
+                drop_index(mut idx, i)
+                break true
+            }
+        } else {
+            false
+        }
+        if !clipped {
+            // Degenerate / self-touching ring: clip the most convex vertex anyway.
+            let best: u64 = 0
+            let best_cross = -std.f64.INFINITY
+            for i in 0..n {
+                let a = pts[idx[(i + n - 1) % n]]
+                let b = pts[idx[i]]
+                let c = pts[idx[(i + 1) % n]]
+                let cr = cross(a, b, c)
+                if cr > best_cross {
+                    best_cross = cr
+                    best = i
+                }
+            }
+            let a = pts[idx[(best + n - 1) % n]]
+            let b = pts[idx[best]]
+            let c = pts[idx[(best + 1) % n]]
+            if best_cross > 1e-9 {
+                tris.push(a)
+                tris.push(b)
+                tris.push(c)
+            }
+            drop_index(mut idx, best)
+        }
+    }
+    if idx.len() == 3 {
+        let a = pts[idx[0]]
+        let b = pts[idx[1]]
+        let c = pts[idx[2]]
+        if cross(a, b, c) > 1e-9 {
+            tris.push(a)
+            tris.push(b)
+            tris.push(c)
+        }
+    }
+    tris
+}
+
+/// Triangulate one polygon given as a ring list (outer first, holes after).
+/// Only the outer ring is filled; holes are absent from the current alert feed
+/// and would need bridge insertion to be carved out.
+pub fn triangulate_polygon(rings: [Vec<Pt>]) -> Vec<Pt> {
+    if rings.len() == 0 {
+        return []
+    }
+    ear_clip(rings[0])
+}
+
+// ------------------------------------------------------------ point in polygon
+
+fn point_in_ring(x: f64, y: f64, ring: [Pt]) -> bool {
+    let n = ring.len()
+    if n < 3 {
+        return false
+    }
+    let inside = false
+    let j = n - 1
+    for i in 0..n {
+        let xi = ring[i].x
+        let yi = ring[i].y
+        let xj = ring[j].x
+        let yj = ring[j].y
+        if (yi > y) != (yj > y) {
+            if x < (xj - xi) * (y - yi) / (yj - yi) + xi {
+                inside = !inside
+            }
+        }
+        j = i
+    }
+    inside
+}
+
+/// Even-odd point-in-polygon across all rings of a feature.
+pub fn point_in_rings(x: f64, y: f64, rings: [Vec<Pt>]) -> bool {
+    let inside = false
+    for ring in rings {
+        if point_in_ring(x, y, ring) {
+            inside = !inside
+        }
+    }
+    inside
+}
+
+/// Round to 2 decimal places the way JavaScript's `Math.round(v * 100) / 100` does.
+pub fn round2(v: f64) -> f64 {
+    (v * 100.0 + 0.5).floor() / 100.0
+}

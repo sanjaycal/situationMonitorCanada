@@ -1,0 +1,484 @@
+namespace backend
+
+test "API paths route to their handlers" {
+    assert match_api("/api/status") is .Status
+    assert match_api("/api/weather/alerts") is .WeatherAlerts
+    if match_api("/api/weather/alerts/w1") is .WeatherAlert { id } {
+        assert id == "w1"
+    } else {
+        assert false
+    }
+    assert match_api("/api/weather/alerts/") is .Unknown
+    assert match_api("/api/weather/alerts/w1/extra") is .Unknown
+    assert match_api("/api/weather/alerts/w1/") is .Unknown
+    assert match_api("/api/weather/geometry/fill") is .WeatherFill
+    assert match_api("/api/weather/geometry/borders") is .WeatherBorders
+    assert match_api("/api/temperature") is .Temperature
+    assert match_api("/api/temperature/stations") is .TemperatureStations
+    assert match_api("/api/temperature/stations/extra") is .Unknown
+    assert match_api("/api/temperature/geometry/fill") is .TemperatureFill
+    assert match_api("/api/temperature/geometry/fill-low") is .TemperatureFillLow
+    assert match_api("/api/temperature/geometry/fill-low/extra") is .Unknown
+    assert match_api("/api/temperature/geometry/borders") is .Unknown
+    assert match_api("/api/temperature/extra") is .Unknown
+    assert match_api("/api/temperatures") is .Unknown
+    assert match_api("/api/temperature/") is .Unknown
+    assert match_api("/api/base/geometry/land/fill") is .LandFill
+    assert match_api("/api/base/geometry/land/fill-solid") is .LandFillSolid
+    assert match_api("/api/base/geometry/coastline") is .Coastline
+    assert match_api("/api/base/geometry/lake-shores") is .LakeShores
+    assert match_api("/api/base/geometry/provinces/borders") is .ProvinceBorders
+    assert match_api("/api/base/geometry/rivers") is .Rivers
+    assert match_api("/api/base/geometry/roads") is .Roads
+    assert match_api("/api/base/road-labels") is .RoadLabels
+    assert match_api("/api/base/road-labels/extra") is .Unknown
+    assert match_api("/api/base/roadlabels") is .Unknown
+    assert match_api("/api/base/geometry/road-labels") is .Unknown
+    assert match_api("/api/base/geometry/land/borders") is .Unknown
+    assert match_api("/api/base/geometry/lakes") is .Unknown
+    assert match_api("/api/base/geometry/land") is .Unknown
+    assert match_api("/api/base") is .Unknown
+    assert match_api("/api/transit/cities") is .TransitCities
+    if match_api("/api/transit/toronto/summary") is .TransitSummary { city } { assert city == "toronto" } else { assert false }
+    if match_api("/api/transit/toronto/vehicles") is .TransitVehicles { city } { assert city == "toronto" } else { assert false }
+    if match_api("/api/transit/toronto/alerts") is .TransitAlerts { city } { assert city == "toronto" } else { assert false }
+    if match_api("/api/transit/toronto/alerts/a1") is .TransitAlert { city, id } { assert city == "toronto" && id == "a1" } else { assert false }
+    if match_api("/api/transit/toronto/stops") is .TransitStops { city } { assert city == "toronto" } else { assert false }
+    if match_api("/api/transit/toronto/routes") is .TransitRoutes { city } { assert city == "toronto" } else { assert false }
+    if match_api("/api/transit/toronto/routes/r1") is .TransitRoute { city, route_id } { assert city == "toronto" && route_id == "r1" } else { assert false }
+    if match_api("/api/transit/toronto/stops/s1/arrivals") is .TransitArrivals { city, stop_id } { assert city == "toronto" && stop_id == "s1" } else { assert false }
+    assert match_api("/api/transit") is .Unknown
+    assert match_api("/api/transit/") is .Unknown
+    assert match_api("/api/transit/toronto") is .Unknown
+    assert match_api("/api/transit/toronto/extra") is .Unknown
+    assert match_api("/api/transit/toronto/alerts/") is .Unknown
+    assert match_api("/api/transit/toronto/alerts/a1/extra") is .Unknown
+    assert match_api("/api/transit/toronto/stops/") is .Unknown
+    assert match_api("/api/transit/toronto/routes/") is .Unknown
+    assert match_api("/api/transit/toronto/stops/s1/extra") is .Unknown
+    assert match_api("/api/transit/cities/extra") is .Unknown
+    assert match_api("/api/base/city-water") is .CityWaterManifest
+    if match_api("/api/base/city-water/toronto") is .CityWaterCity { city } { assert city == "toronto" } else { assert false }
+    if match_api("/api/base/city-water/toronto/fill") is .CityWaterBuffer { city, buffer } { assert city == "toronto" && buffer == "fill" } else { assert false }
+    if match_api("/api/base/city-water/toronto/land") is .CityWaterBuffer { city, buffer } { assert city == "toronto" && buffer == "land" } else { assert false }
+    if match_api("/api/base/city-water/calgary/shore") is .CityWaterBuffer { city, buffer } { assert city == "calgary" && buffer == "shore" } else { assert false }
+    if match_api("/api/base/city-water/montreal/rivers") is .CityWaterBuffer { city, buffer } { assert city == "montreal" && buffer == "rivers" } else { assert false }
+    assert match_api("/api/base/city-water/toronto/bogus") is .Unknown
+    assert match_api("/api/base/city-water/toronto/fill/extra") is .Unknown
+    assert match_api("/api/base/city-water/") is .Unknown
+    assert match_api("/api/base/city-water/../etc/passwd") is .Unknown
+    assert match_api("/api/base/city-water/Toronto/fill") is .Unknown
+    assert match_api("/api/base/city-water/toronto.png") is .Unknown
+    assert match_api("/api/pick") is .Pick
+    assert match_api("/api/nope") is .Unknown
+    assert match_api("/api/status/") is .Unknown
+    assert match_api("/apistatus") is .Unknown
+    assert match_api("/api/election/geometry/ridings") is .Unknown
+    assert match_api("/api/weather/geometry") is .Unknown
+    assert match_api("/api/elections") is .Unknown
+    assert match_api("/api/elections/") is .Unknown
+}
+
+test "legacy election aliases map to the 2025 election" {
+    if match_api("/api/election/meta") is .ElectionMeta { eid } {
+        assert eid == "2025"
+    } else {
+        assert false
+    }
+    if match_api("/api/election/geometry/ridings/fill") is .RidingsFill { eid } {
+        assert eid == "2025"
+    } else {
+        assert false
+    }
+    if match_api("/api/election/geometry/ridings/borders") is .RidingsBorders { eid } {
+        assert eid == "2025"
+    } else {
+        assert false
+    }
+    if match_api("/api/election/ridings/10001") is .Riding { eid, ed } {
+        assert eid == "2025" && ed == "10001"
+    } else {
+        assert false
+    }
+    if match_api("/api/election/polls/10001") is .Poll { eid, ed } {
+        assert eid == "2025" && ed == "10001"
+    } else {
+        assert false
+    }
+    if match_api("/api/election/polls/10001/fill") is .PollFill { eid, ed } {
+        assert eid == "2025" && ed == "10001"
+    } else {
+        assert false
+    }
+    if match_api("/api/election/polls/10001/borders") is .PollBorders { eid, ed } {
+        assert eid == "2025" && ed == "10001"
+    } else {
+        assert false
+    }
+}
+
+test "generic election routes carry the election id" {
+    for eid in ["2025", "2021"] {
+        if match_api("/api/elections/${eid}/meta") is .ElectionMeta { eid: got } {
+            assert got == eid
+        } else {
+            assert false
+        }
+        if match_api("/api/elections/${eid}/geometry/ridings/fill") is .RidingsFill { eid: got } {
+            assert got == eid
+        } else {
+            assert false
+        }
+        if match_api("/api/elections/${eid}/geometry/ridings/borders") is .RidingsBorders { eid: got } {
+            assert got == eid
+        } else {
+            assert false
+        }
+        if match_api("/api/elections/${eid}/ridings/35099") is .Riding { eid: got, ed } {
+            assert got == eid && ed == "35099"
+        } else {
+            assert false
+        }
+        if match_api("/api/elections/${eid}/polls/35099") is .Poll { eid: got, ed } {
+            assert got == eid && ed == "35099"
+        } else {
+            assert false
+        }
+        if match_api("/api/elections/${eid}/polls/35099/fill") is .PollFill { eid: got, ed } {
+            assert got == eid && ed == "35099"
+        } else {
+            assert false
+        }
+        if match_api("/api/elections/${eid}/polls/35099/borders") is .PollBorders { eid: got, ed } {
+            assert got == eid && ed == "35099"
+        } else {
+            assert false
+        }
+    }
+}
+
+test "unknown elections and malformed election paths" {
+    assert match_api("/api/elections/2019/meta") is .UnknownElection
+    assert match_api("/api/elections/abc/meta") is .UnknownElection
+    assert match_api("/api/elections/2019/ridings/10001") is .UnknownElection
+    assert match_api("/api/elections/2021x/geometry/ridings/fill") is .UnknownElection
+    assert match_api("/api/elections/2025/unknown") is .Unknown
+    assert match_api("/api/elections/2021/geometry/ridings/other") is .Unknown
+    assert match_api("/api/elections/2021/ridings/") is .Unknown
+    assert match_api("/api/elections/2021/ridings/abc") is .Unknown
+    assert match_api("/api/elections/2021/polls/") is .Unknown
+    assert match_api("/api/elections/2021/polls/35099/fill/x") is .Unknown
+    assert match_api("/api/elections/2021/polls/35099/other") is .Unknown
+    assert match_api("/api/elections/2021/geometry/land/fill") is .Unknown
+    assert match_api("/api/elections/2021") is .Unknown
+}
+
+test "riding paths accept only decimal eds" {
+    for prefix in ["/api/election/ridings/", "/api/elections/2021/ridings/"] {
+        if match_api("${prefix}10001") is .Riding { eid: _, ed } {
+            assert ed == "10001"
+        } else {
+            assert false
+        }
+        assert match_api("${prefix}") is .Unknown
+        assert match_api("${prefix}abc") is .Unknown
+        assert match_api("${prefix}10001/extra") is .Unknown
+        assert match_api("${prefix}-1") is .Unknown
+        assert match_api("${prefix}1234567890") is .Unknown
+        assert match_api("${prefix}10001.json") is .Unknown
+    }
+}
+
+test "poll paths split ed and geometry kind" {
+    for prefix in ["/api/election/polls/", "/api/elections/2021/polls/"] {
+        if match_api("${prefix}10001") is .Poll { ed, .. } {
+            assert ed == "10001"
+        } else {
+            assert false
+        }
+        if match_api("${prefix}10001/fill") is .PollFill { ed, .. } {
+            assert ed == "10001"
+        } else {
+            assert false
+        }
+        if match_api("${prefix}10001/borders") is .PollBorders { ed, .. } {
+            assert ed == "10001"
+        } else {
+            assert false
+        }
+        assert match_api("${prefix}10001/other") is .Unknown
+        assert match_api("${prefix}abc") is .Unknown
+        assert match_api("${prefix}abc/fill") is .Unknown
+        assert match_api("${prefix}10001/fill/x") is .Unknown
+        assert match_api("${prefix}") is .Unknown
+    }
+}
+
+test "pick election parameter defaults to 2025 and rejects unknown ids" {
+    assert pick_election("") is .Some("2025")
+    if pick_election("x=1&y=2") is .Some(eid) {
+        assert eid == "2025"
+    } else {
+        assert false
+    }
+    if pick_election("x=1&y=2&election=2021") is .Some(eid) {
+        assert eid == "2021"
+    } else {
+        assert false
+    }
+    if pick_election("election=2025") is .Some(eid) {
+        assert eid == "2025"
+    } else {
+        assert false
+    }
+    assert pick_election("x=1&y=2&election=2019") is .None
+    assert pick_election("election=") is .None
+    assert pick_election("election=abc") is .None
+    assert election_known("2025") && election_known("2021")
+    assert !election_known("2019") && !election_known("") && !election_known("election-2021")
+}
+
+test "server loads pick indices for both elections" {
+    provide { std.sys.SystemFs } {
+        let srv = Server.load("../frontend/dist")
+        // Same downtown Toronto point resolves in each election's boundaries.
+        assert srv.pick_2025.pick(886138.0, -2442240.0) == .Some(35112)
+        assert srv.pick_2021.pick(886138.0, -2442240.0) == .Some(35101)
+        assert srv.pick_2025.pick(1132562.8, -2180295.0) == .Some(35079)
+        assert srv.pick_2021.pick(1132562.8, -2180295.0) == .Some(35075)
+        assert srv.pick_2025.pick(-2319844.6, -1363601.8) == .Some(59035)
+        assert srv.pick_2021.pick(-2319844.6, -1363601.8) == .Some(59034)
+        assert srv.pick_2025.pick(0.0, 2650000.0) is .None
+        assert srv.pick_2021.pick(0.0, 2650000.0) is .None
+    }
+}
+
+test "generated road labels document has count and valid anchors" {
+    provide { std.sys.SystemFs } {
+        let doc = std.sys.Fs.read_text("data/derived/road_labels.json")?
+        let bytes = std.bytes.of_str(doc)
+        let root = std.json.Cursor.new(bytes)
+        let count = u64_or(root, "count")?
+        assert count > 100
+        let labels_c = root.field("labels")?
+        let it = labels_c
+        let seen: u64 = 0
+        loop {
+            let nxt = it.next_elem()?
+            if nxt is .Some(lbl) {
+                seen += 1
+                if seen == 1 {
+                    let text = str_or(lbl, "text")?
+                    assert text.len() > 0
+                    let angle_opt = lbl.opt_f64("angle")?
+                    let angle: f64 = if angle_opt is .Some(v) { v } else { 0.0 }
+                    assert angle > -90.0 && angle <= 90.0
+                    let len_opt = lbl.opt_u64("length")?
+                    let len: u64 = if len_opt is .Some(v) { v } else { 0 }
+                    assert len >= 600
+                }
+            } else {
+                break
+            }
+        }
+        assert seen == count
+    }
+}
+
+test "status sources carry group, map, label and kind fields" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live } {
+        let srv = Server.load("../frontend/dist")
+        let resp = handle_status(srv)
+        let doc = std.bytes.to_str(resp.body) ?? ""
+        let root = std.json.Cursor.new(std.bytes.of_str(doc))
+        let ok_opt = root.opt_bool("ok")?
+        assert ok_opt is .Some(true)
+        let it = root.field("sources")?
+        let ids: Vec<str> = []
+        let kinds: Vec<str> = []
+        let maps: Vec<bool> = []
+        let labels: Vec<str> = []
+        let groups: Vec<str> = []
+        loop {
+            let nxt = it.next_elem()?
+            if nxt is .Some(src) {
+                ids.push(str_or(src, "id")?)
+                kinds.push(str_or(src, "kind")?)
+                let mv = src.opt_bool("map")?
+                let m = if mv is .Some(b) { b } else { false }
+                maps.push(m)
+                labels.push(str_or(src, "label")?)
+                groups.push(str_or(src, "group")?)
+            } else {
+                break
+            }
+        }
+        assert ids.len() == 6
+        assert ids[0] == "election-2025" && ids[1] == "election-2021" && ids[2] == "weather-alerts" && ids[3] == "temperature" && ids[4] == "transit" && ids[5] == "base-map"
+        assert kinds[0] == "election" && kinds[1] == "election" && kinds[2] == "weather" && kinds[3] == "temperature" && kinds[4] == "transit" && kinds[5] == "basemap"
+        assert maps[0] && maps[1] && maps[2] && maps[3] && maps[4] && !maps[5]
+        assert labels[0] == "2025 GENERAL ELECTION" && labels[1] == "2021 GENERAL ELECTION" && labels[2] == "WEATHER WARNINGS" && labels[3] == "TEMPERATURE" && labels[4] == "LIVE TRANSIT" && labels[5] == "CANADA BASE MAP"
+        assert groups[0] == "POLITICAL" && groups[1] == "POLITICAL" && groups[2] == "WEATHER" && groups[3] == "WEATHER" && groups[4] == "TRANSIT" && groups[5] == ""
+        // weather/temperature sources surface failure metadata fields
+        let sit = root.field("sources")?
+        let seen_src: u64 = 0
+        loop {
+            let nxt = sit.next_elem()?
+            if nxt is .Some(src) {
+                let sid = str_or(src, "id")?
+                if sid == "weather-alerts" || sid == "temperature" {
+                    assert src.get_field("stale")? is .Some(_)
+                    assert src.get_field("error")? is .Some(_)
+                    assert src.get_field("last_failure_epoch")? is .Some(_)
+                    seen_src += 1
+                }
+            } else { break }
+        }
+        assert seen_src == 2
+        let wr = root.field("worker")?
+        let roles = wr.field("roles")?
+        let tr = roles.field("transit")?
+        let rf = roles.field("refresh")?
+        assert tr.get_field("last_error")? is .Some(_) && tr.get_field("last_failure_epoch")? is .Some(_) && tr.get_field("stale")? is .Some(_)
+        assert rf.get_field("last_error")? is .Some(_) && rf.get_field("last_failure_epoch")? is .Some(_) && rf.get_field("stale")? is .Some(_)
+    }
+}
+
+test "weather alert detail responses: 200 full+text+rings, 404 unknown, 503 no cache, gzip" {
+    provide { std.sys.SystemFs } {
+        let cache = load_cache_from_disk()
+        assert cache.loaded && cache.details.len() > 0
+        let id = cache.details[0].id.clone()
+        let resp = handle_weather_alert(cache, id)
+        assert resp.status == 200
+        let root = std.json.Cursor.new(resp.body)
+        assert str_or(root, "id")? == id
+        assert root.get_field("text_en")? is .Some(_)
+        assert root.get_field("rings")? is .Some(_)
+        assert str_or(root, "detail_url")? == "/api/weather/alerts/${id}"
+        // dynamic gzip works and decodes back to the same full alert JSON
+        let gz = gzip_dynamic(handle_weather_alert(cache, id), true)
+        assert gz.status == 200 && gz.content_encoding == "gzip" && gz.vary
+        let decoded = std.compress.gzip.decompress(gz.body, 2_000_000)?
+        assert decoded == resp.body
+        let ident = gzip_dynamic(handle_weather_alert(cache, id), false)
+        assert ident.content_encoding == ""
+        // unknown id -> 404 {"error":"alert not found"}
+        let missing = handle_weather_alert(cache, "no-such-alert")
+        assert missing.status == 404
+        let mroot = std.json.Cursor.new(missing.body)
+        assert str_or(mroot, "error")? == "alert not found"
+        // no cache -> 503
+        let empty = handle_weather_alert(WeatherCache.empty(), id)
+        assert empty.status == 503
+        let eroot = std.json.Cursor.new(empty.body)
+        assert str_or(eroot, "error")? == "weather cache unavailable"
+    }
+}
+
+test "temperature stations responses: 200 shape, 503 no cache, gzip" {
+    provide { std.sys.SystemFs } {
+        let cache = load_temperature_cache()
+        assert cache.loaded
+        let resp = handle_temperature_stations(cache)
+        assert resp.status == 200
+        let root = std.json.Cursor.new(resp.body)
+        assert u64_or(root, "count")? == cache.count
+        assert root.get_field("providers")? is .Some(_)
+        assert root.get_field("stations")? is .Some(_)
+        let gz = gzip_dynamic(handle_temperature_stations(cache), true)
+        assert gz.status == 200 && gz.content_encoding == "gzip" && gz.vary
+        let decoded = std.compress.gzip.decompress(gz.body, 4_000_000)?
+        assert decoded == resp.body
+        let ident = gzip_dynamic(handle_temperature_stations(cache), false)
+        assert ident.content_encoding == ""
+        let empty = handle_temperature_stations(TemperatureCache.empty())
+        assert empty.status == 503
+        let eroot = std.json.Cursor.new(empty.body)
+        assert str_or(eroot, "error")? == "temperature cache unavailable"
+    }
+}
+
+test "Server-Timing header formatting and encoding" {
+    assert api_timing_header(0) == "gen;dur=0.000"
+    assert api_timing_header(1_234_567) == "gen;dur=1.235"
+    assert api_timing_header(42_000) == "gen;dur=0.042"
+    let r = Response.json_text(200, "ok").with_server_timing(api_timing_header(250_000)).with_extra_header("X-Test", "1")
+    let encoded = encode_response(r, false)
+    let txt = std.bytes.to_str(encoded) ?? ""
+    assert txt.contains("Server-Timing: gen;dur=0.250")
+    assert txt.contains("X-Test: 1")
+}
+
+test "city water manifest and buffer artifacts are present and valid SMCG" {
+    provide { std.sys.SystemFs } {
+        let txt = std.sys.Fs.read_text("data/derived/city_water/index.json")?
+        let root = std.json.Cursor.new(std.bytes.of_str(txt))
+        let buffers_c = root.field("buffers")?
+        assert str_or(buffers_c, "format")? == "SMCG"
+        let kinds = buffers_c.field("kinds")?
+        assert u64_or(kinds, "fill")? == 13 && u64_or(kinds, "shore")? == 14 && u64_or(kinds, "rivers")? == 15 && u64_or(kinds, "land")? == 16
+        let it = root.field("cities")?
+        let seen: u64 = 0
+        loop {
+            let nx = it.next_elem()?
+            if nx is .Some(c) {
+                let id = str_or(c, "id")?
+                let bc = c.field("buffers")?
+                let fillc = bc.field("fill")?
+                let shorec = bc.field("shore")?
+                let riversc = bc.field("rivers")?
+                let landc = bc.field("land")?
+                assert str_or(fillc, "file")? == "${id}.fill.bin"
+                assert u64_or(fillc, "kind")? == 13
+                assert u64_or(fillc, "br_bytes")? <= 350 * 1024
+                assert str_or(shorec, "file")? == "${id}.shore.bin"
+                assert u64_or(shorec, "kind")? == 14
+                assert str_or(riversc, "file")? == "${id}.rivers.bin"
+                assert u64_or(riversc, "kind")? == 15
+                assert str_or(landc, "file")? == "${id}.land.bin"
+                assert u64_or(landc, "kind")? == 16
+                assert str_or(landc, "color")? == "#e8e4d8"
+                assert u64_or(landc, "alpha")? == 255
+                assert u64_or(landc, "vertices")? > 0 && u64_or(landc, "triangles")? > 0
+                assert u64_or(landc, "islands")? > 0
+                assert u64_or(fillc, "vertices")? > 0 && u64_or(fillc, "triangles")? > 0
+                seen += 1
+            } else {
+                break
+            }
+        }
+        assert seen == 8
+        // handler returns manifest, binary buffer and 404 for unknown city
+        let mr = handle_city_water_manifest(0)
+        assert mr.status == 200 && mr.cache_control == CACHE_API_DATA
+        let br = handle_city_water_buffer("toronto", "fill", 0)
+        assert br.status == 200 && br.body.len() > 16
+        let hdr = parse_smcg_header(br.body) ?? SmcgHeader { version: 0, kind: 0, count: 0 }
+        assert hdr.version == 1 && hdr.kind == 13 && hdr.count > 0
+        assert br.body.len() == 16 + hdr.count.to_u64() * 12
+        // island land buffer: SMCG kind 16, land fill colour/alpha, tight length
+        let lr = handle_city_water_buffer("toronto", "land", 0)
+        assert lr.status == 200 && lr.body.len() > 16
+        let lhdr = parse_smcg_header(lr.body) ?? SmcgHeader { version: 0, kind: 0, count: 0 }
+        assert lhdr.version == 1 && lhdr.kind == 16 && lhdr.count > 0
+        assert lr.body.len() == 16 + lhdr.count.to_u64() * 12
+        assert lr.body.byte(24) == 232 && lr.body.byte(25) == 228 && lr.body.byte(26) == 216 && lr.body.byte(27) == 255
+        let missing = handle_city_water_buffer("nowhere", "fill", 0)
+        assert missing.status == 404
+        let missing_land = handle_city_water_buffer("nowhere", "land", 0)
+        assert missing_land.status == 404
+    }
+}
+
+test "ready pointer metadata carries versioned dir and failure state" {
+    let wp = parse_weather_ready_ptr_bytes(std.bytes.of_str("{\"generation\":7,\"dir\":\"g7\",\"ready\":true,\"total\":12,\"fetched_at\":\"2026-12-26T00:00:00Z\",\"fetched_at_epoch\":100,\"last_attempt_epoch\":200,\"last_error\":\"weather refresh failed: upstream feed unavailable\",\"last_failure_epoch\":200,\"stale\":true}"))
+    assert wp.exists && wp.generation == 7 && wp.dir == "g7" && wp.ready && wp.total == 12 && wp.stale
+    assert wp.last_error == "weather refresh failed: upstream feed unavailable" && wp.last_failure_epoch == 200
+    let tp = parse_temp_ready_ptr_bytes(std.bytes.of_str("{\"generation\":9,\"dir\":\"g9\",\"ready\":true,\"fetched_at\":\"t\",\"fetched_at_epoch\":100,\"count\":5,\"mean\":-1.5,\"last_attempt_epoch\":200,\"last_error\":\"temperature refresh failed\",\"last_failure_epoch\":200,\"stale\":true}"))
+    assert tp.exists && tp.generation == 9 && tp.dir == "g9" && tp.ready && tp.count == 5 && tp.stale && tp.last_error == "temperature refresh failed"
+    let legacy = parse_weather_ready_ptr_bytes(std.bytes.of_str("{\"generation\":2,\"ready\":true,\"total\":3,\"fetched_at\":\"t\"}"))
+    assert legacy.exists && legacy.ready && legacy.dir.is_empty() && !legacy.stale && legacy.last_error.is_empty()
+    assert ready_base("data/ready/weather", "g7") == "data/ready/weather/g7"
+    assert ready_base("data/ready/weather", "") == "data/ready/weather"
+}

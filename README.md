@@ -1,0 +1,636 @@
+# Situation Monitor Canada
+
+A full-screen map of Canada that layers public data on top of a real
+Canada land base (enable one map or several at once, or none for just the map) (official Government of Canada base map: NRCan Atlas of Canada 1:1M coastlines, lakes, Arctic islands and provincial borders). Maps so far:
+
+- **2025 Canadian federal election** (45th General Election, 28 April 2025) — 343 ridings
+  coloured by winning party, clipped to the actual land (so Arctic islands, Hudson Bay and
+  the Great Lakes look like Canada, not electoral-district wedges). Click a riding for
+  official results in the left panel; the map zooms in and splits the riding into its
+  polling divisions, each coloured by the party that won that poll.
+- **2021 Canadian federal election** (44th General Election, 20 September 2021) — 338
+  ridings (2013 representation order boundaries), same interaction and same data shape as
+  2025: winner-coloured ridings clipped to land, riding detail, polling-division split.
+- **Current temperatures** — live surface air-temperature observations from Environment and
+  Climate Change Canada's Meteorological Service of Canada (MSC GeoMet SWOB real-time feed,
+  `api.weather.gc.ca`), blended by the backend into a smooth colour field over the land
+  base with a Voronoi-style nearest-station blend (each grid point uses only its 3 nearest
+  stations, weighted 1/d³ — remote areas take the nearest station's reading, never a
+  national mean; fixed −60…+50 °C scale: black → purple → blue → green → yellow → red →
+  white at ≥ 50 °C) with station dots (hover for name/temp/time, click to zoom), a colour
+  legend, stats and a station list in the left panel.
+- **Weather warnings** — current Environment Canada alerts from `https://weather.gc.ca/`
+  (retrieved from the MSC GeoMet public-alert feed `api.weather.gc.ca`, the data behind
+  the weather.gc.ca alert map/table), drawn over the neutral land base map. Active
+  warnings, watches, advisories and statements are listed in the left panel with counts,
+  refresh and full alert text.
+- **Live transit** — live vehicle positions, arrival predictions at every stop, all stops,
+  route shapes and service alerts for Canadian city transit networks, loaded from official
+  GTFS / GTFS-Realtime feeds: **Toronto (TTC: buses, streetcars, subway)**, **Victoria
+  (BC Transit)**, **Calgary (Calgary Transit)**, **Edmonton (ETS)** and **Kitchener–Waterloo
+  (GRT bus + ION LRT)** out of the box, plus **Vancouver (TransLink)**, **Ottawa (OC
+  Transpo)** and **Montréal (STM)** when their free API key is configured (see below).
+  Quebec City's RTC publishes no open real-time feed, so it is omitted. Transit is
+  zoom-activated: zoom into a city and its network loads progressively (vehicles + alerts
+  first, then stops + route lines at street zoom). Click a stop for live arrivals, a
+  vehicle for its route/next stop, an alert for full text and a highlighted map footprint.
+
+The look is the light, square-cornered `Share Tech Mono` dashboard style; election
+geometry/results are rendered with a WebGL2 canvas fed by precomputed buffers (no WebGPU,
+no client-side triangulation or earcut in the browser). The 2025 election is prepared from
+Elections Canada's 45th GE official results, poll-by-poll files and boundary shapefiles;
+the 2021 election is prepared from Elections Canada's 44th GE official results,
+poll-by-poll files and 2013-representation-order boundary shapefiles in the same way.
+
+## Interface
+
+- **The whole screen is the map.** The WebGL2 canvas fills the viewport; two panels slide
+  in from the left and right edges (both open by default, collapse with `×`, reopen with
+  the left edge tab — `ELECTION ▸` when an election layer is most recent, `WEATHER ▸`
+  for weather alerts, `TEMP ▸` for temperature, `TRANSIT ▸` for live transit, `MAP ▸`
+  when no layer is enabled — and the `◂ SYSTEM` right edge tab).
+- **Left panel = info about the most recently enabled layer** (with everything off it
+  shows base-map info). On an election map: the election
+  summary (seats, popular vote, totals, legend, source) or, with a riding selected, that
+  riding's result (winner, stats, candidate bars, polls won). On the weather map: active
+  alert counts, refresh button, the alert list and the selected alert's full text
+  (progressive: the list + map draw from the summary doc, then the selected alert's full
+  text and outline geometry load on demand). On the
+  temperature map: min/mean/max stats, the −60…+50 °C black→white colour legend, refresh
+  and the station list (hottest first) — loaded progressively: the header/legend and a
+  coarse field paint from the tiny summary + coarse grid, then the station list/dots and
+  the full-resolution field stream in. On the transit map: a list of live cities when
+  zoomed out (click one to fly there); zoomed into a city, its live summary (modes,
+  vehicle counts, alerts, feed status), active service-alert list with detail card, stop
+  search, and the selected stop's live arrival predictions or selected vehicle's route /
+  next stop. With no layers enabled: base-map info with a
+  live legend/state of the base layers. Click a riding
+  on an election map or an alert (on the map or in the list) to zoom to it; `Esc` or
+  clicking empty space clears the selection.
+- **Accurate city shorelines & water bodies (Addenda 22–23).** The coarse national base
+  map (official NRCan Atlas 1:1M, simplified ~600 m) still merges Toronto's harbour and
+  islands into land and is too coarse for every city at street zoom. When you zoom in
+  (viewport width ≤ ~220 km) the base map lazily fetches an OpenStreetMap hydrography
+  manifest, then for each covered city whose region intersects the view (viewport ≤ its
+  `fade_from_m`) fetches water-fill, island land-fill, shoreline and river buffers in
+  parallel (cached for the session; fetching never happens at country zoom). Covered
+  cities: Toronto, Vancouver, Victoria, Montréal, Ottawa, Calgary, Edmonton and
+  Kitchener–Waterloo. The opaque water fill (`--bg`) is drawn above the coarse
+  coastline/lake shores and coarse roads/rivers; each water polygon's hole rings (islands)
+  are painted with an opaque **land fill** (`<city>.land.bin`, SMCG kind 16, `#e8e4d8`)
+  right after the water fill so islands read as land instead of the underlying coarse
+  base layer — followed by accurate shoreline lines and blue river lines, with
+  weather alerts staying above everything. Once a city's buffers have started loading, its
+  overlay stays drawn whenever its `map_bbox` intersects the view, including after zooming
+  back out past `fade_from_m` (the coarse base is not restored for loaded cities; the
+  rectangular city clip region can become visible at very wide zooms). Switching `LAKES`
+  off hides the whole city-water overlay (the solid-land toggle still works); `RIVERS`
+  controls the city river lines while the shoreline stays with `LAKES` on.
+- **Deeper zoom (Addendum 21).** The maximum zoom is 8× closer than before
+  (`MAX_SCALE_FACTOR = 3200`, ≈2.1 m/px, ≈3.3 km across a 1600 px viewport): scroll-wheel
+  and two-finger pinch zoom reach it, stop-click focus frames ~3.2 km, city/deep-link
+  fly-to framing stays at the ~28 km core view, and route-fit/overlap projections,
+  hit-testing, outlines, labels and the city-water overlay use the same map-space
+  projection so everything stays aligned at every scale. Transit stop dots grow slightly
+  at very deep zoom (< ~6 km viewport) to stay usable.
+- **Refresh & cold-loading behaviour (Addenda 17–20).** `↻ refresh` (weather, temperature,
+  transit city) and the background stale-while-revalidate temperature refresh call
+  `?refresh=1`, which returns the current cached payload immediately with `X-Refreshing: 1`
+  and `X-Data-Generation`; the panel keeps its `◌ refreshing…` state while polling normal
+  GETs (~600 ms, up to 30 s) until `X-Data-Generation` (or `updated`/`fetched_at`) changes,
+  then swaps all dependent stages (weather list + geometry + selected detail; temperature
+  summary + stations + coarse/full fills; transit summary/vehicles/alerts + selected
+  arrivals/alert detail). If the worker does not publish within 30 s the old data stays on
+  screen with a small inline error and `↻ retry`. When a live cache is cold the backend
+  returns 503 `loading` (weather/temperature cache unavailable; transit stops/routes/
+  arrivals/alert detail) or a minimal `loading: true` transit doc (summary/vehicles/alerts);
+  the frontend shows a muted `preparing live data…` state and auto-retries about every 1 s
+  for up to 55 s before falling back to the usual inline error + retry buttons.
+- **Road labels.** With ROADS on, a `ROAD LABELS` toggle appears under BASE MAP (default
+  on): highway names/numbers (e.g. `HWY 1 · TRANS-CANADA HIGHWAY`, `HWY 201 · STONEY
+  TRAIL`) are drawn along the roads, decluttered by importance and revealing more as you
+  zoom in. Backed by `/api/base/road-labels`.
+- **Poll hover.** While a riding's polling-division split is shown (2025 or 2021), hovering
+  a poll highlights its outline and shows a tooltip with the poll number/name, winning
+  party, votes by party (with party colours), electors and rejected ballots (or "no votes
+  recorded"). Backed by the per-poll `polls` array in `/api/elections/<eid>/polls/<ed>`.
+- **Right panel = software/system panel.** Brand header, the **MAP** layer toggles grouped
+  into subcategories — **POLITICAL** (2025 General Election, 2021 General Election; one
+  election at a time), **WEATHER** (Weather Warnings, Temperature) and **TRANSIT** (Live
+  Transit — zoom-based, city networks pop in as you zoom in) — turn on as many as you
+  like, or none for just the base map. The left panel describes the most recently enabled layer (disable and
+  re-enable a layer to bring its panel back). **BASE MAP**
+  toggles (Lakes on/off — off fills interior lakes as land while Hudson Bay and the
+  Great Lakes stay water; Rivers blue lines; Roads grey lines; Road labels appears only
+  while Roads is on), **VIEW** (reset view +
+  controls) and a `CREDITS & SOURCES →` link. Source status and app/about info live on
+  the credits page.
+- **Credits page at `/credits`** ("Credits & Sources") — data sources listed dynamically
+  from the backend status (Elections Canada 2025 & 2021, Environment Canada weather
+  alerts and temperatures, live transit agencies, NRCan Atlas 1:1M government base map) with live
+  ready/updated/detail info, plus licences,
+  software/tools, hosting notes and app/about info. `← BACK TO MAP` returns to `/`.
+- Drag to pan, scroll to zoom; on touch screens one-finger drag pans and **two-finger pinch
+  zooms** (anchored at the finger midpoint, two-finger drag pans while pinching; no rotation).
+  Deep links: `/?layers=election-2025,weather-alerts&ed=35099` (2025 ridings + weather
+  warnings, riding selected), `/?layers=election-2021&ed=35099`, `/?layers=temperature`,
+  `/?layers=weather-alerts,temperature`, `/?layers=weather-alerts&alert=<id>`,
+  `/?layers=temperature&station=<id>`, `/?layers=transit&city=toronto`,
+  `/?layers=transit&city=toronto&stop=<stop_id>`, `/?layers=transit&city=toronto&route=<route_id>`,
+  `/?layers=transit&city=toronto&transit_alert=<id>`;
+  legacy `?ed=`, `?alert=`, `?map=weather`, `?map=temperature`, `?map=election-2021` are
+  still accepted.
+- The browser talks to **nothing except the Blood backend** (same-origin `/api/...` and
+  static files; fonts are bundled; the backend serves the built frontend itself).
+
+## Architecture
+
+```
+frontend/   Svelte 5 + Vite 6 app. Full-viewport WebGL2 canvas (stencil mask clips ridings
+            and polls to the land base; no WebGPU, no client-side triangulation) plus
+            sliding left/right overlay panels and the /credits page. Same-origin requests only.
+backend/    Blood-lang HTTP server + background worker roles (same binary, package
+            `backend`, entry `backend.main`; role selected by `SMC_ROLE`).
+            Serving process: pure artifact server — serves frontend/dist and the
+            JSON/binary API from prebuilt/ready files in memory/disk, does point
+            picking per election, and adds `Server-Timing: gen;dur=<ms>` to every
+            `/api/*` response. It makes no outbound network calls, never parses
+            feeds or static GTFS, and never compresses large bodies on the request
+            path.
+            Worker role `SMC_ROLE=worker`: owns transit (spawns the detached
+            `transit_prefetch.mjs` Node fetcher for live GTFS-RT feeds; downloads/
+            extracts static GTFS via `transit_static.mjs`; parses protobuf/CSV in
+            Blood and writes ready-to-serve transit JSON, precompressed `.gz/.br`
+            siblings and compact binary arrivals/stop stores under
+            `data/ready/transit/<city>/` with an atomic `current.json` pointer).
+            Worker role `SMC_ROLE=refresh`: owns weather alerts and temperature
+            refresh (HTTPS fetch, projection/triangulation/blend, compression
+            helper) and publishes ready weather/temperature files under
+            `data/ready/weather/` and `data/ready/temperature/` with atomic
+            `current.json` pointers. `run.sh` starts supervisor loops for both
+            roles (single instance per role via pid files; they exit when the
+            server pid stops; restart automatically if a worker crashes).
+            `?refresh=1` on transit/weather/temperature writes a refresh marker
+            for the workers and immediately returns the current generation with
+            `X-Refreshing: 1` / `X-Data-Generation: <gen>` (the UI keeps its
+            refreshing state and polls until the generation changes).
+backend/scripts/
+            Data preparation tooling (run once; not the runtime server):
+              prepare_election_2021_raw.py  Elections Canada 44th GE sources -> 2021 raw JSON
+              prepare_election.mjs          <raw dir> <out dir>: triangulated SMCG election
+                                            buffers, meta, riding details, poll sets, pick
+                                            index (used for both 2025 and 2021)
+              prepare_base_gov.py           official Canada base map (uv + shapely + pyproj
+                                            + pyshp): NRCan Atlas of Canada 1:1M Landmass/
+                                            Waterbodies/Islands/BoundaryLines -> land fills
+                                            (lakes cut / solid), coastline, lake shores,
+                                            province borders; calls land_fill.mjs + vendored
+                                            earcut for fills (run directly or via prepare_land)
+              prepare_land.py               NRCan Atlas 1:1M Rivers (snapped to riding
+                                            boundaries where a river forms one) + StatCan
+                                            National Road Network (highways/arterials) +
+                                            road_labels.json; runs prepare_base_gov.py first
+                                            by default (--skip-base / --skip-roads available)
+              weather_reference.mjs         reference weather pipeline; seeds data/weather/
+                                            cache (the runtime pipeline is Blood code)
+              compress_assets.mjs           precompresses derived data + frontend/dist into
+                                            .br/.gz siblings (run by run.sh, incremental)
+              compress_files.mjs            recompresses specific files (used by the backend
+                                            after a temperature refresh so .br/.gz stay fresh)
+              transit_fetch.mjs             Node HTTPS fetch helper for agency feeds/static
+                                            GTFS whose hosts need TLS 1.2 or redirects
+              transit_static.mjs            static GTFS zip extraction (only stops/routes/
+                                            trips/shapes; never stop_times) + shape simplify
+              transit_prefetch.mjs          persistent GTFS-RT prefetcher (keep-alive,
+                                            parallel feeds, atomic raw snapshots)
+              transit_fetch.mjs             single-feed Node fetch helper (temperature
+                                            provincial fallback)
+
+backend/data/
+            raw/election-2025/   prepared 2025 raw JSON (ridings/results/polls) + info.json
+            raw/election-2021/   prepared 2021 raw JSON + info.json
+            (official base-map layers come from NRCan's Atlas of Canada 1:1M, downloaded
+            into a temporary prep cache and not kept in the repo; e.g. /tmp/opencode/gov-base-cache)
+            derived/elections/2025/  meta.json, ridings/, polls/, SMCG binaries, pick index
+            derived/elections/2021/  same layout for the 2021 election
+            derived/land_fill.bin, land_fill_solid.bin, coastline.bin,
+                    lake_shores.bin, province_borders.bin   base map buffers
+            derived/rivers.bin, roads.bin, road_labels.json   official rivers/roads + labels
+            derived/city_water/       OSM city shorelines/water: index.json manifest + per-city
+                                      <city>.fill.bin / .land.bin / .shore.bin / .rivers.bin
+                                      (+ .br/.gz)
+            weather/             live alert cache (alerts.json, fill.bin, borders.bin)
+            temperature/         live temperature cache (doc.json, fill.bin, fill_low.bin)
+            transit/<city>/      static GTFS cache per live city (extracted stops.txt,
+                                 routes.txt, trips.txt, shapes.txt + meta.json; ~24 h TTL)
+            transit/live/<city>/ raw GTFS-RT snapshots (`vehicles-*.bin`, `trips-*.bin`,
+                                 `alerts-*.bin`) + per-feed metadata written by the
+                                 prefetcher; `transit/tmp/` holds private worker config
+                                 (mode 600, never served), pid/heartbeat/trigger files
+            ready/transit/<city>/ immutable `g<generation>/` directories holding ready
+                                 transit artifacts (`summary`, `vehicles`, `alerts` +
+                                 details, `stops`, `routes` + details, binary arrivals/
+                                 stop stores incl. precomputed gzip slices, `.gz/.br`
+                                 siblings) written completely before the atomic
+                                 `current.json` pointer flip; previous generations stay
+                                 for a grace period
+            ready/weather/       immutable `g<generation>/` dirs with ready weather
+                                 summary/detail JSON + fill/borders buffers (`.br/.gz`)
+                                 and the atomic `current.json` pointer (incl. failure
+                                 metadata)
+            ready/temperature/   immutable `g<generation>/` dirs with ready
+                                 summary(fresh/stale)/stations JSON + fill/fill_low
+                                 buffers (`.br/.gz`) and `current.json`
+            ready/refresh/       on-demand refresh marker files written by the server
+                                 and consumed by the workers
+```
+
+Static data (election 2025 + 2021, base map) is stored and prepared with the backend so
+the app doesn't depend on those sources being online. Live datasets — weather alerts,
+current temperatures and transit GTFS/GTFS-Realtime — are fetched and processed by the
+background workers (separate processes, never the serving process) and published as
+ready-to-serve generations under `backend/data/ready/`.
+
+**Slow networks.** The Blood server negotiates `Accept-Encoding`: precompressed Brotli
+(.br, q11 from `compress_assets.mjs`) / gzip siblings are served for all derived geometry,
+JSON and built frontend assets (e.g. ridings fill 4.96 MB → 769 KB br, roads 12.7 MB →
+3.46 MB br, JS 264 KB → 72 KB br, CSS 69 KB → 8 KB br, city-water Toronto fill 1.94 MB →
+325 KB br). Worker-published ready payloads (weather, temperature, transit) are built in
+immutable `g<generation>/` directories with pre-encoded `.br`/`.gz` siblings (q5 for live
+ready JSON/geometry; arrivals stop JSON is pre-gzipped in the worker's `arrivals.bin`
+slices) and only become visible when the complete generation's `current.json` pointer is
+atomically flipped — the server never sees half-written raw/compressed siblings. Only
+small status/pick and cold/fallback responses are compressed dynamically on request.
+Hashed
+`/assets/*` are `immutable` for a year, disk-derived API data and ready artifacts are
+cacheable for an hour, dynamic APIs are `no-store`. The frontend only loads the critical default view at
+boot (status, 2025 meta + ridings geometry, land fill) and fetches the rest lazily on first
+use: ridings borders/coastline/lake shores/province borders apply progressively, while
+weather alerts, rivers, roads, road labels, solid land fill, temperature, transit and the
+2021 election are not requested until you open or enable them (and for transit, only the
+city you zoom into). `run.sh` recompresses changed
+files automatically (first run ~2.5 min for the full derived set, then ~0.1–0.6 s).
+
+**Progressive loading (the general pattern).** For every live dataset we aim to send a
+cheap summary first, then heavy detail or refined geometry on demand or in the
+background, with stale-while-revalidate so cached data paints immediately:
+- **Weather alerts** — `/api/weather/alerts` is a summary list (no text or rings), and
+  selecting an alert fetches `/api/weather/alerts/<id>` for its full text and highlight
+  rings.
+- **Temperature** — `/api/temperature` is a tiny summary doc (no station array) and the
+  frontend fetches it together with the coarse 45×45 `geometry/fill-low` grid to paint the
+  header, legend and field immediately; `/api/temperature/stations` adds the station
+  list/dots/selection, then the full 180×180 `geometry/fill` replaces the coarse field.
+  Plain GETs serve the cache immediately with `"stale": true` once older than the 5-minute
+  TTL; the frontend renders stale data and quietly refreshes via `?refresh=1` in the
+  background (as does the REFRESH button).
+- **Live transit (progressive by zoom)** — enabling the layer only fetches the tiny city
+  registry. Zooming into a city (`viewport width ≤ city.metro_m`) fetches its summary,
+  live vehicles and alert summaries in parallel and paints vehicles + alert markers; zooming
+  in further (`≤ city.street_m`) fetches all stops and simplified **route lines** (every
+  bus, streetcar, subway, rail/LRT and ferry route) in parallel. Once loaded, route lines
+  stay glued to the map (drawn in map space, scaling/panning with it) at every city zoom
+  level; stops appear at street zoom. Route lines are mode-styled (rail thicker than
+  buses), hoverable/clickable (route card with live vehicle count, topmost highlight),
+  searchable alongside stops, and filterable with `ALL` / `BUSES` / `TRAINS` / `FERRY`
+  chips. Selecting a stop polls its live arrivals; selecting an alert fetches its full
+  text, affected stops and route polylines for the highlight. Static GTFS (stops/routes/trip
+  lookup/shapes) is downloaded and cached lazily the first time a city is used and
+  refreshed daily; live feeds are cached briefly (vehicles/trip updates ≥ 8 s, alerts
+  ~60 s) so polling never hammers the agencies.
+
+- **Accurate city water (Addenda 22–23)** — the manifest is requested only once the
+  viewport width is ≤ ~220 km, never at boot; each city's fill/land/shore/rivers SMCG
+  buffers are fetched in parallel only when its `map_bbox` intersects the view and the
+  viewport is ≤ its `fade_from_m`, then cached for the session (a missing land endpoint or
+  old manifest is tolerated gracefully, with no repeated retries). Once started, a city's
+  overlay stays visible whenever its `map_bbox` intersects the view — zooming back out past
+  `fade_from_m` keeps the accurate water/land colours instead of flipping to the coarse
+  national base layer. The overlay is drawn after coastline/lake shores and before weather
+  (`coastline → lake shores → cityWaterFill → cityWaterLand → cityWaterShore →
+  cityWaterRiver → weather`), hidden when `LAKES` is off, and uses the same origin-relative
+  LCC map-space vertices as every other layer so it stays aligned at any zoom up to the
+  deeper maximum.
+
+## Repository layout and data files
+
+This repository holds the application source, preparation/runtime code, contracts and
+documentation. Prepared datasets and runtime caches are **not committed** (they are large,
+regenerable, and include private API keys / live snapshots): `backend/data/` and
+`frontend/dist/` are git-ignored. On a fresh clone, prepare the data (see
+[Regenerating prepared data](#regenerating-prepared-data)) or copy your local
+`backend/data/` tree in, install frontend dependencies, then run `./run.sh`. Keep API keys
+out of version control (environment variables or `backend/data/transit/keys.json`, which
+is git-ignored).
+
+## Run it
+
+One-time setup / rebuild after frontend changes:
+
+```sh
+cd frontend && npm install && npm run build && cd ..
+```
+
+Build and run the Blood backend (it serves `frontend/dist` itself):
+
+```sh
+./run.sh                 # builds the backend and runs it on http://127.0.0.1:8787
+```
+
+or manually:
+
+```sh
+cd backend
+blood build -o situation-monitor   # needs the Blood compiler (0.0.19) and Clang 16+
+./situation-monitor                # http://127.0.0.1:8787  (PORT=9000 overrides the port)
+```
+
+Environment variables: `PORT` (default `8787`), `FRONTEND_DIST` (default
+`../frontend/dist`, relative to the backend working directory).
+
+Optional transit API keys (free registration; a city is listed and loaded only when its
+live source is available, so without these the key-gated cities are simply absent):
+
+| City | Agency | Variable | Sign up / terms |
+| --- | --- | --- | --- |
+| Vancouver | TransLink | `SMC_TRANSLINK_API_KEY` | <https://www.translink.ca/about-us/doing-business-with-translink/app-developer-resources> |
+| Ottawa | OC Transpo | `SMC_OCTRANSPO_KEY` | <https://www.octranspo.com/en/plan-your-trip/travel-tools/developers> |
+| Montréal | STM | `SMC_STM_API_KEY` | <https://stm.info/en/about/developers> |
+
+Keys can alternatively be placed in `backend/data/transit/keys.json`
+(`{"translink":"…","octranspo":"…","stm":"…"}`, keep it private — environment variables
+take precedence). Toronto, Victoria, Calgary, Edmonton and Kitchener–Waterloo need no
+keys. Quebec City's RTC does not publish real-time data as open data, so it is not
+included.
+
+Frontend development with hot reload (optional): run the backend on 8787 and
+`cd frontend && npm run dev` → http://localhost:5173 (Vite proxies `/api` to the backend;
+this proxy is a dev convenience only).
+
+## API (summary — full contract in [CONTRACT.md](CONTRACT.md))
+
+Elections are addressed by year id `<eid>` = `2025` or `2021`.
+
+| Endpoint | Description |
+| --- | --- |
+| `GET /api/status` | server time + data-source registry: each source has `id,name,provider,url,ready,updated,detail` plus `kind` (`election`/`weather`/`basemap`), `map` (selectable as a map layer), `label` and `eid` — drives the right-panel MAP selector, the credits page rows and the active-map URL state |
+| `GET /api/elections/<eid>/meta` | election metadata, parties/seats/vote, ridings summaries, extent |
+| `GET /api/elections/<eid>/ridings/<ed>` | riding detail: candidates, stats, rings, poll link |
+| `GET /api/elections/<eid>/geometry/ridings/fill` / `borders` | SMCG binary vertex buffers (kind 1 / 2) |
+| `GET /api/elections/<eid>/polls/<ed>` (+ `/fill`, `/borders`) | poll-winner summary, local-space buffers (kind 3 / 4), and the `polls` array powering hover: `n`, `name`, `winner`, `votes` (party → count), `electors`, `rejected`, poll-local `bbox` + `rings` |
+| `GET /api/base/geometry/land/fill` / `land/fill-solid` | land fill with lakes cut out (kind 7) / solid land incl. lakes (kind 7) |
+| `GET /api/base/geometry/coastline` / `lake-shores` / `provinces/borders` | outer coastline, lake outlines (kind 8), internal province borders (kind 9) |
+| `GET /api/base/geometry/rivers` / `roads` | NRCan Atlas 1:1M rivers (blue, kind 10; aligned to riding boundaries where a river forms one) and Statistics Canada NRN highways/arterials (grey, kind 11), clipped to Canada |
+| `GET /api/base/road-labels` | JSON label anchors along major roads (`text`, map-space `x`/`y`, `angle`, `length`) for the ROAD LABELS overlay |
+| `GET /api/base/city-water` | manifest for the accurate city hydrography overlay: per-city `map_bbox`, `suggested_zoom_m` / `fade_from_m`, buffer metadata (`fill`/`land`/`shore`/`rivers`) and OSM attribution/licence (ODbL 1.0) |
+| `GET /api/base/city-water/<city>/fill` / `land` / `shore` / `rivers` | SMCG binary buffers: water-fill triangles kind 13 (`#f4f3ee`), island land-fill triangles kind 16 (`#e8e4d8`, triangulated from the water polygons' hole rings), shoreline lines kind 14 (`#6f7c76`), river lines kind 15 (blue) — precompressed `.br`/`.gz` siblings, cacheable for ~1 h |
+| `GET /api/weather/alerts` (`?refresh=1`) | active alerts **summary list** (id, type, names, region, province, status, issued/expires, bbox/center, colour, `detail_url` — no full text/rings); refreshes live when older than 10 min |
+| `GET /api/weather/alerts/<id>` | full single alert: summary fields + `text_en`, `text_fr` and projected `rings` (fetched lazily when an alert is selected; 404 unknown id) |
+| `GET /api/weather/geometry/fill` / `borders` | SMCG binary buffers for active alerts (kind 5 / 6) |
+| `GET /api/temperature` (`?refresh=1`) | current temperature **summary** doc: stats, fixed colour-scale stops, grid info (incl. `low_cols`/`low_rows`), providers, `stale`, `fill_url`, `fill_low_url`, `stations_url` — no station array; plain GETs are stale-while-revalidate (live refresh only via `?refresh=1` or no cache), TTL 5 min |
+| `GET /api/temperature/stations` | temperature stations (id, name, temp, observed UTC, x, y, `source` MSC/QC/MB), sorted hottest first; served from cache |
+| `GET /api/temperature/geometry/fill-low` | coarse 45×45-cell SMCG kind 12 temperature grid (same ramp/blend) for the first paint |
+| `GET /api/temperature/geometry/fill` | full 180×180-cell SMCG kind 12 temperature grid triangles (vertex-coloured from the black→white −60…+50 °C ramp); clip to land with the stencil mask |
+| `GET /api/transit/cities` | live transit city registry (only cities with a live source configured): id, name, agency, modes, map-space center/bbox, `metro_m` / `street_m` zoom thresholds, timezone, attribution |
+| `GET /api/transit/<city>/summary` | city metadata + static GTFS readiness/counts + live feed state |
+| `GET /api/transit/<city>/vehicles` (`?refresh=1`) | live vehicle positions (route, mode, x/y, bearing, vehicle, trip, headsign, next stop/ETA; TTC includes estimated subway trains derived from subway predictions) + counts by mode |
+| `GET /api/transit/<city>/alerts` (`?refresh=1`) | service-alert summary list with markers, route/stop ids, effect, active state, `detail_url`; `supported:false` where the agency has no alert feed |
+| `GET /api/transit/<city>/alerts/<id>` | full alert detail: plain text, url, active periods, affected stops + simplified route polylines for the map highlight |
+| `GET /api/transit/<city>/stops` | every stop for the city (id, code, name, x, y) — fetched lazily at street zoom |
+| `GET /api/transit/<city>/routes` | **all** routes (bus, streetcar, subway, rail/LRT, ferry) with label/name, colour, mode, route_type and simplified map-space polylines — fetched lazily at street zoom |
+| `GET /api/transit/<city>/stops/<stop_id>/arrivals` (`?refresh=1`) | live arrival predictions at that stop from all trip updates, sorted by time (`route`, `headsign`, `time`, `minutes`, `vehicle`, …) |
+| `GET /api/pick?x=&y=&election=<eid>` | map-space point → riding `ed` (for that election) and containing alert ids (most severe first) |
+| `GET /` + static paths | built frontend from `frontend/dist` (SPA fallback serves `/credits` etc.) |
+
+Legacy 2025 aliases (`/api/election/...`, `/api/pick` without `election`) still work.
+
+Binary buffers are little-endian: 16-byte header (`SMCG`, version 1, kind, vertex count)
+followed by 12-byte vertices `f32 x, f32 y, u8 r, u8 g, u8 b, u8 a`. Coordinates are
+origin-relative metres in the Elections Canada 2025 Lambert Conformal Conic projection
+(GRS80); the 2021 boundaries use the same projection, and weather alert polygons and the
+NRCan Atlas 1:1M base map are projected into the same space by the backend tooling.
+
+## Data sources and credits
+
+- **Election results & boundaries** — Elections Canada (<https://www.elections.ca/>):
+  - 45th General Election (2025): Official Voting Results (tables 11/12, poll-by-poll) and
+    2025 federal electoral district / polling division boundary files.
+  - 44th General Election (2021): Official Voting Results (tables 11/12), poll-by-poll
+    results and 2021 FED / PD boundary files (open.canada.ca / Elections Canada), prepared
+    by `backend/scripts/prepare_election_2021_raw.py`.
+  - Open Government Licence – Canada. Advance-poll and special-vote-by-return / SVR
+    geographies are not drawn (they are vote-mode slices, not geographies); their votes
+    are included in the official riding totals. This matters most for 2021, where advance
+    polls were a large share of all ballots cast.
+- **Canada base map** — land, lakes, coastlines and internal provincial/territorial
+  borders from Natural Resources Canada, *Atlas of Canada National Scale Data
+  1:1,000,000* (2017 release: Landmass, Waterbodies, Islands, BoundaryLines;
+  Open Government Licence – Canada). Waterbodies use the official "sparse" Atlas
+  selection with a 50 km² area floor; coastline, lake shores and borders are simplified
+  ~600 m / ~250 m in map space.
+- **Rivers** — Natural Resources Canada, *Atlas of Canada National Scale Data 1:1,000,000 —
+  Rivers* (Open Government Licence – Canada), reprojected from NAD83 Canada Atlas Lambert
+  into the map space. Where a river forms an electoral-district boundary (e.g. the Bow
+  River along Calgary Confederation), the river line is aligned to that boundary so the two
+  coincide at city zoom.
+- **Roads & highway labels** — Statistics Canada, *National Road Network (NRN)* provincial
+  GeoPackages (Open Government Licence – Canada): Expressway/Highway, Freeway and Arterial
+  classes, clipped to Canada; labels are built from NRN route numbers/names (e.g.
+  `HWY 1 · TRANS-CANADA HIGHWAY`) at arc midpoints.
+  Lakes, rivers, roads and road labels can be toggled from the right panel.
+- **Weather alerts** — Environment and Climate Change Canada, `https://weather.gc.ca/`
+  public weather alerts via the MSC GeoMet API
+  (`https://api.weather.gc.ca/collections/weather-alerts/items`). Active = status not
+  `ended` and not expired.
+- **Current temperatures** — merged from official federal and provincial station networks:
+  - **Federal** — Environment and Climate Change Canada, Meteorological Service of Canada
+    (MSC) GeoMet SWOB real-time surface observations
+    (`https://api.weather.gc.ca/collections/swob-realtime/items`), latest valid `air_temp`
+    per station from the last 75 minutes (Open Government Licence – Canada);
+  - **Québec** — MELCCFP, Réseau de surveillance du climat du Québec (RSCQ), hourly
+    observations last 24 h (`donneesquebec.ca`, `Horaire_GROUPER_24h.csv`), ~255 stations;
+  - **Manitoba** — Manitoba Agriculture, AgriMaps current weather conditions
+    (`mbagweather.ca/partners/agol/hourly-data.csv`), ~110–120 stations (the host is
+    TLS 1.2-only, so the Blood backend tries HTTPS first and falls back to the same
+    public feed over HTTP).
+
+  Provincial stations within 2 km of an MSC station are skipped. The backend then blends a
+  180×180 grid over the map extent with a Voronoi-style nearest-station scheme (3 nearest
+  stations, weights 1/d³, no global-mean fallback), coloured on a fixed −60…+50 °C scale:
+  black, purple, blue, green, yellow, red, white (≥ 50 °C). Refreshed live at most every
+  5 minutes; only the backend calls the feeds. (Alberta ACIS, BC WFWX, Saskatchewan SRC
+  and Ontario/Atlantic networks had no reachable/clean public real-time feed at build
+  time — the provider structure makes adding them straightforward.) Grid buffers are
+  precompressed (.br/.gz) and the siblings are regenerated after every live refresh so
+  Brotli clients always get the compressed grid.
+- **Live transit** — official agency GTFS static schedules (stops, routes, trips, shapes)
+  and GTFS-Realtime feeds (vehicles, trip updates, alerts), fetched and projected by the
+  backend; only displayed for cities with a live source:
+  - **Toronto** — Toronto Transit Commission (TTC): GTFS-RT buses/streetcars via
+    `bustime.ttc.ca/gtfsrt/vehicles`, `/trips`, subway trip updates via
+    `gtfsrt.ttc.ca/trips/subway`, alerts via `gtfsrt.ttc.ca/alerts/all`; static GTFS from
+    Toronto Open Data (`OpenData_TTC_Schedules.zip`, Open Government Licence – Toronto).
+    Subway trains have no GPS in the feed — their markers are estimated along the line
+    from the subway arrival predictions and labelled as estimated.
+  - **Victoria** — BC Transit, Victoria Regional Transit System (`bct.tmix.se`, operator 48;
+    GTFS + GTFS-RT; BC Transit Open Data Terms of Use).
+  - **Calgary** — Calgary Transit GTFS + GTFS-RT on the City of Calgary Open Data Portal
+    (`data.calgary.ca`; Open Government Licence – City of Calgary).
+  - **Edmonton** — Edmonton Transit Service GTFS + GTFS-RT (`gtfs.edmonton.ca`; Open
+    Government Licence – City of Edmonton).
+  - **Kitchener–Waterloo** — Grand River Transit bus + ION LRT GTFS + GTFS-RT
+    (`webapps.regionofwaterloo.ca`; Region of Waterloo open data).
+  - **Vancouver** — TransLink GTFS + GTFS-RT (`gtfs-static.translink.ca`,
+    `gtfsapi.translink.ca`, requires the free `SMC_TRANSLINK_API_KEY`; TransLink Open API
+    terms).
+  - **Ottawa** — OC Transpo GTFS + GTFS-RT (`nextrip-public-api.azure-api.net`, requires
+    the free `SMC_OCTRANSPO_KEY`; vehicle positions and trip updates; OC Transpo publishes
+    no GTFS-RT alerts).
+  - **Montréal** — STM GTFS + GTFS-RT (`stm.info`, `api.stm.info`, requires the free
+    `SMC_STM_API_KEY`; vehicle positions and trip updates; STM's service status is a
+    separate API with no GTFS-RT alerts feed).
+  - **Quebec City** — RTC publishes only static GTFS (no public real-time data), so it is
+    intentionally omitted.
+- **City shorelines & water bodies** — [OpenStreetMap](https://www.openstreetmap.org/)
+  contributors, water polygons (island holes triangulated as accurate land fill) and
+  waterway lines extracted via the
+  Overpass API and pre-triangulated offline by the backend for Toronto, Vancouver,
+  Victoria, Montréal, Ottawa, Calgary, Edmonton and Kitchener–Waterloo (map data
+  © OpenStreetMap contributors, Open Database License ODbL 1.0,
+  <https://www.openstreetmap.org/copyright>). Natural Resources Canada national
+  hydrography archives were impractical (GB-scale downloads per province/layer), so OSM
+  was chosen for consistent, city-accurate shorelines; the browser only fetches the
+  backend's manifest and pre-built buffers, lazily when zoomed into a covered city. Listed
+  on `/credits`.
+- Official sources are stored/prepared with the backend: derived rivers/roads/labels, city
+  water and all election/base layers live in `backend/data/derived/`; the running app never
+  fetches NRCan, Statistics Canada, Elections Canada or OpenStreetMap.
+- **Triangulation** — election/base-map prep uses vendored
+  [Mapbox earcut](https://github.com/mapbox/earcut) (ISC, `backend/scripts/vendor/`); the
+  runtime weather triangulator is Blood code implementing ear clipping.
+- **Font** — Share Tech Mono via `@fontsource/share-tech-mono` (bundled, SIL OFL).
+- The in-app `/credits` page lists all of the above with links.
+
+## Regenerating prepared data
+
+```sh
+cd backend
+python3 scripts/prepare_election_2021_raw.py                  # 2021 raw JSON (downloads once)
+node scripts/prepare_election.mjs data/raw/election-2025 data/derived/elections/2025
+node scripts/prepare_election.mjs data/raw/election-2021 data/derived/elections/2021
+uv run --with shapely --with pyproj python scripts/prepare_land.py   # base map + rivers/roads/labels
+node scripts/weather_reference.mjs                            # optional: re-seed weather cache
+node scripts/compress_assets.mjs --force                      # refresh .br/.gz siblings for derived + dist
+```
+
+`./run.sh` runs `compress_assets.mjs` incrementally on every start, so after rebuilding
+the frontend or regenerating derived files you can just start the app; the first ever run
+takes ~2.5 minutes (Brotli q11 over ~380 MB of derived data), later runs are sub-second.
+
+`prepare_election.mjs` reads `<raw dir>/info.json` (`id`, `title`, `short_title`, `date`,
+`source`, `source_url`) and writes `meta.json`, riding/poll detail JSON and the SMCG
+binaries for that election. The base-map script needs `uv` (shapely + pyproj) and network
+access on first run for the NRCan rivers zip and the 13 Statistics Canada NRN GeoPackages
+(cached in a temp dir, ~1.6 GB download; not committed); the election scripts need Node
+(earcut is vendored).
+
+## Deployment
+
+This is meant to be hosted at **`situationMonitorCanada.12344man.dev`** (once it's in a
+good spot). Nothing is hardcoded for that host: the built frontend only uses same-origin
+relative paths (`/api/...`, `/assets/...`, `/credits`), and the Blood backend serves both
+`frontend/dist` and the API on one loopback port (`127.0.0.1:8787`, `PORT` overridable).
+Put a TLS-terminating reverse proxy in front of it for that hostname:
+
+```
+situationMonitorCanada.12344man.dev  ->  http://127.0.0.1:8787   (proxy all paths)
+```
+
+Build the frontend (`npm run build`) and the backend (`blood build -o situation-monitor`),
+then run **`./run.sh`** (it builds, compresses, launches the artifact server plus the
+detached transit/refresh workers and their supervisors) and point the proxy at
+`127.0.0.1:8787`. Running `./situation-monitor` alone starts only the serving process
+(useful for serving existing artifacts without live updates); start it through `run.sh`
+or launch the `SMC_ROLE=worker` / `SMC_ROLE=refresh` roles yourself for live data. No CORS
+or absolute origin configuration is needed; `/credits` and other extension-less paths are
+handled by the backend's SPA fallback. Outbound HTTPS from the worker processes is needed
+for the live datasets: `api.weather.gc.ca` (weather alerts, SWOB temperatures), the Québec/Manitoba
+temperature feeds, and the transit feeds/static schedules listed above (only for cities
+you zoom into). Set `SMC_TRANSLINK_API_KEY`, `SMC_OCTRANSPO_KEY` / `SMC_STM_API_KEY` in
+the service environment if you want Vancouver / Ottawa / Montréal. The first use of a
+transit city downloads its static GTFS (10–75 MB) into `backend/data/transit/<city>/`;
+allow disk space for that cache.
+
+## Notes
+
+- Blood is early pre-alpha (0.0.19) and its TLS stack is unaudited — this is a local
+  dashboard, not an internet-facing service. The backend binds loopback only.
+- Weather data is cached in `backend/data/weather/` (`alerts.json`, `fill.bin`,
+  `borders.bin`), temperatures in `backend/data/temperature/` (`doc.json`, `fill.bin`,
+  `fill_low.bin`), transit static GTFS + live snapshots in `backend/data/transit/`; workers
+  publish ready-to-serve generations under `backend/data/ready/` (`weather/`,
+  `temperature/`, `transit/<city>/`) with `current.json` pointers that the serving
+  process reads. City hydrography buffers live under `backend/data/derived/city_water/`.
+- Election ridings are clipped to the land mask (`land_fill.bin`, built from NRCan Atlas
+  1:1M) in the WebGL2 stencil buffer, so riding fills never cover lakes or ocean even
+  though electoral-district polygons do.
+
+
+### Serve / worker split (Addendum 17–20)
+
+- **Server (`./situation-monitor`, no `SMC_ROLE`)**: pure artifact server; never calls
+  upstream hosts, never downloads/extracts static GTFS, never parses protobuf/CSV or
+  gzips large JSON on request. Warm API generation is well under the 10 ms budget
+  (`Server-Timing: gen;dur=<ms>` on every `/api/*` response). Missing/cold artifacts
+  return immediate `503 {error, loading}` (or transit `loading:true` payloads) and
+  write a refresh marker for the workers.
+- **Transit worker (`SMC_ROLE=worker`)**: loads static GTFS caches (downloading them
+  if absent through the Node helpers), starts `scripts/transit_prefetch.mjs` (private
+  mode-600 config with keys; keep-alive, parallel fetches; snapshots every ~10 s for
+  vehicles/trips and ~50 s for alerts), parses changed raw snapshots in Blood, and
+  publishes ready transit JSON / pre-encoded `.gz`/`.br` / binary arrivals stores +
+  precomputed gzip slices into a new `g<generation>/` directory, then atomically
+  flips `current.json` so the very next request serves the new generation (previous
+  generations stay for a grace period for in-flight readers; old raw/compressed
+  siblings are never overwritten in place). Failed fetches keep the last successful
+  snapshot (stale + notices). Arrivals requests use per-generation cached indexes and
+  pread only the requested stop/arrival slice (never the multi-MB blob).
+- **Refresh worker (`SMC_ROLE=refresh`)**: schedules weather alerts (600 s) and
+  temperature (300 s) refresh and reacts immediately to refresh markers; publishes
+  complete versioned `data/ready/weather/g<gen>/` and
+  `data/ready/temperature/g<gen>/` artifacts (`.br`/`.gz` written before the atomic
+  pointer flip) and recovers failure state from the pointer on restart. Failed
+  refreshes keep the last-good data but republish it with `stale: true`,
+  `error` + `notices` (details/stations marked too) and update the pointer/heartbeat;
+  `/api/status` surfaces source `stale`/`error`/`last_failure_epoch` and
+  `worker.roles.transit/refresh` `last_error`/`last_failure_epoch`/`stale`.
+  `?refresh=1` returns the current artifact immediately with `X-Refreshing: 1`;
+  clients poll until `X-Data-Generation` changes. Refresh stages checkpoints the
+  server pid between provider requests, processing and compression steps; `run.sh`
+  supervisors also terminate a worker promptly when the server exits, so shutdown
+  mid-refresh finishes in ~1 s.
+- **Lifecycle**: `run.sh` launches supervisor loops for both worker roles as children
+  of the server process; each role has a pid file, claims a single instance, exits
+  when the server pid disappears (including mid-refresh), and is restarted if it
+  crashes. `/api/status` includes a `worker` object (`running`, per-role `pid`,
+  `last_error`, `last_failure_epoch`, `stale`) and the serving process keeps working
+  from existing `data/ready` artifacts even if workers are down.
+- **Frontend refresh & cold loading (implemented)**: refresh buttons for transit /
+  weather / temperature and the temperature stale-while-revalidate flow call
+  `?refresh=1`, keep their refreshing state while polling the normal endpoint every
+  ~600 ms (up to 30 s) until `X-Data-Generation` changes (or data `updated`/`fetched_at`
+  changes), then reload all dependent stages (weather list + geometry + selected detail;
+  temperature summary + stations + fills; transit summary/vehicles/alerts + selected
+  arrivals/alert detail). A timeout keeps the old data with an inline error and `↻ retry`.
+  Cold caches (`503` with `loading`, weather/temperature `cache unavailable`, or transit
+  `loading: true` docs) auto-retry every ~1 s for up to 55 s with a muted
+  `preparing live data…` state before showing the existing error/retry. `api.js` exposes
+  `X-Data-Generation`, `X-Refreshing` and `Server-Timing` via `*Meta` helpers alongside
+  the existing doc/data methods. `/api/status` worker state (`worker.running`,
+  `worker.roles.transit/refresh`) is shown as a small line on `/credits`.
+- **Deeper zoom / city water**: see Addenda 21–23 notes above; `MAX_SCALE_FACTOR = 3200`
+  and the lazy OSM city-water overlay live in `frontend/src/lib/map.js` + `App.svelte`.
+
+## Licence
+
+This project is licensed under the **GNU Affero General Public License v3.0** (AGPL-3.0) — see [LICENSE](LICENSE).

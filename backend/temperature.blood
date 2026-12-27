@@ -1,0 +1,1318 @@
+namespace backend
+
+// Current temperature map: MSC GeoMet SWOB real-time surface observations
+// merged with provincial networks (Québec MELCCFP RSCQ, Manitoba Agriculture
+// AgriMaps), deduplicated per station, Voronoi-style 3-nearest-station 1/d^3
+// blended onto a 180x180-cell grid over the canonical extent and coloured
+// through a fixed -60..+50 °C ramp.
+
+pub const TEMP_API_URL: str = "https://api.weather.gc.ca/collections/swob-realtime/items"
+pub const TEMP_SOURCE: str = "Environment and Climate Change Canada — MSC GeoMet (SWOB real-time surface observations); MELCCFP RSCQ (Québec); Manitoba Agriculture (AgriMaps)"
+pub const TEMP_QC_URL: str = "https://stqc380donopppdtce01.blob.core.windows.net/donnees-ouvertes/Climat/Observations/Recentes/Horaire/CSV/Horaire_GROUPER_24h.csv"
+pub const TEMP_MB_URL: str = "https://mbagweather.ca/partners/agol/hourly-data.csv"
+pub const TEMP_SOURCE_URL: str = "https://weather.gc.ca/"
+pub const TEMP_FILL_URL: str = "/api/temperature/geometry/fill"
+pub const TEMP_TTL_SECONDS: u64 = 300
+pub const TEMP_RETRY_SECONDS: u64 = 60
+pub const TEMP_WINDOW_SECONDS: i64 = 75 * 60
+pub const TEMP_PAGE_LIMIT: u64 = 20_000
+pub const TEMP_MAX_PAGES: u64 = 12
+pub const TEMP_GRID_COLS: u64 = 180
+pub const TEMP_GRID_ROWS: u64 = 180
+pub const TEMP_GRID_N: u64 = 181
+pub const TEMP_LOW_COLS: u64 = 45
+pub const TEMP_LOW_ROWS: u64 = 45
+pub const TEMP_LOW_N: u64 = 46
+pub const TEMP_STATIONS_URL: str = "/api/temperature/stations"
+pub const TEMP_FILL_LOW_URL: str = "/api/temperature/geometry/fill-low"
+
+pub const TEMP_EXTENT_MINX: f64 = -2680477.51
+pub const TEMP_EXTENT_MINY: f64 = -2712066.03
+pub const TEMP_EXTENT_MAXX: f64 = 2680477.61
+pub const TEMP_EXTENT_MAXY: f64 = 2712065.85
+
+const TEMP_STOP_COUNT: u64 = 9
+const TEMP_DEDUPE_M: f64 = 2000.0
+const TEMP_DEDUPE_SQ: f64 = 4_000_000.0
+
+/// Fixed ramp stops (t in °C, hex colour): black → purple → blue → green →
+/// yellow → red → white over -60..+50 °C.
+const TEMP_STOP_T: [f64; 9] = [-60.0, -45.0, -30.0, -15.0, 0.0, 15.0, 30.0, 40.0, 50.0]
+const TEMP_STOP_HEX: [str; 9] = [
+    "#000000",
+    "#4a1a8a",
+    "#7a3fd0",
+    "#2f6fd0",
+    "#2fa14a",
+    "#f0d020",
+    "#dc2a1e",
+    "#e0301f",
+    "#ffffff",
+]
+
+/// Map a temperature (°C) through the fixed ramp: clamp at -60 (black) and
+/// +50 (white), linear RGB interpolation between adjacent stops.
+pub fn temp_scale_color(temp: f64) -> Rgb {
+    if temp <= TEMP_STOP_T[0] {
+        return rgb_hex(TEMP_STOP_HEX[0])
+    }
+    let last = TEMP_STOP_T.len() - 1
+    if temp >= TEMP_STOP_T[last] {
+        return rgb_hex(TEMP_STOP_HEX[last])
+    }
+    let i: u64 = 0
+    while i + 1 < TEMP_STOP_T.len() {
+        let t0 = TEMP_STOP_T[i]
+        let t1 = TEMP_STOP_T[i + 1]
+        if temp <= t1 {
+            let f = (temp - t0) / (t1 - t0)
+            let c0 = rgb_hex(TEMP_STOP_HEX[i])
+            let c1 = rgb_hex(TEMP_STOP_HEX[i + 1])
+            let r = (c0.r.to_f64() + (c1.r.to_f64() - c0.r.to_f64()) * f + 0.5).floor().to_u8()
+            let g = (c0.g.to_f64() + (c1.g.to_f64() - c0.g.to_f64()) * f + 0.5).floor().to_u8()
+            let b = (c0.b.to_f64() + (c1.b.to_f64() - c0.b.to_f64()) * f + 0.5).floor().to_u8()
+            return Rgb { r, g, b }
+        }
+        i += 1
+    }
+    rgb_hex(TEMP_STOP_HEX[last])
+}
+
+/// Round to 1 decimal place the way JavaScript's Math.round(v*10)/10 does.
+pub fn round1(v: f64) -> f64 {
+    (v * 10.0 + 0.5).floor() / 10.0
+}
+
+/// Format a number with exactly one decimal (e.g. `-7.2`, `0.0`).
+pub fn fmt_1dp(v: f64) -> str {
+    let scaled = (v * 10.0 + 0.5).floor().to_i64()
+    let neg = scaled < 0
+    let a = if neg { -scaled } else { scaled }
+    let whole = a / 10
+    let frac = a % 10
+    if neg {
+        "-${whole}.${frac}"
+    } else {
+        "${whole}.${frac}"
+    }
+}
+
+// ------------------------------------------------------------ data types
+
+pub struct TempStation {
+    pub id: str
+    pub name: str
+    pub temp: f64
+    pub observed: str
+    pub obs_ns: i64
+    pub x: f64
+    pub y: f64
+    pub source: str
+}
+
+pub struct ProcessedTemp {
+    pub doc: str
+    pub fill: Vec<u8>
+    pub fill_low: Vec<u8>
+    pub fetched_at: str
+    pub fetched_at_epoch: u64
+    pub count: u64
+    pub min: f64
+    pub max: f64
+    pub mean: f64
+}
+
+pub struct TemperatureCache {
+    pub loaded: bool
+    pub doc: str
+    pub summary_fresh: str
+    pub summary_stale: str
+    pub stations_doc: str
+    pub fill: Vec<u8>
+    pub fill_low: Vec<u8>
+    pub fetched_at: str
+    pub fetched_at_epoch: u64
+    pub count: u64
+    pub mean: f64
+    pub last_attempt_epoch: u64
+    pub last_error: str
+    pub last_failure_epoch: u64
+    pub refresh_failed: bool
+}
+
+pub fn TemperatureCache.empty() -> TemperatureCache {
+    TemperatureCache {
+        loaded: false,
+        doc: "",
+        summary_fresh: "",
+        summary_stale: "",
+        stations_doc: "",
+        fill: [],
+        fill_low: [],
+        fetched_at: "",
+        fetched_at_epoch: 0,
+        count: 0,
+        mean: 0.0,
+        last_attempt_epoch: 0,
+        last_error: "",
+        last_failure_epoch: 0,
+        refresh_failed: false,
+    }
+}
+
+// ------------------------------------------------------------ SWOB parsing
+
+fn ingest_swob_feature(feat: std.json.Cursor, lcc: Lcc, mut stations: Map<str, TempStation>) -> bool fails { std.json.Bad } {
+    let .Some(props) = feat.get_field("properties")? else { return false }
+    let id = str_or(props, "tc_id-value")?
+    if id.is_empty() {
+        return false
+    }
+    let temp_opt = props.opt_f64("air_temp")?
+    let .Some(temp) = temp_opt else { return false }
+    if !temp.is_finite() || temp < -70.0 || temp > 60.0 {
+        return false
+    }
+    let .Some(geom) = feat.get_field("geometry")? else { return false }
+    let .Some(coords) = geom.get_field("coordinates")? else { return false }
+    let lon_opt: Option<f64> = try {
+        .Some(coords.index(0)?.as_f64()?)
+    } catch {
+        std.json.Bad { .. } => .None
+    }
+    let lat_opt: Option<f64> = try {
+        .Some(coords.index(1)?.as_f64()?)
+    } catch {
+        std.json.Bad { .. } => .None
+    }
+    let .Some(lon) = lon_opt else { return false }
+    let .Some(lat) = lat_opt else { return false }
+    if !lon.is_finite() || !lat.is_finite() {
+        return false
+    }
+    if lat < 40.0 || lat > 85.0 || lon < -142.0 || lon > -50.0 {
+        return false
+    }
+    let name = str_or(props, "stn_nam-value")?
+    let observed = str_or(props, "date_tm-value")?
+    let obs_ns_opt: Option<i64> = try {
+        .Some(std.time.parse_rfc3339(observed)?.ns)
+    } catch {
+        std.Malformed { .. } => .None
+    }
+    let obs_ns = obs_ns_opt ?? 0
+    let replace = true
+    if stations.get_view(id) is .Some(prev) {
+        if obs_ns < prev.obs_ns {
+            replace = false
+        }
+    }
+    if replace {
+        let p = project(lcc, lon, lat)
+        stations.insert(id.clone(), TempStation { id, name, temp, observed, obs_ns, x: p.x, y: p.y, source: "MSC" })
+    }
+    true
+}
+
+fn ingest_swob_page(raw: [u8], lcc: Lcc, mut stations: Map<str, TempStation>) -> u64 fails { std.json.Bad } {
+    let root = std.json.Cursor.new(raw)
+    let feats = root.get_field("features")?
+    let records: u64 = 0
+    if feats is .Some(f0) {
+        let it = f0
+        loop {
+            let next = it.next_elem()?
+            if next is .Some(feat) {
+                let ok: bool = try {
+                    ingest_swob_feature(feat, lcc, mut stations)?
+                } catch {
+                    std.json.Bad { .. } => false
+                }
+                if ok {
+                    records += 1
+                }
+            } else {
+                break
+            }
+        }
+    }
+    records
+}
+
+/// Voronoi-style temperature at map-space (x, y): take the 3 nearest stations
+/// (Euclidean distance, metres) and blend only those with weights 1 / d^3
+/// (an exact hit d = 0 uses that station's temperature). No smoothing epsilon
+/// and no all-station/global-mean fallback, so far from stations the nearest
+/// station's reading dominates and values blend smoothly across Voronoi
+/// boundaries. Result is clamped to [-60, 60] °C.
+pub fn blend_temperature(x: f64, y: f64, sx: [f64], sy: [f64], st: [f64]) -> f64 {
+    let d2_1: f64 = std.f64.INFINITY
+    let d2_2: f64 = std.f64.INFINITY
+    let d2_3: f64 = std.f64.INFINITY
+    let t1: f64 = 0.0
+    let t2: f64 = 0.0
+    let t3: f64 = 0.0
+    let n = sx.len()
+    for k in 0..n {
+        let ddx = x - sx[k]
+        let ddy = y - sy[k]
+        let d2 = ddx * ddx + ddy * ddy
+        if d2 < d2_1 {
+            d2_3 = d2_2
+            t3 = t2
+            d2_2 = d2_1
+            t2 = t1
+            d2_1 = d2
+            t1 = st[k]
+        } else if d2 < d2_2 {
+            d2_3 = d2_2
+            t3 = t2
+            d2_2 = d2
+            t2 = st[k]
+        } else if d2 < d2_3 {
+            d2_3 = d2
+            t3 = st[k]
+        }
+    }
+    let t: f64 = 0.0
+    if d2_1 == 0.0 {
+        t = t1
+    } else if d2_1.is_finite() {
+        let w1: f64 = 1.0 / (d2_1 * d2_1.sqrt())
+        let w2: f64 = if d2_2.is_finite() { 1.0 / (d2_2 * d2_2.sqrt()) } else { 0.0 }
+        let w3: f64 = if d2_3.is_finite() { 1.0 / (d2_3 * d2_3.sqrt()) } else { 0.0 }
+        t = (w1 * t1 + w2 * t2 + w3 * t3) / (w1 + w2 + w3)
+    }
+    if t < -60.0 {
+        t = -60.0
+    } else if t > 60.0 {
+        t = 60.0
+    }
+    t
+}
+
+// ------------------------------------------------------------ providers: QC / MB CSV
+
+/// Raw inputs of one temperature refresh: MSC SWOB JSON pages plus the QC and
+/// MB CSV feeds (each with a flag telling whether its fetch succeeded).
+pub struct TempInputs {
+    pub msc_pages: Vec<Vec<u8>>
+    pub msc_ok: bool
+    pub qc_csv: str
+    pub qc_ok: bool
+    pub mb_csv: str
+    pub mb_ok: bool
+}
+
+fn stations_from_map(move m: Map<str, TempStation>) -> Vec<TempStation> {
+    let entries = Map.into_entries(move m)
+    let out: Vec<TempStation> = []
+    for pair in move entries {
+        let (key, st) = pair
+        let _ = key
+        out.push(st)
+    }
+    out
+}
+
+fn parse_msc_stations(pages: [Vec<u8>], lcc: Lcc) -> Vec<TempStation> {
+    let m: Map<str, TempStation> = Map.new()
+    let ok: bool = try {
+        for page in pages {
+            let _ = ingest_swob_page(page, lcc, mut m)?
+        }
+        true
+    } catch {
+        std.json.Bad { .. } => false
+    }
+    if !ok {
+        return []
+    }
+    stations_from_map(move m)
+}
+
+fn strip_bom(s: str) -> str {
+    if s.len() >= 3 && s.byte(0) == 0xEF && s.byte(1) == 0xBB && s.byte(2) == 0xBF {
+        s[3..].clone()
+    } else {
+        s.clone()
+    }
+}
+
+/// Parse one CSV line (RFC 4180 style: quoted fields, doubled quotes, embedded
+/// commas, CRLF tolerant). Returns every field (unquoted verbatim, quotes removed).
+fn parse_csv_line(line: str) -> Vec<str> {
+    let fields: Vec<str> = []
+    let cur = std.bytes.Bytes.with_capacity(64)
+    let in_quotes = false
+    let i: u64 = 0
+    let n = line.len()
+    while i <= n {
+        if i == n {
+            fields.push(cur.to_str() ?? "")
+            break
+        }
+        let c = line.byte(i)
+        if in_quotes {
+            if c == '"' {
+                if i + 1 < n && line.byte(i + 1) == '"' {
+                    cur.push_byte('"')
+                    i += 2
+                } else {
+                    in_quotes = false
+                    i += 1
+                }
+            } else {
+                cur.push_byte(c)
+                i += 1
+            }
+        } else if c == '"' {
+            in_quotes = true
+            i += 1
+        } else if c == ',' {
+            fields.push(cur.to_str() ?? "")
+            cur.clear()
+            i += 1
+        } else if c == '\r' {
+            i += 1
+        } else {
+            cur.push_byte(c)
+            i += 1
+        }
+    }
+    fields
+}
+
+fn find_col(header: [str], name: str) -> Option<u64> {
+    for i in 0..header.len() {
+        if header[i].trim() == name {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+fn parse_u64_trim(s: str) -> Option<u64> {
+    let t = s.trim()
+    if t.is_empty() {
+        return .None
+    }
+    let v: Option<u64> = try {
+        .Some(std.num.parse_u64(t)?)
+    } catch {
+        std.Malformed { .. } => .None,
+        std.Overflow {} => .None
+    }
+    v
+}
+
+fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
+    let yy = if m <= 2 { y - 1 } else { y }
+    let era = if yy >= 0 { yy / 400 } else { (yy - 399) / 400 }
+    let yoe = yy - era * 400
+    let mp = if m > 2 { m - 3 } else { m + 9 }
+    let doy = (153 * mp + 2) / 5 + d - 1
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy
+    era * 146097 + doe - 719468
+}
+
+/// Day of week for a day count since 1970-01-01 (0 = Sunday).
+fn weekday_from_days(z: i64) -> i64 {
+    let w = (z + 4) % 7
+    if w < 0 { w + 7 } else { w }
+}
+
+/// Day of month of the n-th Sunday (n >= 1) in year y, month m.
+fn nth_sunday(y: i64, m: i64, n: i64) -> i64 {
+    let w = weekday_from_days(days_from_civil(y, m, 1))
+    let first = 1 + (7 - w) % 7
+    first + 7 * (n - 1)
+}
+
+/// Convert a local wall-clock timestamp to UTC ISO (SWOB style, e.g.
+/// `2026-12-25T17:00:00.000Z`) and Unix nanoseconds.
+/// zone: 0 = Québec (America/Toronto, UTC-5 / -4), 1 = Manitoba
+/// (America/Winnipeg, UTC-6 / -5). Canadian DST rule: second Sunday of March
+/// 02:00 local → first Sunday of November 02:00 local (hour precision).
+pub fn local_to_utc(y: i64, m: i64, d: i64, h: i64, mi: i64, s: i64, zone: u8) -> Option<(str, i64)> {
+    if m < 1 || m > 12 || d < 1 || d > 31 || h < 0 || h > 23 || mi < 0 || mi > 59 || s < 0 || s > 59 {
+        return .None
+    }
+    let local_sec = days_from_civil(y, m, d) * 86400 + h * 3600 + mi * 60 + s
+    let dst_start = days_from_civil(y, 3, nth_sunday(y, 3, 2)) * 86400 + 2 * 3600
+    let dst_end = days_from_civil(y, 11, nth_sunday(y, 11, 1)) * 86400 + 2 * 3600
+    let dst = local_sec >= dst_start && local_sec < dst_end
+    let std_hours: i64 = if zone == 1 { 6 } else { 5 }
+    let dst_hours: i64 = if dst { 1 } else { 0 }
+    let utc_sec = local_sec + (std_hours - dst_hours) * 3600
+    let base = std.time.format_rfc3339(std.time.Timestamp { ns: utc_sec * 1_000_000_000 })
+    let iso = if base.ends_with("Z") {
+        let body: str = base[..base.len() - 1].clone()
+        "${body}.000Z"
+    } else {
+        base.clone()
+    }
+    .Some((iso, utc_sec * 1_000_000_000))
+}
+
+fn parse_qc_local(s: str) -> Option<(i64, i64, i64, i64, i64, i64)> {
+    let t = s.trim()
+    if t.len() < 19 {
+        return .None
+    }
+    let sep = t.byte(10)
+    if t.byte(4) != '-' || t.byte(7) != '-' || (sep != 'T' && sep != 't' && sep != ' ') || t.byte(13) != ':' || t.byte(16) != ':' {
+        return .None
+    }
+    let y = parse_u64_trim(t[0..4])?.to_i64()
+    let mo = parse_u64_trim(t[5..7])?.to_i64()
+    let d = parse_u64_trim(t[8..10])?.to_i64()
+    let h = parse_u64_trim(t[11..13])?.to_i64()
+    let mi = parse_u64_trim(t[14..16])?.to_i64()
+    let sec = parse_u64_trim(t[17..19])?.to_i64()
+    .Some((y, mo, d, h, mi, sec))
+}
+
+fn parse_mb_local(d: str, tm: str) -> Option<(i64, i64, i64, i64, i64, i64)> {
+    let dp = d.trim().split("/")
+    if dp.len() != 3 {
+        return .None
+    }
+    let mo = parse_u64_trim(dp[0])?.to_i64()
+    let da = parse_u64_trim(dp[1])?.to_i64()
+    let y = parse_u64_trim(dp[2])?.to_i64()
+    let tp = tm.trim().split(":")
+    if tp.len() < 2 || tp.len() > 3 {
+        return .None
+    }
+    let h = parse_u64_trim(tp[0])?.to_i64()
+    let mi = parse_u64_trim(tp[1])?.to_i64()
+    let sec: i64 = if tp.len() == 3 { parse_u64_trim(tp[2])?.to_i64() } else { 0 }
+    .Some((y, mo, da, h, mi, sec))
+}
+
+/// Parse the Québec MELCCFP RSCQ wide hourly CSV (columns matched by header
+/// name): latest `DATE_RECUEILLIE` per `NO_STATION` with a numeric temperature
+/// (`TINS` preferred, `TMOY` fallback). Local times are America/Toronto.
+pub fn parse_qc_csv(csv: str, lcc: Lcc) -> Vec<TempStation> {
+    let text = strip_bom(csv)
+    let lines = text.lines()
+    if lines.len() < 2 {
+        return []
+    }
+    let header = parse_csv_line(lines[0])
+    let .Some(no_col) = find_col(header, "NO_STATION") else { return [] }
+    let .Some(name_col) = find_col(header, "NOM_STATION") else { return [] }
+    let .Some(date_col) = find_col(header, "DATE_RECUEILLIE") else { return [] }
+    let .Some(lon_col) = find_col(header, "LONGITUDE") else { return [] }
+    let .Some(lat_col) = find_col(header, "LATITUDE") else { return [] }
+    let tins_col = find_col(header, "TINS")
+    let tmoy_col = find_col(header, "TMOY")
+    let by_id: Map<str, TempStation> = Map.new()
+    for li in 1..lines.len() {
+        let line = lines[li]
+        if line.trim().is_empty() {
+            continue
+        }
+        let row = parse_csv_line(line)
+        if row.len() <= no_col || row.len() <= name_col || row.len() <= date_col || row.len() <= lon_col || row.len() <= lat_col {
+            continue
+        }
+        let sid = row[no_col].trim().clone()
+        if sid.is_empty() {
+            continue
+        }
+        let temp: f64 = 0.0
+        let have_temp = false
+        if tins_col is .Some(tc) && tc < row.len() {
+            if parse_finite_f64(row[tc]) is .Some(v) {
+                temp = v
+                have_temp = true
+            }
+        }
+        if !have_temp && tmoy_col is .Some(tc) && tc < row.len() {
+            if parse_finite_f64(row[tc]) is .Some(v) {
+                temp = v
+                have_temp = true
+            }
+        }
+        if !have_temp || !temp.is_finite() || temp < -70.0 || temp > 60.0 {
+            continue
+        }
+        let .Some(lon) = parse_finite_f64(row[lon_col]) else { continue }
+        let .Some(lat) = parse_finite_f64(row[lat_col]) else { continue }
+        if !lon.is_finite() || !lat.is_finite() || lat < 40.0 || lat > 85.0 || lon < -142.0 || lon > -50.0 {
+            continue
+        }
+        let .Some(parts) = parse_qc_local(row[date_col]) else { continue }
+        let .Some(conv) = local_to_utc(parts.0, parts.1, parts.2, parts.3, parts.4, parts.5, 0) else { continue }
+        let observed = conv.0
+        let obs_ns = conv.1
+        let replace = true
+        if by_id.get_view(sid) is .Some(prev) {
+            if obs_ns < prev.obs_ns {
+                replace = false
+            }
+        }
+        if replace {
+            let id = "QC-${sid}"
+            let name: str = row[name_col].trim().clone()
+            let p = project(lcc, lon, lat)
+            by_id.insert(id.clone(), TempStation { id, name, temp, observed, obs_ns, x: p.x, y: p.y, source: "QC" })
+        }
+    }
+    stations_from_map(move by_id)
+}
+
+/// Parse the Manitoba Agriculture AgriMaps hourly CSV: latest row per `StnID`
+/// with a numeric `AirTemp(Celsius)`. Local times are America/Winnipeg.
+pub fn parse_mb_csv(csv: str, lcc: Lcc) -> Vec<TempStation> {
+    let text = strip_bom(csv)
+    let lines = text.lines()
+    if lines.len() < 2 {
+        return []
+    }
+    let header = parse_csv_line(lines[0])
+    let .Some(date_col) = find_col(header, "DATE") else { return [] }
+    let .Some(time_col) = find_col(header, "TIME") else { return [] }
+    let .Some(name_col) = find_col(header, "StnNAME") else { return [] }
+    let .Some(id_col) = find_col(header, "StnID") else { return [] }
+    let .Some(lat_col) = find_col(header, "Lat") else { return [] }
+    let .Some(lon_col) = find_col(header, "Long") else { return [] }
+    let .Some(temp_col) = find_col(header, "AirTemp(Celsius)") else { return [] }
+    let by_id: Map<str, TempStation> = Map.new()
+    for li in 1..lines.len() {
+        let line = lines[li]
+        if line.trim().is_empty() {
+            continue
+        }
+        let row = parse_csv_line(line)
+        if row.len() <= date_col || row.len() <= time_col || row.len() <= name_col || row.len() <= id_col || row.len() <= lat_col || row.len() <= lon_col || row.len() <= temp_col {
+            continue
+        }
+        let sid = row[id_col].trim().clone()
+        if sid.is_empty() {
+            continue
+        }
+        let .Some(temp) = parse_finite_f64(row[temp_col]) else { continue }
+        if !temp.is_finite() || temp < -70.0 || temp > 60.0 {
+            continue
+        }
+        let .Some(lat) = parse_finite_f64(row[lat_col]) else { continue }
+        let .Some(lon) = parse_finite_f64(row[lon_col]) else { continue }
+        if !lon.is_finite() || !lat.is_finite() || lat < 40.0 || lat > 85.0 || lon < -142.0 || lon > -50.0 {
+            continue
+        }
+        let .Some(parts) = parse_mb_local(row[date_col], row[time_col]) else { continue }
+        let .Some(conv) = local_to_utc(parts.0, parts.1, parts.2, parts.3, parts.4, parts.5, 1) else { continue }
+        let observed = conv.0
+        let obs_ns = conv.1
+        let replace = true
+        if by_id.get_view(sid) is .Some(prev) {
+            if obs_ns < prev.obs_ns {
+                replace = false
+            }
+        }
+        if replace {
+            let id = "MB-${sid}"
+            let name: str = row[name_col].trim().clone()
+            let p = project(lcc, lon, lat)
+            by_id.insert(id.clone(), TempStation { id, name, temp, observed, obs_ns, x: p.x, y: p.y, source: "MB" })
+        }
+    }
+    stations_from_map(move by_id)
+}
+
+fn temp_order(a: TempStation, b: TempStation) -> Ordering {
+    if a.temp > b.temp {
+        .Less
+    } else if a.temp < b.temp {
+        .Greater
+    } else {
+        std.text.cmp(a.id, b.id)
+    }
+}
+
+/// Build an SMCG kind 12 two-triangle-per-cell temperature grid over the
+/// canonical extent at `cols` x `rows` cells (cols+1 x rows+1 vertices), with
+/// each vertex coloured by the 3-nearest 1/d^3 blend.
+fn build_temp_grid(cols: u64, rows: u64, sx: [f64], sy: [f64], st: [f64]) -> Vec<u8> {
+    let nx = cols + 1
+    let ny = rows + 1
+    let dx = (TEMP_EXTENT_MAXX - TEMP_EXTENT_MINX) / cols.to_f64()
+    let dy = (TEMP_EXTENT_MAXY - TEMP_EXTENT_MINY) / rows.to_f64()
+    let vx: Vec<f64> = Vec.with_capacity(nx)
+    let vy: Vec<f64> = Vec.with_capacity(ny)
+    for i in 0..nx {
+        vx.push(TEMP_EXTENT_MINX + dx * i.to_f64())
+    }
+    for j in 0..ny {
+        vy.push(TEMP_EXTENT_MINY + dy * j.to_f64())
+    }
+    let colors: Vec<Rgb> = Vec.with_capacity(nx * ny)
+    for j in 0..ny {
+        let y = vy[j]
+        for i in 0..nx {
+            let x = vx[i]
+            let t = blend_temperature(x, y, sx, sy, st)
+            colors.push(temp_scale_color(t))
+        }
+    }
+    let g = Geom.new(12)
+    for j in 0..rows {
+        let y0 = vy[j]
+        let y1 = vy[j + 1]
+        for i in 0..cols {
+            let x0 = vx[i]
+            let x1 = vx[i + 1]
+            let row = j * nx
+            let row_next = row + nx
+            let c00 = colors[row + i]
+            let c10 = colors[row + i + 1]
+            let c11 = colors[row_next + i + 1]
+            let c01 = colors[row_next + i]
+            g.vertex(x0, y0, c00, 255)
+            g.vertex(x1, y0, c10, 255)
+            g.vertex(x1, y1, c11, 255)
+            g.vertex(x0, y0, c00, 255)
+            g.vertex(x1, y1, c11, 255)
+            g.vertex(x0, y1, c01, 255)
+        }
+    }
+    Geom.finish(move g)
+}
+
+/// Process the raw feeds of all providers at wall time `now_ns` (Unix ns).
+/// Pure: no filesystem, network or clock access. Merges MSC + QC + MB stations
+/// (dedupe within 2 km against higher-priority providers: MSC > QC > MB).
+/// Returns `.None` when no valid station survived from any provider.
+pub fn process_temperature(move inputs: TempInputs, now_ns: i64) -> Option<ProcessedTemp> {
+    let lcc = Lcc.new()
+    let msc_raw = if inputs.msc_ok { parse_msc_stations(inputs.msc_pages, lcc) } else { [] }
+    let qc_raw = if inputs.qc_ok { parse_qc_csv(inputs.qc_csv, lcc) } else { [] }
+    let mb_raw = if inputs.mb_ok { parse_mb_csv(inputs.mb_csv, lcc) } else { [] }
+    let msc_ok = inputs.msc_ok && msc_raw.len() > 0
+    let qc_ok = inputs.qc_ok && qc_raw.len() > 0
+    let mb_ok = inputs.mb_ok && mb_raw.len() > 0
+    let stations: Vec<TempStation> = []
+    for s in move msc_raw {
+        stations.push(s)
+    }
+    let msc_count = stations.len()
+    let qc_count: u64 = 0
+    for s in move qc_raw {
+        let dup = for k in stations {
+            let ddx = s.x - k.x
+            let ddy = s.y - k.y
+            if ddx * ddx + ddy * ddy <= TEMP_DEDUPE_SQ {
+                break true
+            }
+        } else {
+            false
+        }
+        if !dup {
+            stations.push(s)
+            qc_count += 1
+        }
+    }
+    let mb_count: u64 = 0
+    for s in move mb_raw {
+        let dup = for k in stations {
+            let ddx = s.x - k.x
+            let ddy = s.y - k.y
+            if ddx * ddx + ddy * ddy <= TEMP_DEDUPE_SQ {
+                break true
+            }
+        } else {
+            false
+        }
+        if !dup {
+            stations.push(s)
+            mb_count += 1
+        }
+    }
+    let n = stations.len()
+    if n == 0 {
+        return .None
+    }
+    let tmin = std.f64.INFINITY
+    let tmax = -std.f64.INFINITY
+    let tsum = 0.0
+    for s in stations {
+        if s.temp < tmin {
+            tmin = s.temp
+        }
+        if s.temp > tmax {
+            tmax = s.temp
+        }
+        tsum += s.temp
+    }
+    let tmin_r = round1(tmin)
+    let tmax_r = round1(tmax)
+    let mean_r = round1(tsum / n.to_f64())
+    stations.sort_by { a, b => temp_order(a, b) }
+
+    // ---- Voronoi-style 3-nearest-station blend grids: fine 180x180 and coarse 45x45
+    let sx: Vec<f64> = Vec.with_capacity(n)
+    let sy: Vec<f64> = Vec.with_capacity(n)
+    let st: Vec<f64> = Vec.with_capacity(n)
+    for s in stations {
+        sx.push(s.x)
+        sy.push(s.y)
+        st.push(s.temp)
+    }
+    let fill = build_temp_grid(TEMP_GRID_COLS, TEMP_GRID_ROWS, sx, sy, st)
+    let fill_low = build_temp_grid(TEMP_LOW_COLS, TEMP_LOW_ROWS, sx, sy, st)
+
+    // ---- document
+    let ts = std.time.Timestamp { ns: now_ns }
+    let fetched_at = std.time.format_rfc3339(ts)
+    let fetched_at_epoch = (now_ns / 1_000_000_000).to_u64()
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("source", TEMP_SOURCE)
+    w.field_str("source_url", TEMP_SOURCE_URL)
+    w.field_str("api_url", TEMP_API_URL)
+    w.key("providers")
+    w.begin_array()
+    w.begin_object()
+    w.field_str("id", "MSC")
+    w.field_str("name", "ECCC MSC SWOB real-time")
+    w.field_u64("count", msc_count)
+    w.field_bool("ok", msc_ok)
+    w.end_object()
+    w.begin_object()
+    w.field_str("id", "QC")
+    w.field_str("name", "MELCCFP RSCQ (Québec)")
+    w.field_u64("count", qc_count)
+    w.field_bool("ok", qc_ok)
+    w.end_object()
+    w.begin_object()
+    w.field_str("id", "MB")
+    w.field_str("name", "Manitoba Agriculture (AgriMaps)")
+    w.field_u64("count", mb_count)
+    w.field_bool("ok", mb_ok)
+    w.end_object()
+    w.end_array()
+    w.field_str("fetched_at", fetched_at)
+    w.field_u64("fetched_at_epoch", fetched_at_epoch)
+    w.field_str("unit", "°C")
+    w.field_u64("count", n)
+    w.field_f64("min", tmin_r)
+    w.field_f64("max", tmax_r)
+    w.field_f64("mean", mean_r)
+    w.key("scale")
+    w.begin_object()
+    w.field_i64("min", -60)
+    w.field_i64("max", 50)
+    w.key("stops")
+    w.begin_array()
+    for i in 0..TEMP_STOP_COUNT {
+        w.begin_object()
+        w.field_i64("t", TEMP_STOP_T[i].to_i64())
+        w.field_str("color", TEMP_STOP_HEX[i])
+        w.end_object()
+    }
+    w.end_array()
+    w.end_object()
+    w.key("grid")
+    w.begin_object()
+    w.field_u64("cols", TEMP_GRID_COLS)
+    w.field_u64("rows", TEMP_GRID_ROWS)
+    w.key("bbox")
+    w.begin_array()
+    w.f64(TEMP_EXTENT_MINX)
+    w.f64(TEMP_EXTENT_MINY)
+    w.f64(TEMP_EXTENT_MAXX)
+    w.f64(TEMP_EXTENT_MAXY)
+    w.end_array()
+    w.end_object()
+    w.field_bool("stale", false)
+    w.field_str("fill_url", TEMP_FILL_URL)
+    w.key("stations")
+    w.begin_array()
+    for s in stations {
+        w.begin_object()
+        w.field_str("id", s.id)
+        w.field_str("name", s.name)
+        w.field_f64("temp", round1(s.temp))
+        w.field_str("observed", s.observed)
+        w.field_f64("x", round1(s.x))
+        w.field_f64("y", round1(s.y))
+        w.field_str("source", s.source)
+        w.end_object()
+    }
+    w.end_array()
+    w.end_object()
+    let doc = w.finish()
+
+    .Some(ProcessedTemp {
+        doc,
+        fill,
+        fill_low,
+        fetched_at,
+        fetched_at_epoch,
+        count: n,
+        min: tmin_r,
+        max: tmax_r,
+        mean: mean_r,
+    })
+}
+
+// ------------------------------------------------------------ cache + live fetch
+
+/// Write the served temperature summary doc: every top-level field of the
+/// full internal doc except `stations`, with `grid` gaining `low_cols` /
+/// `low_rows`, `stale` set from the request-time cache age (or failure state),
+/// `error`/`notices` appended when the latest refresh failed, and the
+/// `stations_url` / `fill_low_url` links appended.
+fn build_temp_summary_ex(root: std.json.Cursor, stale: bool, error: str) -> str fails { std.json.Bad, std.Malformed } {
+    let failed = !error.is_empty()
+    let w = std.json.Writer.new()
+    w.begin_object()
+    let it = root
+    loop {
+        let nf = it.next_field()?
+        if nf is .Some(f) {
+            let key = f.key_str()?
+            if key == "stations" {
+                // stripped from the summary; served by /api/temperature/stations
+            } else if key == "grid" {
+                w.key("grid")
+                w.begin_object()
+                let gi = f.value
+                loop {
+                    let gn = gi.next_field()?
+                    if gn is .Some(gf) {
+                        let gkey = gf.key_str()?
+                        w.key(gkey)
+                        let grv = gf.value.raw()?
+                        let grs = std.bytes.to_str(grv)?
+                        w.raw(grs)?
+                    } else {
+                        break
+                    }
+                }
+                w.field_u64("low_cols", TEMP_LOW_COLS)
+                w.field_u64("low_rows", TEMP_LOW_ROWS)
+                w.end_object()
+            } else if key == "stale" {
+                w.field_bool("stale", stale || failed)
+            } else if key == "error" || key == "notices" {
+                // replaced below when failed
+            } else {
+                w.key(key)
+                let rv = f.value.raw()?
+                let rs = std.bytes.to_str(rv)?
+                w.raw(rs)?
+            }
+        } else {
+            break
+        }
+    }
+    if failed {
+        w.field_str("error", error)
+        w.key("notices")
+        w.begin_array()
+        w.str("temperature refresh failed; serving last successful data")
+        w.end_array()
+    }
+    w.field_str("stations_url", TEMP_STATIONS_URL)
+    w.field_str("fill_low_url", TEMP_FILL_LOW_URL)
+    w.end_object()
+    w.finish()
+}
+
+fn build_temp_summary(root: std.json.Cursor, stale: bool) -> str fails { std.json.Bad, std.Malformed } {
+    build_temp_summary_ex(root, stale, "")?
+}
+
+/// Failure-marked fresh/stale summary pair from the last-good internal doc.
+pub fn temperature_failure_views(doc: str, error: str) -> Option<(str, str)> {
+    let out: Option<(str, str)> = try {
+        let bytes = std.bytes.of_str(doc)
+        let root = std.json.Cursor.new(bytes)
+        let a = build_temp_summary_ex(root, true, error)?
+        let b = build_temp_summary_ex(root, true, error)?
+        .Some((a, b))
+    } catch {
+        std.json.Bad { .. } => .None,
+        std.Malformed { .. } => .None
+    }
+    out
+}
+
+/// Mark a stations document stale + error/notices without dropping stations.
+pub fn temperature_stations_mark_failure(doc: str, error: str) -> str {
+    let out: Option<str> = try {
+        let bytes = std.bytes.of_str(doc)
+        let root = std.json.Cursor.new(bytes)
+        let w = std.json.Writer.new()
+        w.begin_object()
+        let it = root
+        loop {
+            let nf = it.next_field()?
+            if nf is .Some(f) {
+                let key = f.key_str()?
+                if key == "stale" || key == "error" || key == "notices" {
+                    // rewritten below
+                } else {
+                    w.key(key)
+                    let rv = f.value.raw()?
+                    let rs = std.bytes.to_str(rv)?
+                    w.raw(rs)?
+                }
+            } else {
+                break
+            }
+        }
+        w.field_bool("stale", true)
+        w.field_str("error", error)
+        w.key("notices")
+        w.begin_array()
+        w.str("temperature refresh failed; serving last successful data")
+        w.end_array()
+        w.end_object()
+        .Some(w.finish())
+    } catch {
+        std.json.Bad { .. } => .None,
+        std.Malformed { .. } => .None
+    }
+    if out is .Some(s) { s } else { doc.clone() }
+}
+
+/// Build (summary fresh, summary stale, stations doc) from a full internal
+/// temperature doc (one with `stations` and `providers`).
+fn build_temperature_views(doc: str) -> (str, str, str) fails { std.json.Bad, std.Malformed } {
+    let bytes = std.bytes.of_str(doc)
+    let root = std.json.Cursor.new(bytes)
+    let fresh = build_temp_summary(root, false)?
+    let stale = build_temp_summary(root, true)?
+    let sw = std.json.Writer.new()
+    sw.begin_object()
+    sw.key("count")
+    let cr = root.field("count")?.raw()?
+    let crs = std.bytes.to_str(cr)?
+    sw.raw(crs)?
+    sw.key("providers")
+    let pr = root.field("providers")?.raw()?
+    let prs = std.bytes.to_str(pr)?
+    sw.raw(prs)?
+    sw.key("stations")
+    let sr = root.field("stations")?.raw()?
+    let srs = std.bytes.to_str(sr)?
+    sw.raw(srs)?
+    sw.end_object()
+    let stations_doc = sw.finish()
+    (fresh, stale, stations_doc)
+}
+
+/// Parse the fields of a cached `data/temperature/doc.json` needed by status.
+pub fn parse_temperature_doc(doc: str) -> Option<TemperatureCache> fails { std.json.Bad, std.Malformed } {
+    let bytes = std.bytes.of_str(doc)
+    let root = std.json.Cursor.new(bytes)
+    let fetched_at = str_or(root, "fetched_at")?
+    let fetched_at_epoch = u64_or(root, "fetched_at_epoch")?
+    let count = u64_or(root, "count")?
+    let mean_opt = root.opt_f64("mean")?
+    let mean: f64 = if mean_opt is .Some(v) { v } else { 0.0 }
+    let views = build_temperature_views(doc)?
+    let cache = TemperatureCache.empty()
+    cache.loaded = true
+    cache.doc = doc.clone()
+    cache.summary_fresh = views.0
+    cache.summary_stale = views.1
+    cache.stations_doc = views.2
+    cache.fetched_at = fetched_at
+    cache.fetched_at_epoch = fetched_at_epoch
+    cache.count = count
+    cache.mean = mean
+    .Some(cache)
+}
+
+/// Load the on-disk temperature cache (`data/temperature/{doc.json,fill.bin}`),
+/// or an unloaded cache when missing/invalid.
+pub fn load_temperature_cache() -> TemperatureCache needs { std.sys.Fs } {
+    let doc_opt: Option<str> = try {
+        .Some(std.sys.Fs.read_text("data/temperature/doc.json")?)
+    } catch {
+        std.sys.IoError { .. } => .None,
+        std.Malformed { .. } => .None
+    }
+    if doc_opt is .None {
+        return TemperatureCache.empty()
+    }
+    let doc = doc_opt ?? ""
+    let fill_opt: Option<Vec<u8>> = try {
+        .Some(std.sys.Fs.read("data/temperature/fill.bin")?)
+    } catch {
+        std.sys.IoError { .. } => .None
+    }
+    if fill_opt is .None {
+        return TemperatureCache.empty()
+    }
+    let fill_low_opt: Option<Vec<u8>> = try {
+        .Some(std.sys.Fs.read("data/temperature/fill_low.bin")?)
+    } catch {
+        std.sys.IoError { .. } => .None
+    }
+    if fill_low_opt is .None {
+        return TemperatureCache.empty()
+    }
+    let fill = fill_opt ?? []
+    let fill_low = fill_low_opt ?? []
+    let hf = parse_smcg_header(fill)
+    let hl = parse_smcg_header(fill_low)
+    if hf is .None || hl is .None {
+        return TemperatureCache.empty()
+    }
+    let kind_ok = if hf is .Some(h) { h.kind == 12 } else { false }
+    let low_ok = if hl is .Some(h) { h.kind == 12 } else { false }
+    if !kind_ok || !low_ok {
+        return TemperatureCache.empty()
+    }
+    let parsed: Option<TemperatureCache> = try {
+        parse_temperature_doc(doc)?
+    } catch {
+        std.json.Bad { .. } => .None,
+        std.Malformed { .. } => .None
+    }
+    if parsed is .None {
+        return TemperatureCache.empty()
+    }
+    let cache = parsed ?? TemperatureCache.empty()
+    cache.fill = fill
+    cache.fill_low = fill_low
+    cache
+}
+
+priv fn fetch_swob_pages(now_ns: i64, server_pid: u64) -> Option<Vec<Vec<u8>>> needs { http.Client, std.sys.Stdio, std.sys.Fs } {
+    if smc_abort_requested(server_pid) { return .None }
+    let start_s = now_ns / 1_000_000_000 - TEMP_WINDOW_SECONDS
+    if start_s < 0 {
+        return .None
+    }
+    let start_txt = std.time.format_rfc3339(std.time.Timestamp { ns: start_s * 1_000_000_000 })
+    let pages: Vec<Vec<u8>> = []
+    let offset: u64 = 0
+    let page_no: u64 = 0
+    let more = true
+    while more && page_no < TEMP_MAX_PAGES {
+        if smc_abort_requested(server_pid) { return .None }
+        let url = "${TEMP_API_URL}?f=json&lang=en&datetime=${start_txt}/..&limit=${TEMP_PAGE_LIMIT}&offset=${offset}&properties=tc_id-value,stn_nam-value,air_temp,date_tm-value"
+        let body_opt: Option<Vec<u8>> = try {
+            let timeout = http.ClientTimeout { connect_ms: 5000, headers_ms: 20000, total_ms: 60000, idle_ms: 30000 }
+            let req = http.ClientRequest.get(url)
+                .with_header("User-Agent", "situation-monitor-canada/0.1")?
+                .with_timeout(timeout)
+            let resp = http.Client.execute(req)?
+            if resp.status != 200 { .None } else { .Some(resp.body) }
+        } catch {
+            err => {
+                let _ = err
+                std.sys.Stdio.eprintln("temperature: feed request error")
+                .None
+            }
+        }
+        if smc_abort_requested(server_pid) { return .None }
+        if body_opt is .None {
+            return .None
+        }
+        let body = body_opt ?? []
+        let nr_opt: Option<u64> = try {
+            let root = std.json.Cursor.new(body)
+            root.opt_u64("numberReturned")?
+        } catch {
+            std.json.Bad { .. } => .None
+        }
+        let nret = nr_opt ?? 0
+        if nret == 0 {
+            more = false
+        } else {
+            pages.push(body)
+            offset += nret
+            page_no += 1
+            if nret < TEMP_PAGE_LIMIT {
+                more = false
+            }
+        }
+    }
+    if pages.len() == 0 {
+        return .None
+    }
+    .Some(pages)
+}
+
+priv fn fetch_text_once(url: str, server_pid: u64) -> Option<str> needs { http.Client, std.sys.Fs } {
+    if smc_abort_requested(server_pid) { return .None }
+    let body_opt: Option<Vec<u8>> = try {
+        let timeout = http.ClientTimeout { connect_ms: 5000, headers_ms: 15000, total_ms: 30000, idle_ms: 15000 }
+        let req = http.ClientRequest.get(url).with_timeout(timeout)
+        let resp = http.Client.execute(req)?
+        if resp.status != 200 { .None } else { .Some(resp.body) }
+    } catch {
+        err => {
+            let _ = err
+            .None
+        }
+    }
+    if smc_abort_requested(server_pid) { return .None }
+    if body_opt is .None {
+        return .None
+    }
+    let body = body_opt ?? []
+    let txt: Option<str> = try {
+        .Some(std.bytes.to_str(body)?)
+    } catch {
+        std.Malformed { .. } => .None
+    }
+    txt
+}
+
+/// Fetch a provider text feed. Tries the documented HTTPS URL first; the
+/// runtime HTTP client speaks TLS 1.3 only and some hosts (e.g. Manitoba
+/// Agriculture's IIS) reset TLS 1.3 handshakes, so on failure we retry the
+/// same public feed over plain HTTP.
+priv fn fetch_text(url: str, server_pid: u64) -> Option<str> needs { http.Client, std.sys.Stdio, std.sys.Fs } {
+    if smc_abort_requested(server_pid) { return .None }
+    let direct = fetch_text_once(url, server_pid)
+    if direct is .Some(t) {
+        return .Some(t)
+    }
+    if smc_abort_requested(server_pid) { return .None }
+    if url.starts_with("https://") {
+        let rest: str = url[8..].clone()
+        let plain = "http://${rest}"
+        let fallback = fetch_text_once(plain, server_pid)
+        if fallback is .Some(t) {
+            return .Some(t)
+        }
+    }
+    if !smc_abort_requested(server_pid) {
+        std.sys.Stdio.eprintln("temperature: provider fetch failed for ${url}")
+    }
+    .None
+}
+
+/// Fetch all three providers (MSC SWOB pages, QC CSV, MB CSV), merge + build
+/// the temperature doc and SMCG kind 12 grid and atomically rewrite
+/// `data/temperature/{fill.bin,doc.json}`. A single provider failure is
+/// tolerated (recorded as `ok: false`); the previous cache is left untouched
+/// and `false` returned only when no stations at all were obtained or writes fail.
+fn temperature_recompress_siblings(server_pid: u64) needs { std.sys.Process, std.sys.Stdio, std.sys.Fs } {
+    if smc_abort_requested(server_pid) { return }
+    let cmd = std.sys.command("node")
+    std.sys.arg(mut cmd, "scripts/compress_files.mjs")
+    std.sys.arg(mut cmd, "--quality=5")
+    std.sys.arg(mut cmd, "data/temperature/fill.bin")
+    std.sys.arg(mut cmd, "data/temperature/fill_low.bin")
+    std.sys.arg(mut cmd, "data/temperature/doc.json")
+    std.sys.timeout(mut cmd, 30_000_000_000)
+    let out_opt: Option<std.sys.Output> = try {
+        .Some(std.sys.Process.run_status(cmd)?)
+    } catch {
+        std.sys.IoError { .. } => .None
+    }
+    if out_opt is .None {
+        std.sys.Stdio.eprintln("temperature: warning: could not run sibling compressor (raw cache is fresh)")
+        return
+    }
+    let out = out_opt ?? std.sys.Output { status: .Unknown, stdout: "", stderr: "", timed_out: false, elapsed_ms: 0 }
+    let ok = false
+    match out.status {
+        .Code { code } => { if code == 0 { ok = true } },
+        _ => (),
+    }
+    if !ok {
+        std.sys.Stdio.eprintln("temperature: warning: sibling compression failed (raw cache is fresh)")
+    }
+}
+
+fn temperature_fail(mut cache: TemperatureCache, message: str, now_epoch: u64) -> RefreshOutcome {
+    cache.last_error = message.clone()
+    cache.last_failure_epoch = now_epoch
+    cache.refresh_failed = true
+    RefreshOutcome.Failed { message: message.clone() }
+}
+
+pub fn refresh_temperature(mut cache: TemperatureCache, server_pid: u64) -> RefreshOutcome needs { http.Client, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Process } {
+    if smc_abort_requested(server_pid) { return .Aborted }
+    let now_ns = std.sys.Clock.wall().ns
+    let now_epoch = (now_ns / 1_000_000_000).to_u64()
+    cache.last_attempt_epoch = now_epoch
+    let msc_fetch = fetch_swob_pages(now_ns, server_pid)
+    if smc_abort_requested(server_pid) { return .Aborted }
+    let msc_ok = msc_fetch is .Some(_)
+    let msc_pages = msc_fetch ?? []
+    let qc_fetch = fetch_text(TEMP_QC_URL, server_pid)
+    if smc_abort_requested(server_pid) { return .Aborted }
+    let qc_ok = qc_fetch is .Some(_)
+    let qc_csv = qc_fetch ?? ""
+    let mb_fetch = fetch_text(TEMP_MB_URL, server_pid)
+    if smc_abort_requested(server_pid) { return .Aborted }
+    let mb_ok = mb_fetch is .Some(_)
+    let mb_csv = mb_fetch ?? ""
+    if smc_abort_requested(server_pid) { return .Aborted }
+    let inputs = TempInputs { msc_pages, msc_ok, qc_csv, qc_ok, mb_csv, mb_ok }
+    let processed = process_temperature(move inputs, now_ns)
+    if smc_abort_requested(server_pid) { return .Aborted }
+    if processed is .None {
+        std.sys.Stdio.eprintln("temperature: no stations from any provider; keeping previous cache")
+        return temperature_fail(mut cache, "temperature refresh failed: no station data from providers", now_epoch)
+    }
+    let p = processed ?? ProcessedTemp {
+        doc: "",
+        fill: [],
+        fill_low: [],
+        fetched_at: "",
+        fetched_at_epoch: 0,
+        count: 0,
+        min: 0.0,
+        max: 0.0,
+        mean: 0.0,
+    }
+    let views_opt: Option<(str, str, str)> = try {
+        .Some(build_temperature_views(p.doc)?)
+    } catch {
+        std.json.Bad { .. } => .None,
+        std.Malformed { .. } => .None
+    }
+    if smc_abort_requested(server_pid) { return .Aborted }
+    if views_opt is .None {
+        std.sys.Stdio.eprintln("temperature: summary split failed; keeping previous cache")
+        return temperature_fail(mut cache, "temperature refresh failed: summary build failed", now_epoch)
+    }
+    let views = views_opt ?? ("", "", "")
+    if smc_abort_requested(server_pid) { return .Aborted }
+    let wrote: bool = try {
+        std.sys.Fs.make_dir_all("data/temperature")?
+        std.sys.Fs.write_atomic("data/temperature/fill.bin", p.fill)?
+        std.sys.Fs.write_atomic("data/temperature/fill_low.bin", p.fill_low)?
+        std.sys.Fs.write_atomic("data/temperature/doc.json", p.doc)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+    if !wrote {
+        std.sys.Stdio.eprintln("temperature: cache write failed; keeping previous cache")
+        return temperature_fail(mut cache, "temperature refresh failed: cache write failed", now_epoch)
+    }
+    // Keep precompressed siblings in lockstep with the freshly written raw files;
+    // quality 5 keeps the helper ~1 s instead of ~10 s so shutdown stays prompt.
+    temperature_recompress_siblings(server_pid)
+    if smc_abort_requested(server_pid) { return .Aborted }
+    cache.loaded = true
+    cache.doc = p.doc
+    cache.summary_fresh = views.0
+    cache.summary_stale = views.1
+    cache.stations_doc = views.2
+    cache.fill = p.fill
+    cache.fill_low = p.fill_low
+    cache.fetched_at = p.fetched_at
+    cache.fetched_at_epoch = p.fetched_at_epoch
+    cache.count = p.count
+    cache.mean = p.mean
+    cache.last_error = ""
+    cache.refresh_failed = false
+    .Ok
+}

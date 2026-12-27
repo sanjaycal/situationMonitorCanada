@@ -1,0 +1,184 @@
+namespace backend
+
+fn near(a: f64, b: f64, eps: f64) -> bool {
+    (a - b).abs() <= eps
+}
+
+test "LCC projection matches the Elections Canada reference points" {
+    let lcc = Lcc.new()
+    let ottawa = project(lcc, -75.6972, 45.4215)
+    assert near(ottawa.x, 1132562.788511822, 1e-6)
+    assert near(ottawa.y, -2180294.990377791, 1e-6)
+    let toronto = project(lcc, -79.3832, 43.6532)
+    assert near(toronto.x, 886138.4953064825, 1e-6)
+    assert near(toronto.y, -2442239.94817161, 1e-6)
+    let vancouver = project(lcc, -123.1207, 49.2827)
+    assert near(vancouver.x, -2319844.594449023, 1e-6)
+    assert near(vancouver.y, -1363601.8098303, 1e-6)
+    let whitehorse = project(lcc, -135.0568, 60.7212)
+    assert near(whitehorse.x, -2256291.7481624745, 1e-6)
+    assert near(whitehorse.y, 88329.47687857877, 1e-6)
+    let iqaluit = project(lcc, -68.5167, 63.7467)
+    assert near(iqaluit.x, 954096.7662767163, 1e-6)
+    assert near(iqaluit.y, -129598.51975630037, 1e-6)
+    let stjohns = project(lcc, -52.7126, 47.5615)
+    assert near(stjohns.x, 2641382.655581543, 1e-6)
+    assert near(stjohns.y, -1218618.9838916804, 1e-6)
+}
+
+test "LCC projection puts the origin at zero and stays in the map extent" {
+    let lcc = Lcc.new()
+    let origin = project(lcc, -91.86666666666666, 63.390675)
+    // Origin latitude/longitude: x sits on the central meridian (0 after origin
+    // shift), y is rho0 below the origin northing.
+    assert near(origin.x, 6200000.0 - ORIGIN_X, 1e-3)
+    let toronto = project(lcc, -79.3832, 43.6532)
+    assert toronto.x > -2680477.51 && toronto.x < 2680477.61
+    assert toronto.y > -2712066.03 && toronto.y < 2712065.85
+}
+
+test "closed-ring Douglas-Peucker keeps only points beyond 150 m" {
+    // A ring with realistic (100 km) edges: every corner is a real corner.
+    let ring: Vec<Pt> = [
+        Pt { x: 0.0, y: 0.0 },
+        Pt { x: 100000.0, y: 500.0 },
+        Pt { x: 200000.0, y: 0.0 },
+        Pt { x: 200000.0, y: 100000.0 },
+        Pt { x: 100000.0, y: 100300.0 },
+        Pt { x: 0.0, y: 100000.0 },
+    ]
+    let kept = simplify_closed(ring, 150.0)
+    assert kept.len() == 6
+    // Near-collinear points within tolerance are dropped (compare with the
+    // reference script's output for the same input).
+    let noisy: Vec<Pt> = [
+        Pt { x: 0.0, y: 0.0 },
+        Pt { x: 100000.0, y: 40.0 },
+        Pt { x: 100000.0, y: 40.001 },
+        Pt { x: 200000.0, y: -30.0 },
+        Pt { x: 200000.0, y: 100000.0 },
+        Pt { x: 100000.0, y: 100000.0 },
+        Pt { x: 100000.0, y: 100000.0 },
+        Pt { x: 0.0, y: 100000.0 },
+    ]
+    let slim = simplify_closed(noisy, 150.0)
+    assert slim.len() == 4
+    assert slim[0].x == 0.0 && slim[0].y == 0.0
+    assert slim[1].x == 200000.0 && near(slim[1].y, -30.0, 1e-9)
+    assert slim[2].x == 200000.0 && slim[2].y == 100000.0
+    assert slim[3].x == 0.0 && slim[3].y == 100000.0
+}
+
+test "rings of three points or fewer pass through unchanged" {
+    let tri: Vec<Pt> = [Pt { x: 0.0, y: 0.0 }, Pt { x: 10.0, y: 0.0 }, Pt { x: 0.0, y: 10.0 }]
+    let kept = simplify_closed(tri, 150.0)
+    assert kept.len() == 3
+    assert kept[1].x == 10.0
+}
+
+test "ear clipping a square yields two CCW triangles covering the area" {
+    let ring: Vec<Pt> = [
+        Pt { x: 0.0, y: 0.0 },
+        Pt { x: 10.0, y: 0.0 },
+        Pt { x: 10.0, y: 10.0 },
+        Pt { x: 0.0, y: 10.0 },
+    ]
+    let tris = ear_clip(ring)
+    assert tris.len() == 6
+    // Reference order: [[0,10],[0,0],[10,0]], [[10,0],[10,10],[0,10]]
+    assert tris[0].x == 0.0 && tris[0].y == 10.0
+    assert tris[1].x == 0.0 && tris[1].y == 0.0
+    assert tris[2].x == 10.0 && tris[2].y == 0.0
+    assert tris[3].x == 10.0 && tris[3].y == 0.0
+    assert tris[4].x == 10.0 && tris[4].y == 10.0
+    assert tris[5].x == 0.0 && tris[5].y == 10.0
+}
+
+test "ear clipping a concave pentagon matches the reference triangles" {
+    let ring: Vec<Pt> = [
+        Pt { x: 0.0, y: 0.0 },
+        Pt { x: 1000.0, y: 0.0 },
+        Pt { x: 1200.0, y: 600.0 },
+        Pt { x: 500.0, y: 1000.0 },
+        Pt { x: -200.0, y: 600.0 },
+    ]
+    let tris = ear_clip(ring)
+    assert tris.len() == 9
+    let area2 = signed_area(ring)
+    let tri_area = 0.0
+    let k = 0
+    while k < tris.len() {
+        let a = tris[k]
+        let b = tris[k + 1]
+        let c = tris[k + 2]
+        let cr = (b.x - a.x) * (c.y - a.y) - (b.y - a.y) * (c.x - a.x)
+        assert cr > 0.0
+        tri_area += cr / 2.0
+        k += 3
+    }
+    assert near(tri_area, area2, 1e-6)
+}
+
+test "ear clipping normalises clockwise input" {
+    let ring: Vec<Pt> = [
+        Pt { x: 0.0, y: 0.0 },
+        Pt { x: 0.0, y: 10.0 },
+        Pt { x: 10.0, y: 10.0 },
+        Pt { x: 10.0, y: 0.0 },
+    ]
+    let tris = ear_clip(ring)
+    assert tris.len() == 6
+    let k = 0
+    while k < tris.len() {
+        let a = tris[k]
+        let b = tris[k + 1]
+        let c = tris[k + 2]
+        let cr = (b.x - a.x) * (c.y - a.y) - (b.y - a.y) * (c.x - a.x)
+        assert cr > 0.0
+        k += 3
+    }
+}
+
+test "even-odd point in polygon handles outer rings and holes" {
+    let outer: Vec<Pt> = [
+        Pt { x: 0.0, y: 0.0 },
+        Pt { x: 10.0, y: 0.0 },
+        Pt { x: 10.0, y: 10.0 },
+        Pt { x: 0.0, y: 10.0 },
+    ]
+    let hole: Vec<Pt> = [
+        Pt { x: 4.0, y: 4.0 },
+        Pt { x: 6.0, y: 4.0 },
+        Pt { x: 6.0, y: 6.0 },
+        Pt { x: 4.0, y: 6.0 },
+    ]
+    let rings: Vec<Vec<Pt>> = []
+    assert !point_in_rings(20.0, 20.0, rings)
+    rings.push(outer)
+    assert point_in_rings(2.0, 2.0, rings)
+    assert !point_in_rings(12.0, 2.0, rings)
+    rings.push(hole)
+    assert !point_in_rings(5.0, 5.0, rings)
+    assert point_in_rings(1.0, 5.0, rings)
+}
+
+test "point in polygon works on a real riding ring neighbourhood" {
+    // Toronto-area point from the contract: x=886138, y=-2442240 sits in ED 35112.
+    let ring: Vec<Pt> = [
+        Pt { x: 880000.0, y: -2450000.0 },
+        Pt { x: 895000.0, y: -2450000.0 },
+        Pt { x: 895000.0, y: -2430000.0 },
+        Pt { x: 880000.0, y: -2430000.0 },
+    ]
+    let rings: Vec<Vec<Pt>> = []
+    rings.push(ring)
+    assert point_in_rings(886138.0, -2442240.0, rings)
+    assert !point_in_rings(886138.0, -2500000.0, rings)
+}
+
+test "round2 matches JavaScript Math.round(v*100)/100" {
+    assert near(round2(-350583.74), -350583.74, 1e-9)
+    assert near(round2(-2442239.94817161), -2442239.95, 1e-9)
+    assert near(round2(0.005), 0.01, 1e-9)
+    assert near(round2(-0.005), 0.0, 0.0)
+}
