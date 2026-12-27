@@ -261,8 +261,11 @@ ready-to-serve generations under `backend/data/ready/`.
 **Slow networks.** The Blood server negotiates `Accept-Encoding`: precompressed Brotli
 (.br, q11 from `compress_assets.mjs`) / gzip siblings are served for all derived geometry,
 JSON and built frontend assets (e.g. ridings fill 4.96 MB → 769 KB br, roads 12.7 MB →
-3.46 MB br, JS 264 KB → 72 KB br, CSS 69 KB → 8 KB br, city-water Toronto fill 1.94 MB →
-325 KB br). Worker-published ready payloads (weather, temperature, transit) are built in
+3.46 MB br, JS 264 KB → 72 KB br, CSS 69 KB → 8 KB br, city-water Toronto fill 1.98 MB →
+336 KB br). Small water polygons may be omitted from `fill.bin` only to keep its br under
+~350 KiB for Montréal (623 of 899 polygons) and Ottawa (681 of 1046)
+(`buffers.fill_only_omissions` in the manifest); `land.bin`, `shore.bin` and `rivers.bin`
+always include every polygon, ring and line. Worker-published ready payloads (weather, temperature, transit) are built in
 immutable `g<generation>/` directories with pre-encoded `.br`/`.gz` siblings (q5 for live
 ready JSON/geometry; arrivals stop JSON is pre-gzipped in the worker's `arrivals.bin`
 slices) and only become visible when the complete generation's `current.json` pointer is
@@ -317,7 +320,11 @@ background, with stale-while-revalidate so cached data paints immediately:
   (`coastline → lake shores → cityWaterFill → cityWaterLand → cityWaterShore →
   cityWaterRiver → weather`), hidden when `LAKES` is off, and uses the same origin-relative
   LCC map-space vertices as every other layer so it stays aligned at any zoom up to the
-  deeper maximum.
+  deeper maximum. The only intentional polygon omission is fill-only: Montréal (623 tiny
+  ponds/waterbodies of 899) and Ottawa (681 of 1046) omit the smallest polygons from
+  `fill.bin` to stay within its br budget (manifest `buffers.fill_only_omissions`);
+  `land.bin`, `shore.bin` and `rivers.bin` cover all official polygons, rings and lines
+  (e.g. shore ring counts equal each city's `counts.water_rings`).
 
 ## Repository layout and data files
 
@@ -390,7 +397,7 @@ Elections are addressed by year id `<eid>` = `2025` or `2021`.
 | `GET /api/base/geometry/coastline` / `lake-shores` / `provinces/borders` | outer coastline, lake outlines (kind 8), internal province borders (kind 9) |
 | `GET /api/base/geometry/rivers` / `roads` | NRCan Atlas 1:1M rivers (blue, kind 10; aligned to riding boundaries where a river forms one) and Statistics Canada NRN highways/arterials (grey, kind 11), clipped to Canada |
 | `GET /api/base/road-labels` | JSON label anchors along major roads (`text`, map-space `x`/`y`, `angle`, `length`) for the ROAD LABELS overlay |
-| `GET /api/base/city-water` | manifest for the accurate city hydrography overlay: per-city `map_bbox`, `suggested_zoom_m` / `fade_from_m`, buffer metadata (`fill`/`land`/`shore`/`rivers`), per-city official provincial `source` (name, dataset URL, attribution, licence/licence URL) and aggregate provincial attribution/licence list |
+| `GET /api/base/city-water` | manifest for the accurate city hydrography overlay: per-city `map_bbox`, `suggested_zoom_m` / `fade_from_m`, buffer metadata (`fill`/`land`/`shore`/`rivers`), fill-only omission metadata (`fill_only_omissions`), per-city official provincial `source` (name, dataset URL, attribution, licence/licence URL) and aggregate provincial attribution/licence list |
 | `GET /api/base/city-water/<city>/fill` / `land` / `shore` / `rivers` | SMCG binary buffers: water-fill triangles kind 13 (`#f4f3ee`), island land-fill triangles kind 16 (`#e8e4d8`, triangulated from the water polygons' hole rings), shoreline lines kind 14 (`#6f7c76`), river lines kind 15 (blue) — precompressed `.br`/`.gz` siblings, cacheable for ~1 h |
 | `GET /api/weather/alerts` (`?refresh=1`) | active alerts **summary list** (id, type, names, region, province, status, issued/expires, bbox/center, colour, `detail_url` — no full text/rings); refreshes live when older than 10 min |
 | `GET /api/weather/alerts/<id>` | full single alert: summary fields + `text_en`, `text_fr` and projected `rings` (fetched lazily when an alert is selected; 404 unknown id) |

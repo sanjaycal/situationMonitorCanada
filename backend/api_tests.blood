@@ -473,6 +473,11 @@ test "city water manifest and buffer artifacts are present and valid SMCG" {
         assert u64_or(kinds, "fill")? == 13 && u64_or(kinds, "shore")? == 14 && u64_or(kinds, "rivers")? == 15 && u64_or(kinds, "land")? == 16
         let it = root.field("cities")?
         let seen: u64 = 0
+        let mtl_dropped: u64 = 0
+        let mtl_total: u64 = 0
+        let ott_dropped: u64 = 0
+        let ott_total: u64 = 0
+        let other_dropped: u64 = 0
         loop {
             let nx = it.next_elem()?
             if nx is .Some(c) {
@@ -482,11 +487,20 @@ test "city water manifest and buffer artifacts are present and valid SMCG" {
                 let shorec = bc.field("shore")?
                 let riversc = bc.field("rivers")?
                 let landc = bc.field("land")?
+                let counts_c = c.field("counts")?
+                let water_rings = u64_or(counts_c, "water_rings")?
+                let water_points = u64_or(counts_c, "water_points")?
                 assert str_or(fillc, "file")? == "${id}.fill.bin"
                 assert u64_or(fillc, "kind")? == 13
                 assert u64_or(fillc, "br_bytes")? <= 350 * 1024
                 assert str_or(shorec, "file")? == "${id}.shore.bin"
                 assert u64_or(shorec, "kind")? == 14
+                // shore.bin must contain EVERY official ring/segment (never filtered by the fill budget)
+                assert u64_or(shorec, "rings")? == water_rings
+                assert u64_or(shorec, "segments")? == water_points
+                let shore_verts = u64_or(shorec, "vertices")?
+                assert shore_verts == water_points * 2
+                assert u64_or(shorec, "bytes")? == 16 + shore_verts * 12
                 assert str_or(riversc, "file")? == "${id}.rivers.bin"
                 assert u64_or(riversc, "kind")? == 15
                 assert str_or(landc, "file")? == "${id}.land.bin"
@@ -496,12 +510,38 @@ test "city water manifest and buffer artifacts are present and valid SMCG" {
                 assert u64_or(landc, "vertices")? > 0 && u64_or(landc, "triangles")? > 0
                 assert u64_or(landc, "islands")? > 0
                 assert u64_or(fillc, "vertices")? > 0 && u64_or(fillc, "triangles")? > 0
+                let dropped = u64_or(fillc, "water_polygons_dropped")?
+                let total = dropped + u64_or(fillc, "water_polygons_included")?
+                if id == "montreal" {
+                    mtl_dropped = dropped
+                    mtl_total = total
+                } else if id == "ottawa" {
+                    ott_dropped = dropped
+                    ott_total = total
+                } else {
+                    assert dropped == 0
+                    other_dropped += dropped
+                }
                 seen += 1
             } else {
                 break
             }
         }
         assert seen == 8
+        assert mtl_dropped > 0 && ott_dropped > 0 && other_dropped == 0
+        // manifest fill-only omission metadata must be truthful and match per-city counts
+        let omissions = buffers_c.field("fill_only_omissions")?
+        let mo = omissions.field("montreal")?
+        assert u64_or(mo, "water_polygons_dropped")? == mtl_dropped
+        assert u64_or(mo, "water_polygons_total")? == mtl_total
+        let oo = omissions.field("ottawa")?
+        assert u64_or(oo, "water_polygons_dropped")? == ott_dropped
+        assert u64_or(oo, "water_polygons_total")? == ott_total
+        assert omissions.get_field("toronto")? is .None
+        let onote = str_or(buffers_c, "omission_note")?
+        assert onote.contains("fill") && onote.contains("shore") && onote.contains("land") && onote.contains("rivers") && onote.contains("all")
+        let bnote = str_or(buffers_c, "note")?
+        assert bnote.contains("fill_only_omissions") && bnote.contains("never filtered")
         // handler returns manifest, binary buffer and 404 for unknown city
         let mr = handle_city_water_manifest(0)
         assert mr.status == 200 && mr.cache_control == CACHE_API_DATA

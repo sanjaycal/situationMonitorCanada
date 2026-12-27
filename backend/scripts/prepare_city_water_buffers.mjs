@@ -119,12 +119,11 @@ function buildFill(polys, minArea) {
   return { buf: g.finish(), vertices: g.count, triangles, included, holesIncluded }
 }
 
-function buildShore(polys, minArea) {
+function buildShore(polys) {
   const g = new Geom(SHORE_KIND)
   let segments = 0
   let rings = 0
   for (const poly of polys) {
-    if (poly.area < minArea) continue
     for (const ring of [poly.outer, ...poly.holes]) {
       const n = ring.length / 2
       if (n < 2) continue
@@ -279,7 +278,7 @@ function chooseFill(doc) {
   let minArea = 0
   let fill = all
   if (allBr > TARGET_FILL_BR && polys.length > 1) {
-    // Adaptive: drop the smallest water polygons (for buffers only; index.json
+    // Adaptive: omit the smallest water polygons from fill.bin only (index.json
     // original counts/metadata stay intact) until br fill fits the budget.
     const areas = polys.map((p) => p.area).sort((a, b) => a - b)
     let lo = 0
@@ -308,7 +307,7 @@ function chooseFill(doc) {
     minArea = best.minArea
   }
   const land = buildLand(polys)
-  const shore = buildShore(polys, minArea)
+  const shore = buildShore(polys)
   const river = buildRivers(rivers)
   const dropped = polys.filter((p) => p.area < minArea).length
   return { fill, land, shore, river, fillBr: allBr, minArea, dropped, polysTotal: polys.length }
@@ -368,6 +367,16 @@ function main() {
     city.buffers = buffers
     summary.push({ id, ...buffers })
   }
+  const fillOmissions = {}
+  for (const s of summary) {
+    if (s.fill.water_polygons_dropped > 0) {
+      fillOmissions[s.id] = {
+        water_polygons_dropped: s.fill.water_polygons_dropped,
+        water_polygons_total: s.fill.water_polygons_included + s.fill.water_polygons_dropped,
+        min_outer_area_m2: s.fill.min_outer_area_m2,
+      }
+    }
+  }
   doc.buffers = {
     generated_at: new Date().toISOString().replace(/\.\d{3}Z$/, 'Z'),
     format: 'SMCG',
@@ -383,7 +392,9 @@ function main() {
     river_alpha: RIVER_ALPHA,
     target_fill_br_bytes: TARGET_FILL_BR,
     draw_order: ['fill', 'land', 'shore', 'rivers'],
-    note: 'fill triangles use earcut with holes; land triangles use earcut over every water polygon hole (island = land, land fill #e8e4d8 opaque; nested water polygon outers/nested hole rings, if any, are excluded as holes); shore/rivers are consecutive vertex-pair SMCG line buffers; tiny water polygons may be omitted from fill buffers only to keep fill .br <= target (original water counts remain in city metadata).',
+    fill_only_omissions: fillOmissions,
+    omission_note: 'Only fill.bin may omit the smallest water polygons to keep its .br <= target; land.bin, shore.bin and rivers.bin always include all water polygons, rings and lines. Original official counts remain in each city counts metadata.',
+    note: 'fill triangles use earcut with holes (small water polygons may be omitted from fill triangles only to keep fill .br <= target; see fill_only_omissions); land triangles use earcut over every water polygon hole (island = land, land fill #e8e4d8 opaque; nested water polygon outers/nested hole rings, if any, are excluded as holes); shore/rivers are consecutive vertex-pair SMCG line buffers built from all polygons/rings/lines (never filtered by the fill budget).',
   }
   const tmp = `${INDEX}.tmp-${process.pid}`
   fs.writeFileSync(tmp, JSON.stringify(doc, null, 1))
@@ -392,7 +403,7 @@ function main() {
     console.log(
       `${s.id.padEnd(9)} fill raw=${s.fill.bytes}B br=${s.fill.br_bytes}B gz=${s.fill.gz_bytes}B tris=${s.fill.triangles} verts=${s.fill.vertices} poly=${s.fill.water_polygons_included}/${s.fill.water_polygons_included + s.fill.water_polygons_dropped} dropped=${s.fill.water_polygons_dropped}` +
       ` | land raw=${s.land.bytes}B br=${s.land.br_bytes}B gz=${s.land.gz_bytes}B tris=${s.land.triangles} verts=${s.land.vertices} islands=${s.land.islands} nested=${s.land.nested_water_polygons_excluded}/${s.land.nested_hole_rings_excluded}` +
-      ` | shore raw=${s.shore.bytes}B br=${s.shore.br_bytes}B segs=${s.shore.segments} | rivers raw=${s.rivers.bytes}B br=${s.rivers.br_bytes}B segs=${s.rivers.segments}`
+      ` | shore raw=${s.shore.bytes}B br=${s.shore.br_bytes}B rings=${s.shore.rings} segs=${s.shore.segments} | rivers raw=${s.rivers.bytes}B br=${s.rivers.br_bytes}B segs=${s.rivers.segments}`
     )
   }
 }
