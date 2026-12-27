@@ -63,3 +63,21 @@ jobs:
           cache-from: type=gha
           cache-to: type=gha,mode=max
           provenance: false
+
+      - name: Smoke-test published image
+        if: github.event_name != 'pull_request'
+        run: |
+          set -eu
+          IMG="${IMAGE_NAME}:sha-${GITHUB_SHA::7}"
+          docker pull "$IMG"
+          docker run -d --name smc-smoke -p 18787:8787 "$IMG"
+          ok=0
+          for i in $(seq 1 20); do
+            if curl -fsS http://127.0.0.1:18787/api/status >/tmp/smc-status.json; then ok=1; break; fi
+            sleep 1
+          done
+          docker logs smc-smoke | tail -20 || true
+          if [ "$ok" != "1" ]; then echo "container did not answer /api/status" >&2; exit 1; fi
+          grep -q '"name":"situation-monitor-canada"' /tmp/smc-status.json
+          curl -fsS http://127.0.0.1:18787/ | grep -qi 'Situation Monitor'
+          docker rm -f smc-smoke
