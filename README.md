@@ -573,8 +573,49 @@ compiler on Ubuntu 24.04, and produces a runtime image with Node (for the
 worker helper scripts), the server binary and `frontend/dist`. Workers are
 started by `docker-entrypoint.sh` (same supervisor model as `run.sh`).
 
-**No data is baked into the image** (consistent with data ownership / no data in
-the repo). Mount a prepared `backend/data` directory at `/app/backend/data`:
+**Data is never committed to the repo.** The image can either be built without
+data (mount a prepared `backend/data` at runtime) or pull a prepared data archive
+during the Docker build:
+
+1. Pack the static data (only `backend/data/derived` + `.br`/`.gz` siblings; no
+   keys, caches or runtime state) and upload it somewhere the build can read:
+
+   ```sh
+   backend/scripts/pack_data.sh /tmp/smc-data.tar.gz
+   # upload to e.g. a GCS bucket / any HTTPS URL; note the sha256 printed
+   ```
+
+2. Build with the archive URL (and optional checksum). `SMC_DATA_URL` accepts
+   `https://`, `http://` or `gs://bucket/key` (private GCS objects use the
+   Cloud Build / metadata service-account token; use a signed/public URL when
+   building on GitHub Actions). `SMC_DATA_SHA256` verifies the archive.
+
+   ```sh
+   docker build \
+     --build-arg SMC_DATA_URL=https://storage.googleapis.com/my-bucket/smc-data.tar.gz \
+     --build-arg SMC_DATA_SHA256=<sha256> \
+     -t situation-monitor-canada .
+   docker run --rm -p 8787:8787 situation-monitor-canada
+   ```
+
+   In GitHub Actions the workflow passes the repository **variable** (or
+   secret) `SMC_DATA_URL` and `SMC_DATA_SHA256` as those build args:
+
+   ```sh
+   gh variable set SMC_DATA_URL --body "https://storage.googleapis.com/.../smc-data.tar.gz"
+   gh variable set SMC_DATA_SHA256 --body "<sha256>"
+   ```
+
+   The Dockerfile `data` stage runs `backend/scripts/docker_data_bootstrap.mjs`,
+   extracts the archive relative to `backend/data` and copies it into the final
+   image. Without `SMC_DATA_URL` the build still succeeds and produces the
+   data-free image.
+
+You can also skip baking data and mount a prepared `backend/data` directory at
+`/app/backend/data` — or let the container pull at startup by setting
+`SMC_DATA_URL` (and optional `SMC_DATA_SHA256` / `SMC_DATA_FORCE=1`) at runtime;
+the entrypoint runs the same bootstrap script before starting the server and
+workers:
 
 ```sh
 docker build -t situation-monitor-canada .

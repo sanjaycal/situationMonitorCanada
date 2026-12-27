@@ -5,6 +5,11 @@
 set -eu
 cd /app/backend
 
+# Pull prepared data into backend/data when SMC_DATA_URL is set at runtime
+# (skipped when data is already baked into the image or mounted, or when
+# SMC_DATA_URL is unset). Build-time pulls happen in the Dockerfile data stage.
+node /app/backend/scripts/docker_data_bootstrap.mjs
+
 if [ "${SMC_ROLE:-}" = "" ]; then
     mkdir -p data/transit/tmp data/ready/refresh
     # Clean stale pid files left in a mounted data volume from a previous run.

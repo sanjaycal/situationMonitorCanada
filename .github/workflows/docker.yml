@@ -60,6 +60,8 @@ jobs:
           labels: ${{ steps.meta.outputs.labels }}
           build-args: |
             BLOOD_VERSION=0.0.25
+            SMC_DATA_URL=${{ vars.SMC_DATA_URL || secrets.SMC_DATA_URL }}
+            SMC_DATA_SHA256=${{ vars.SMC_DATA_SHA256 || secrets.SMC_DATA_SHA256 }}
           cache-from: type=gha
           cache-to: type=gha,mode=max
           provenance: false

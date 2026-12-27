@@ -14,6 +14,10 @@
 
 ARG BLOOD_VERSION=0.0.25
 ARG NODE_IMAGE=node:24-bookworm-slim
+# Optional build-time data pull (archive whose contents are relative to
+# backend/data, e.g. derived/). Not set -> image is built without data.
+ARG SMC_DATA_URL=""
+ARG SMC_DATA_SHA256=""
 
 # --------------------------------------------------------------------- frontend
 FROM ${NODE_IMAGE} AS frontend
@@ -57,12 +61,36 @@ COPY backend/package.blood backend/package.lock ./
 COPY backend/*.blood ./
 RUN blood pkg fetch && blood build -o situation-monitor
 
+# -------------------------------------------------------------------------- data
+# Pull the prepared data archive at build time when SMC_DATA_URL is provided
+# (https://, http:// or gs://bucket/key). Otherwise this stage is empty and the
+# runtime image starts without data (mount backend/data or set SMC_DATA_URL).
+FROM ubuntu:24.04 AS data
+ARG SMC_DATA_URL
+ARG SMC_DATA_SHA256
+ENV DEBIAN_FRONTEND=noninteractive
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends ca-certificates tar gzip \
+    && rm -rf /var/lib/apt/lists/*
+COPY --from=frontend /usr/local/bin/node /usr/local/bin/node
+COPY backend/scripts/docker_data_bootstrap.mjs /usr/local/lib/smc/docker_data_bootstrap.mjs
+WORKDIR /app/backend
+RUN set -eu; \
+    mkdir -p data; \
+    if [ -n "${SMC_DATA_URL:-}" ]; then \
+        SMC_DATA_DIR=/app/backend/data SMC_DATA_URL="$SMC_DATA_URL" \
+            SMC_DATA_SHA256="${SMC_DATA_SHA256:-}" \
+            node /usr/local/lib/smc/docker_data_bootstrap.mjs; \
+    else \
+        echo "SMC_DATA_URL not set - building image without prepared data"; \
+    fi
+
 # ----------------------------------------------------------------------- runtime
 FROM ubuntu:24.04 AS runtime
 ENV DEBIAN_FRONTEND=noninteractive
 RUN apt-get update \
     && apt-get install -y --no-install-recommends \
-        ca-certificates libstdc++6 tzdata \
+        ca-certificates libstdc++6 tzdata tar gzip \
     && rm -rf /var/lib/apt/lists/*
 
 # Node.js runtime for the background worker helper scripts (fetchers, prefetcher,
@@ -77,8 +105,10 @@ COPY backend/scripts/transit_prefetch.mjs \
      backend/scripts/transit_static.mjs \
      backend/scripts/compress_files.mjs \
      backend/scripts/compress_assets.mjs \
+     backend/scripts/docker_data_bootstrap.mjs \
      /app/backend/scripts/
 COPY --from=frontend /src/frontend/dist /app/frontend/dist
+COPY --from=data /app/backend/data /app/backend/data
 COPY docker-entrypoint.sh /usr/local/bin/docker-entrypoint.sh
 RUN chmod +x /usr/local/bin/docker-entrypoint.sh /app/backend/situation-monitor \
     && mkdir -p /app/backend/data /app/backend/scripts
