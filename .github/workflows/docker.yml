@@ -84,5 +84,8 @@ jobs:
           docker logs smc-smoke | tail -20 || true
           if [ "$ok" != "1" ]; then echo "container did not answer /api/status" >&2; exit 1; fi
           grep -q '"name":"situation-monitor-canada"' /tmp/smc-status.json
+          if [ -n "${{ vars.SMC_DATA_URL }}" ]; then
+            python3 -c "import json; d=json.load(open('/tmp/smc-status.json')); s={x['id']:x for x in d['sources']}; assert s['election-2025'].get('ready') is True, 'election-2025 not ready in container'; assert s['election-2021'].get('ready') is True, 'election-2021 not ready in container'; assert s['base-map'].get('ready') is True, 'base-map not ready in container'; print('status ready ok (data visible at runtime)')"
+          fi
           curl -fsS http://127.0.0.1:18787/ | grep -qi 'Situation Monitor'
           docker rm -f smc-smoke

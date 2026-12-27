@@ -118,7 +118,6 @@ ENV PORT=8787 \
     BIND=0.0.0.0 \
     FRONTEND_DIST=/app/frontend/dist \
     NODE_ENV=production
-VOLUME ["/app/backend/data"]
 EXPOSE 8787
 HEALTHCHECK --interval=30s --timeout=5s --start-period=20s --retries=3 \
     CMD node -e "fetch('http://127.0.0.1:'+(process.env.PORT||8787)+'/api/status').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"
