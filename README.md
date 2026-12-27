@@ -315,9 +315,10 @@ background, with stale-while-revalidate so cached data paints immediately:
 ## Repository layout and data files
 
 This repository holds the application source, preparation/runtime code, contracts and
-documentation. Prepared datasets and runtime caches are **not committed** (they are large,
-regenerable, and include private API keys / live snapshots): `backend/data/` and
-`frontend/dist/` are git-ignored. On a fresh clone, prepare the data (see
+documentation **only — no data**. Prepared datasets, runtime caches, third-party data
+and private API keys are **never committed** (`backend/data/` and `frontend/dist/` are
+git-ignored): the data belongs to its respective owners and is used under their licences
+(see [NOTICE.md](NOTICE.md)). On a fresh clone, prepare the data (see
 [Regenerating prepared data](#regenerating-prepared-data)) or copy your local
 `backend/data/` tree in, install frontend dependencies, then run `./run.sh`. Keep API keys
 out of version control (environment variables or `backend/data/transit/keys.json`, which
@@ -633,4 +634,11 @@ allow disk space for that cache.
 
 ## Licence
 
-This project is licensed under the **GNU Affero General Public License v3.0** (AGPL-3.0) — see [LICENSE](LICENSE).
+- **Source code:** licensed under the **GNU Affero General Public License v3.0** (AGPL-3.0) — see [LICENSE](LICENSE).
+- **Data is not ours and is not redistributed here.** No datasets are included in this
+  repository (they belong to their respective owners — Elections Canada, Natural
+  Resources Canada, Statistics Canada, Environment and Climate Change Canada, provincial
+  hydrography and temperature agencies, transit agencies, etc. — and are used under
+  their own licences/terms). The AGPL applies to this project's code only. See
+  [NOTICE.md](NOTICE.md) for the ownership/licence overview and the in-app `/credits`
+  page / [Data sources and credits](#data-sources-and-credits) for the full list.
