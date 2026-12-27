@@ -135,6 +135,12 @@ pub fn PickIndex.empty() -> PickIndex {
     PickIndex { data: [], ridings: [] }
 }
 
+/// True once a pick index file has been loaded (data may arrive after the
+/// server starts when data is pulled in the background at container startup).
+pub fn PickIndex.is_loaded(p: PickIndex) -> bool {
+    p.data.len() > 0
+}
+
 pub fn PickIndex.parse(move data: Vec<u8>) -> Option<PickIndex> {
     if data.len() < 16 {
         return .None

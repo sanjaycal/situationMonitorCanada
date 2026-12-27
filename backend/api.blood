@@ -981,6 +981,20 @@ fn api_timing_header(elapsed_ns: u64) -> str {
 }
 
 fn handle_api_inner(mut srv: Server, path: str, query: str, accept: str) -> Response needs { std.sys.Fs, std.sys.Clock } {
+    // Data may be pulled in the background after the server starts (container
+    // startup bootstrap): lazily load pick indexes + weather cache once their
+    // files appear, so picking works without restarting the server.
+    if path == "/api/pick" {
+        if !PickIndex.is_loaded(srv.pick_2025) {
+            srv.pick_2025 = load_pick_index("2025")
+        }
+        if !PickIndex.is_loaded(srv.pick_2021) {
+            srv.pick_2021 = load_pick_index("2021")
+        }
+        if !srv.weather.loaded {
+            srv.weather = load_cache_from_disk()
+        }
+    }
     let want = choose_encoding(accept)
     let gz = accepts_gzip(accept)
     match match_api(path) {

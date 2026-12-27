@@ -2247,3 +2247,17 @@ Ottawa. US-side waters omitted (outside Canada is base background); BC water
 clipped against US Census TIGERweb land. OSM/NE removed from data, APIs,
 credits and docs. WebGL city-water buffers + manifest regenerated from the
 official JSON by `prepare_city_water_buffers.mjs`; compressed siblings fresh.
+
+## Addendum 26: container pulls data at startup in parallel with the server
+
+The Docker image is data-free again; the entrypoint launches
+`docker_data_bootstrap.mjs` in the background (retrying with backoff) at the
+same time as the web server and workers. The server listens immediately
+(cold requests return loading/unavailable), and once the archive lands in
+`data/` everything works without a restart — `/api/pick` lazily loads pick
+indexes + weather cache when they first appear. Build-time `SMC_DATA_URL` /
+`SMC_DATA_SHA256` args only become default runtime ENV values (workflow passes
+repo vars/secrets); runtime env can override. Bootstrap skips when data is
+already present (mount/volume), uses `SMC_DATA_FORCE=1` to replace, validates
+gzip magic, normalises `storage.cloud.google.com` URLs. Weather/temperature
+dirs are created before writes so a fresh `derived/`-only archive works.

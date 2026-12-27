@@ -72,20 +72,27 @@ jobs:
           set -eu
           IMG="${IMAGE_NAME}:sha-${GITHUB_SHA::7}"
           docker pull "$IMG"
-          if [ -n "${{ vars.SMC_DATA_URL }}" ]; then
-            docker run --rm --entrypoint sh "$IMG" -c 'test -f /app/backend/data/derived/land_fill.bin && test -f /app/backend/data/derived/elections/2025/meta.json && test -f /app/backend/data/derived/city_water/index.json && echo "data-baked-ok"'
-          fi
           docker run -d --name smc-smoke -p 18787:8787 "$IMG"
+          # The server starts immediately; prepared data is pulled in the background.
           ok=0
           for i in $(seq 1 20); do
             if curl -fsS http://127.0.0.1:18787/api/status >/tmp/smc-status.json; then ok=1; break; fi
             sleep 1
           done
-          docker logs smc-smoke | tail -20 || true
-          if [ "$ok" != "1" ]; then echo "container did not answer /api/status" >&2; exit 1; fi
+          if [ "$ok" != "1" ]; then docker logs smc-smoke || true; echo "container did not answer /api/status" >&2; docker rm -f smc-smoke; exit 1; fi
           grep -q '"name":"situation-monitor-canada"' /tmp/smc-status.json
-          if [ -n "${{ vars.SMC_DATA_URL }}" ]; then
-            python3 -c "import json; d=json.load(open('/tmp/smc-status.json')); s={x['id']:x for x in d['sources']}; assert s['election-2025'].get('ready') is True, 'election-2025 not ready in container'; assert s['election-2021'].get('ready') is True, 'election-2021 not ready in container'; assert s['base-map'].get('ready') is True, 'base-map not ready in container'; print('status ready ok (data visible at runtime)')"
-          fi
           curl -fsS http://127.0.0.1:18787/ | grep -qi 'Situation Monitor'
+          if [ -n "${{ vars.SMC_DATA_URL }}" ]; then
+            ready=0
+            for i in $(seq 1 120); do
+              if curl -fsS http://127.0.0.1:18787/api/status >/tmp/smc-status.json && \
+                 python3 -c "import json; d=json.load(open('/tmp/smc-status.json')); s={x['id']:x for x in d['sources']}; raise SystemExit(0 if all(s[k].get('ready') is True for k in ('election-2025','election-2021','base-map')) else 1)"; then
+                ready=1; break
+              fi
+              sleep 1
+            done
+            docker logs smc-smoke | tail -30 || true
+            if [ "$ready" != "1" ]; then echo "background data pull did not become ready" >&2; docker rm -f smc-smoke; exit 1; fi
+            echo "background data pull ready ok"
+          fi
           docker rm -f smc-smoke

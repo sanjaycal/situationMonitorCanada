@@ -569,83 +569,77 @@ access on first run for the NRCan rivers zip and the 13 Statistics Canada NRN Ge
 
 A multi-stage `Dockerfile` builds the frontend (Node 24 + Vite, precompressed
 `.br`/`.gz`), compiles the Blood backend with the prebuilt Blood 0.0.25 release
-compiler on Ubuntu 24.04, and produces a runtime image with Node (for the
-worker helper scripts), the server binary and `frontend/dist`. Workers are
-started by `docker-entrypoint.sh` (same supervisor model as `run.sh`).
+compiler on Ubuntu 24.04, and produces a data-free runtime image with Node (for
+the worker helper scripts), the server binary and `frontend/dist`.
+`docker-entrypoint.sh` starts the artifact server + transit/refresh worker
+supervisors and **in parallel launches the data bootstrap in the background**
+(`backend/scripts/docker_data_bootstrap.mjs`). The server is listening
+immediately — cold requests return loading/unavailable responses until the data
+lands, then everything works without a restart (including `/api/pick`).
 
-**Data is never committed to the repo.** The image can either be built without
-data (mount a prepared `backend/data` at runtime) or pull a prepared data archive
-during the Docker build:
+**Data is never committed to the repo or baked into the image.** Pack the static
+data (only `backend/data/derived` + `.br`/`.gz` siblings; no keys, caches or
+runtime state), upload it where the container can read it, and point the image
+at it:
 
-1. Pack the static data (only `backend/data/derived` + `.br`/`.gz` siblings; no
-   keys, caches or runtime state) and upload it somewhere the build can read:
+1. Pack and upload:
 
    ```sh
    backend/scripts/pack_data.sh /tmp/smc-data.tar.gz
    # upload to e.g. a GCS bucket / any HTTPS URL; note the sha256 printed
    ```
 
-2. Build with the archive URL (and optional checksum). `SMC_DATA_URL` accepts
-   `https://`, `http://` or `gs://bucket/key` (private GCS objects use the
-   Cloud Build / metadata service-account token; use a signed/public URL when
-   building on GitHub Actions). `SMC_DATA_SHA256` verifies the archive.
+2. The GitHub Actions workflow passes repository **variables** (or secrets)
+   `SMC_DATA_URL` and `SMC_DATA_SHA256` as build args, which become the image's
+   **default runtime environment** (`ENV SMC_DATA_URL=… SMC_DATA_SHA256=…` — the
+   URL/checksum only, not the data):
 
    ```sh
-   docker build \
-     --build-arg SMC_DATA_URL=https://storage.googleapis.com/my-bucket/smc-data.tar.gz \
-     --build-arg SMC_DATA_SHA256=<sha256> \
-     -t situation-monitor-canada .
-   docker run --rm -p 8787:8787 situation-monitor-canada
-   ```
-
-   In GitHub Actions the workflow passes the repository **variable** (or
-   secret) `SMC_DATA_URL` and `SMC_DATA_SHA256` as those build args:
-
-   ```sh
-   gh variable set SMC_DATA_URL --body "https://storage.googleapis.com/.../smc-data.tar.gz"
+   gh variable set SMC_DATA_URL --body "https://storage.googleapis.com/situation-monitor-canada-bucket/smc-data.tar.gz"
    gh variable set SMC_DATA_SHA256 --body "<sha256>"
    ```
 
-   The Dockerfile `data` stage runs `backend/scripts/docker_data_bootstrap.mjs`,
-   extracts the archive relative to `backend/data` and copies it into the final
-   image. Without `SMC_DATA_URL` the build still succeeds and produces the
-   data-free image.
-
-You can also skip baking data and mount a prepared `backend/data` directory at
-`/app/backend/data` — or let a data-less container pull at startup by setting
-`SMC_DATA_URL` (and optional `SMC_DATA_SHA256`) at runtime. The runtime bootstrap
-only downloads when prepared data is missing (baked or mounted data is never
-re-pulled, even if `SMC_DATA_URL` is set — use `SMC_DATA_FORCE=1` to replace it).
-`storage.cloud.google.com/...` URLs are normalised to the direct
-`storage.googleapis.com` API host; downloaded content is checked to be a gzip
-archive. On Cloud Run with the data baked into the image, you do **not** need
-`SMC_DATA_URL`/`SMC_DATA_SHA256` env vars (only the API-key secrets). The
-entrypoint runs the same bootstrap script before starting the server and
-workers:
+   You can also override them at `docker run` / Cloud Run time. `SMC_DATA_URL`
+   accepts `https://`, `http://` or `gs://bucket/key`;
+   `storage.cloud.google.com/...` URLs are normalised to the direct
+   `storage.googleapis.com` API host, and private GCS objects can use the
+   Cloud Run/Cloud Build metadata-server token (or a signed URL). The download
+   is verified (optional checksum) and checked to be a gzip archive, then
+   extracted atomically into `/app/backend/data` (retrying with backoff if a
+   transient error occurs).
 
 ```sh
 docker build -t situation-monitor-canada .
 docker run --rm -p 8787:8787 \
-  -v "$PWD/backend/data:/app/backend/data" \
+  -e SMC_DATA_URL=https://storage.googleapis.com/my-bucket/smc-data.tar.gz \
+  -e SMC_DATA_SHA256=<sha256> \
+  -e SMC_TRANSLINK_API_KEY=... -e SMC_OCTRANSPO_KEY=... \
   situation-monitor-canada
 ```
 
-Inside the image the server listens on `0.0.0.0:8787` (`BIND`, `PORT`
-overridable). API keys can be passed as environment variables
-(`SMC_TRANSLINK_API_KEY`, `SMC_OCTRANSPO_KEY`, `SMC_STM_API_KEY`) or placed in
-`backend/data/transit/keys.json` in the mounted data volume. Without a data
-volume the server starts but has no prepared elections/base layers and will
-report missing data.
+With data already present (a mounted `backend/data` volume, or a previous
+startup in the same container) the bootstrap skips the download; use
+`SMC_DATA_FORCE=1` to replace existing data at runtime. You can still mount a
+prepared directory instead of pulling: `-v "$PWD/backend/data:/app/backend/data"`
+(the bootstrap skips immediately when required files exist and `SMC_DATA_URL`
+is unset). Inside the image the server listens on `0.0.0.0:8787` (`BIND`, `PORT`
+overridable; Cloud Run's injected `PORT` works). API keys are passed as
+environment variables (`SMC_TRANSLINK_API_KEY`, `SMC_OCTRANSPO_KEY`,
+`SMC_STM_API_KEY`) or via `backend/data/transit/keys.json` in a mounted volume.
+Without data the server still starts and reports missing layers.
 
 **GitHub Actions:** `.github/workflows/docker.yml` builds the image on every
 push to `main` (and version tags / manual dispatch) and publishes it to GitHub
-Container Registry as
-`ghcr.io/sanjaycal/situationmonitorcanada:latest` plus `main`, tag and
-`sha-<commit>` tags. Pull requests build the image without pushing.
+Container Registry as `ghcr.io/sanjaycal/situationmonitorcanada:latest` plus
+`main`, tag and `sha-<commit>` tags. Pull requests build without pushing. The
+post-push smoke test starts the image, checks the server comes up immediately,
+and (when `SMC_DATA_URL` is configured) waits until the background data pull
+makes the election/base sources ready. On Cloud Run, set the API keys as
+secrets; `SMC_DATA_URL`/`SMC_DATA_SHA256` are already defaulted in the image
+when built by the workflow (override or remove as needed).
 
 ```sh
 docker run --rm -p 8787:8787 \
-  -v "$PWD/backend/data:/app/backend/data" \
   ghcr.io/sanjaycal/situationmonitorcanada:latest
 ```
 

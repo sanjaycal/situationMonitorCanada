@@ -5,10 +5,23 @@
 set -eu
 cd /app/backend
 
-# Pull prepared data into backend/data when SMC_DATA_URL is set at runtime
-# (skipped when data is already baked into the image or mounted, or when
-# SMC_DATA_URL is unset). Build-time pulls happen in the Dockerfile data stage.
-node /app/backend/scripts/docker_data_bootstrap.mjs
+# Pull prepared data into backend/data in the background, in parallel with the
+# web server and workers. When data is already present (mounted volume / image)
+# the bootstrap exits immediately; failures retry with backoff so a transient
+# network error doesn't leave the container data-less. With SMC_DATA_URL unset
+# and no data, the bootstrap just logs a warning and exits.
+(
+    delay=5
+    while :; do
+        if node /app/backend/scripts/docker_data_bootstrap.mjs; then
+            break
+        fi
+        echo "[data-bootstrap] will retry in ${delay}s" >&2
+        sleep "$delay"
+        delay=$((delay * 2))
+        if [ "$delay" -gt 30 ]; then delay=30; fi
+    done
+) &
 
 if [ "${SMC_ROLE:-}" = "" ]; then
     mkdir -p data/transit/tmp data/ready/refresh

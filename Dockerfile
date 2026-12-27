@@ -7,15 +7,23 @@
 #   runtime       Ubuntu 24.04 + Node (for worker scripts) + binary + dist; no data baked in
 #
 # Prepared data (elections, base map, city hydrography, caches, API keys) is NOT in
-# the image or the repo: mount a prepared backend/data directory at /app/backend/data.
+# the image or the repo. On container start the entrypoint launches the data
+# bootstrap in the background, in parallel with the web server and workers:
+# with SMC_DATA_URL set (https/http/gs archive, optional SMC_DATA_SHA256) it
+# downloads/extracts prepared data into /app/backend/data while the server is
+# already listening (cold requests get loading/unavailable until it lands); or
+# mount a prepared backend/data directory at /app/backend/data.
 #
 #   docker run -p 8787:8787 -v "$PWD/backend/data:/app/backend/data" \
 #     ghcr.io/sanjaycal/situationmonitorcanada:latest
 
 ARG BLOOD_VERSION=0.0.25
 ARG NODE_IMAGE=node:24-bookworm-slim
-# Optional build-time data pull (archive whose contents are relative to
-# backend/data, e.g. derived/). Not set -> image is built without data.
+# Default runtime data archive URL/checksum baked into the image environment
+# (the entrypoint pulls it in the background at startup, in parallel with the
+# server). They can be overridden at `docker run` / Cloud Run time; the image
+# itself never contains data. Set via --build-arg or the workflow repository
+# variables SMC_DATA_URL / SMC_DATA_SHA256.
 ARG SMC_DATA_URL=""
 ARG SMC_DATA_SHA256=""
 
@@ -61,32 +69,10 @@ COPY backend/package.blood backend/package.lock ./
 COPY backend/*.blood ./
 RUN blood pkg fetch && blood build -o situation-monitor
 
-# -------------------------------------------------------------------------- data
-# Pull the prepared data archive at build time when SMC_DATA_URL is provided
-# (https://, http:// or gs://bucket/key). Otherwise this stage is empty and the
-# runtime image starts without data (mount backend/data or set SMC_DATA_URL).
-FROM ubuntu:24.04 AS data
-ARG SMC_DATA_URL
-ARG SMC_DATA_SHA256
-ENV DEBIAN_FRONTEND=noninteractive
-RUN apt-get update \
-    && apt-get install -y --no-install-recommends ca-certificates tar gzip \
-    && rm -rf /var/lib/apt/lists/*
-COPY --from=frontend /usr/local/bin/node /usr/local/bin/node
-COPY backend/scripts/docker_data_bootstrap.mjs /usr/local/lib/smc/docker_data_bootstrap.mjs
-WORKDIR /app/backend
-RUN set -eu; \
-    mkdir -p data; \
-    if [ -n "${SMC_DATA_URL:-}" ]; then \
-        SMC_DATA_DIR=/app/backend/data SMC_DATA_URL="$SMC_DATA_URL" \
-            SMC_DATA_SHA256="${SMC_DATA_SHA256:-}" \
-            node /usr/local/lib/smc/docker_data_bootstrap.mjs; \
-    else \
-        echo "SMC_DATA_URL not set - building image without prepared data"; \
-    fi
-
 # ----------------------------------------------------------------------- runtime
 FROM ubuntu:24.04 AS runtime
+ARG SMC_DATA_URL=""
+ARG SMC_DATA_SHA256=""
 ENV DEBIAN_FRONTEND=noninteractive
 RUN apt-get update \
     && apt-get install -y --no-install-recommends \
@@ -108,7 +94,6 @@ COPY backend/scripts/transit_prefetch.mjs \
      backend/scripts/docker_data_bootstrap.mjs \
      /app/backend/scripts/
 COPY --from=frontend /src/frontend/dist /app/frontend/dist
-COPY --from=data /app/backend/data /app/backend/data
 COPY docker-entrypoint.sh /usr/local/bin/docker-entrypoint.sh
 RUN chmod +x /usr/local/bin/docker-entrypoint.sh /app/backend/situation-monitor \
     && mkdir -p /app/backend/data /app/backend/scripts
@@ -117,7 +102,9 @@ WORKDIR /app/backend
 ENV PORT=8787 \
     BIND=0.0.0.0 \
     FRONTEND_DIST=/app/frontend/dist \
-    NODE_ENV=production
+    NODE_ENV=production \
+    SMC_DATA_URL=${SMC_DATA_URL} \
+    SMC_DATA_SHA256=${SMC_DATA_SHA256}
 EXPOSE 8787
 HEALTHCHECK --interval=30s --timeout=5s --start-period=20s --retries=3 \
     CMD node -e "fetch('http://127.0.0.1:'+(process.env.PORT||8787)+'/api/status').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"
