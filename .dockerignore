@@ -1,0 +1,14 @@
+# never bake data, keys, caches or build artifacts into the image context
+.git
+.github
+node_modules
+frontend/node_modules
+frontend/dist
+backend/.blood
+backend/data
+backend/situation-monitor
+*.log
+.DS_Store
+__pycache__
+*.pyc
+/tmp

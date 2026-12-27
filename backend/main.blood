@@ -280,8 +280,8 @@ priv fn run_loop(listener: i32, mut poll: std.sys.Poller, mut srv: Server) -> st
     }
 }
 
-priv fn serve(port: u16, mut srv: Server) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Net, std.sys.Poll } fails { std.sys.IoError } {
-    let listener = std.sys.Net.listen(std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(LOOPBACK_BITS), port), std.sys.ListenOptions {})?
+priv fn serve(port: u16, bind_bits: u32, bind_label: str, mut srv: Server) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Net, std.sys.Poll } fails { std.sys.IoError } {
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(bind_bits), port), std.sys.ListenOptions {})?
     let blocked: Option<std.sys.IoError> = try {
         std.sys.Net.set_nonblocking(listener, true)?
         .None
@@ -307,12 +307,25 @@ priv fn serve(port: u16, mut srv: Server) needs { std.sys.Fs, std.sys.Clock, std
         close_fd(raw)
         fail std.sys.io(std.sys.IoKind.Invalid, "listener")
     }
-    let banner = "Situation Monitor Canada backend\n  listening: http://127.0.0.1:${port}/\n  api:       http://127.0.0.1:${port}/api/status\n  static:    ${srv.dist}\n"
+    let banner = "Situation Monitor Canada backend\n  listening: http://${bind_label}:${port}/\n  api:       http://${bind_label}:${port}/api/status\n  static:    ${srv.dist}\n"
     let _ = std.sys.Stdio.write_out(banner) ?? ()
     let stopped = run_loop(raw, mut queue, mut srv)
     std.sys.Poll.close(mut queue) ?? ()
     close_fd(raw)
     fail stopped
+}
+
+/// Listen address from `BIND`: defaults to loopback (`127.0.0.1`, safe for
+/// local/reverse-proxy deployments). `0.0.0.0` (or `*`) opts in to all
+/// interfaces, e.g. inside a Docker container; any other value falls back to
+/// loopback.
+priv fn bind_from_env() -> (u32, str) needs { std.sys.Env } {
+    let raw = std.sys.Env.var_non_empty("BIND") ?? "127.0.0.1"
+    let v = raw.trim()
+    if v == "0.0.0.0" || v == "*" {
+        return (0, "0.0.0.0")
+    }
+    (LOOPBACK_BITS, "127.0.0.1")
 }
 
 priv fn port_from_env() -> u64 needs { std.sys.Env } {
@@ -327,8 +340,9 @@ priv fn port_from_env() -> u64 needs { std.sys.Env } {
     if n >= 1 && n <= 65535 { n } else { 0 }
 }
 
-/// Standalone HTTP/1.1 server entry point: `PORT` (default 8787) on 127.0.0.1,
-/// `FRONTEND_DIST` (default ../frontend/dist) for static files.
+/// Standalone HTTP/1.1 server entry point: `PORT` (default 8787), `BIND`
+/// (default 127.0.0.1; `0.0.0.0` for containers), `FRONTEND_DIST` (default
+/// ../frontend/dist) for static files.
 pub fn main() -> u8 needs { std.sys.Host } {
     // Plain HTTP is permitted for outbound feeds so providers on TLS 1.2-only
     // hosts can fall back to their public HTTP endpoint (the runtime client is
@@ -358,8 +372,9 @@ pub fn main() -> u8 needs { std.sys.Host } {
             std.sys.Fs.write_atomic("data/transit/tmp/server.pid", std.bytes.of_str("${std.sys.Process.pid()}"))?
             true
         } catch { std.sys.IoError { .. } => false }
+        let (bind_bits, bind_label) = bind_from_env()
         let failed: Option<std.sys.IoError> = try {
-            serve(p.to_u16(), mut srv)?
+            serve(p.to_u16(), bind_bits, bind_label, mut srv)?
             .None
         } catch {
             err => .Some(err)

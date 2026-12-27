@@ -356,12 +356,14 @@ or manually:
 
 ```sh
 cd backend
-blood build -o situation-monitor   # needs the Blood compiler (0.0.19) and Clang 16+
+blood build -o situation-monitor   # needs the Blood compiler (0.0.25) and Clang 16+
 ./situation-monitor                # http://127.0.0.1:8787  (PORT=9000 overrides the port)
 ```
 
-Environment variables: `PORT` (default `8787`), `FRONTEND_DIST` (default
-`../frontend/dist`, relative to the backend working directory).
+Environment variables: `PORT` (default `8787`), `BIND` (default `127.0.0.1`;
+set `0.0.0.0` to listen on all interfaces, e.g. inside a container),
+`FRONTEND_DIST` (default `../frontend/dist`, relative to the backend working
+directory). Blood 0.0.25 is pinned in `backend/package.lock`.
 
 Optional transit API keys (free registration; a city is listed and loaded only when its
 live source is available, so without these the key-gated cities are simply absent):
@@ -563,6 +565,43 @@ access on first run for the NRCan rivers zip and the 13 Statistics Canada NRN Ge
 (cached in a temp dir, ~1.6 GB download; not committed); the election scripts need Node
 (earcut is vendored).
 
+## Docker
+
+A multi-stage `Dockerfile` builds the frontend (Node 24 + Vite, precompressed
+`.br`/`.gz`), compiles the Blood backend with the prebuilt Blood 0.0.25 release
+compiler on Ubuntu 24.04, and produces a runtime image with Node (for the
+worker helper scripts), the server binary and `frontend/dist`. Workers are
+started by `docker-entrypoint.sh` (same supervisor model as `run.sh`).
+
+**No data is baked into the image** (consistent with data ownership / no data in
+the repo). Mount a prepared `backend/data` directory at `/app/backend/data`:
+
+```sh
+docker build -t situation-monitor-canada .
+docker run --rm -p 8787:8787 \
+  -v "$PWD/backend/data:/app/backend/data" \
+  situation-monitor-canada
+```
+
+Inside the image the server listens on `0.0.0.0:8787` (`BIND`, `PORT`
+overridable). API keys can be passed as environment variables
+(`SMC_TRANSLINK_API_KEY`, `SMC_OCTRANSPO_KEY`, `SMC_STM_API_KEY`) or placed in
+`backend/data/transit/keys.json` in the mounted data volume. Without a data
+volume the server starts but has no prepared elections/base layers and will
+report missing data.
+
+**GitHub Actions:** `.github/workflows/docker.yml` builds the image on every
+push to `main` (and version tags / manual dispatch) and publishes it to GitHub
+Container Registry as
+`ghcr.io/sanjaycal/situationmonitorcanada:latest` plus `main`, tag and
+`sha-<commit>` tags. Pull requests build the image without pushing.
+
+```sh
+docker run --rm -p 8787:8787 \
+  -v "$PWD/backend/data:/app/backend/data" \
+  ghcr.io/sanjaycal/situationmonitorcanada:latest
+```
+
 ## Deployment
 
 This is meant to be hosted at **`situationMonitorCanada.12344man.dev`** (once it's in a
@@ -574,6 +613,11 @@ Put a TLS-terminating reverse proxy in front of it for that hostname:
 ```
 situationMonitorCanada.12344man.dev  ->  http://127.0.0.1:8787   (proxy all paths)
 ```
+
+The same backend can run from the published Docker image (above), binding
+`0.0.0.0:8787` inside the container with the prepared `backend/data` volume
+mounted; point the proxy at the published container port instead of the host
+process.
 
 Build the frontend (`npm run build`) and the backend (`blood build -o situation-monitor`),
 then run **`./run.sh`** (it builds, compresses, launches the artifact server plus the
@@ -592,8 +636,9 @@ allow disk space for that cache.
 
 ## Notes
 
-- Blood is early pre-alpha (0.0.19) and its TLS stack is unaudited — this is a local
-  dashboard, not an internet-facing service. The backend binds loopback only.
+- Blood is early pre-alpha (0.0.25) and its TLS stack is unaudited — this is a local
+  dashboard, not an internet-facing service. The backend binds `127.0.0.1` by default
+  (`BIND=0.0.0.0` only inside a container / behind a reverse proxy).
 - Weather data is cached in `backend/data/weather/` (`alerts.json`, `fill.bin`,
   `borders.bin`), temperatures in `backend/data/temperature/` (`doc.json`, `fill.bin`,
   `fill_low.bin`), transit static GTFS + live snapshots in `backend/data/transit/`; workers
