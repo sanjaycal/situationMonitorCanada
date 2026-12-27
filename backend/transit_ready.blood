@@ -658,6 +658,11 @@ pub fn tr_ready_worker_init(mut w: TrReadyWorker) -> bool needs { std.sys.Fs, st
         if def_opt is .Some(def) {
             tr_ensure_static(mut w.state.cities[i], def, true, now)
         }
+        // Static GTFS loads/downloads can take a while; keep the worker
+        // heartbeat fresh so status doesn't report it as down during init.
+        if w.server_pid > 0 {
+            worker_heartbeat("transit", w.server_pid)
+        }
     }
     cfg_ok
 }

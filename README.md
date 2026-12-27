@@ -578,9 +578,9 @@ immediately — cold requests return loading/unavailable responses until the dat
 lands, then everything works without a restart (including `/api/pick`).
 
 **Data is never committed to the repo or baked into the image.** Pack the static
-data (only `backend/data/derived` + `.br`/`.gz` siblings; no keys, caches or
-runtime state), upload it where the container can read it, and point the image
-at it:
+data (`backend/data/derived` + `.br`/`.gz` siblings and the extracted static
+GTFS caches under `transit/<city>/static`; no keys, live caches or runtime
+state), upload it where the container can read it, and point the image at it:
 
 1. Pack and upload:
 
@@ -636,7 +636,21 @@ post-push smoke test starts the image, checks the server comes up immediately,
 and (when `SMC_DATA_URL` is configured) waits until the background data pull
 makes the election/base sources ready. On Cloud Run, set the API keys as
 secrets; `SMC_DATA_URL`/`SMC_DATA_SHA256` are already defaulted in the image
-when built by the workflow (override or remove as needed).
+when built by the workflow (override or remove as needed). **Cloud Run needs
+CPU always allocated and more memory** for this architecture: background
+workers and the GTFS-RT prefetcher must run between requests, and the data +
+worker working set exceeds the 512 MiB default. Use at least:
+
+```sh
+gcloud run deploy situation-monitor \
+  --image ghcr.io/sanjaycal/situationmonitorcanada:latest \
+  --memory 2Gi --cpu 2 --no-cpu-throttling --min-instances 1 \
+  --set-secrets SMC_TRANSLINK_API_KEY=...,SMC_OCTRANSPO_KEY=...
+```
+
+(With default request-based CPU throttling the transit/refresh workers are
+starved outside requests and the Site cannot fetch live feeds; 1 GiB can work
+but 2 GiB gives headroom for the extracted data and static GTFS caches.)
 
 ```sh
 docker run --rm -p 8787:8787 \

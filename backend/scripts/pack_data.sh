@@ -5,11 +5,14 @@
 #   backend/scripts/pack_data.sh [output.tar.gz]
 #
 # Includes backend/data/derived (elections, bases, city hydrography, rivers,
-# roads, labels) with its .br/.gz siblings. Runtime caches, transit static GTFS
-# downloads, ready artifacts and secrets (transit/keys.json, transit/tmp) are
-# NOT included — workers rebuild/populate them. The archive contains data owned
-# by Elections Canada / NRCan / StatCan / provincial agencies; host it where
-# your deployment can fetch it and keep SMC_DATA_SHA256 in sync.
+# roads, labels) with its .br/.gz siblings AND the extracted static GTFS caches
+# (transit/<city>/static: stops/routes/trips/shapes — not raw downloads), so a
+# fresh container does not have to download all agency GTFS zips on cold start.
+# Runtime caches, live/ready artifacts and secrets (transit/keys.json,
+# transit/tmp) are NOT included — workers rebuild/populate them. The archive
+# contains data owned by Elections Canada / NRCan / StatCan / provincial
+# agencies / transit agencies; host it where your deployment can fetch it and
+# keep SMC_DATA_SHA256 in sync.
 set -eu
 HERE=$(cd "$(dirname "$0")" && pwd)
 BACKEND=$(cd "$HERE/.." && pwd)
@@ -19,8 +22,14 @@ if [ ! -d "$BACKEND/data/derived" ]; then
   echo "pack_data: missing $BACKEND/data/derived (prepare data first)" >&2
   exit 1
 fi
-echo ">> packing prepared data from $BACKEND/data/derived into $OUT"
-tar -czf "$OUT" -C "$BACKEND/data" derived
+set -- derived
+for d in "$BACKEND"/data/transit/*/static; do
+  [ -d "$d" ] || continue
+  city=$(basename "$(dirname "$d")")
+  set -- "$@" "transit/${city}/static"
+done
+echo ">> packing prepared data ($*) into $OUT"
+tar -czf "$OUT" -C "$BACKEND/data" "$@"
 ls -lh "$OUT"
 if command -v sha256sum >/dev/null 2>&1; then
   sha256sum "$OUT"
