@@ -656,7 +656,7 @@ pub fn tr_ready_worker_init(mut w: TrReadyWorker) -> bool needs { std.sys.Fs, st
         let id = w.state.cities[i].id.clone()
         let def_opt = transit_city_def(w.state, id)
         if def_opt is .Some(def) {
-            tr_ensure_static(mut w.state.cities[i], def, true, now)
+            tr_ensure_static_async(mut w.state.cities[i], def, now)
         }
         // Static GTFS loads/downloads can take a while; keep the worker
         // heartbeat fresh so status doesn't report it as down during init.
@@ -845,7 +845,7 @@ pub fn tr_ready_worker_process(mut w: TrReadyWorker) needs { std.sys.Fs, std.sys
         if !w.state.cities[idx].static_cache.loaded {
             if now_epoch > w.last_static_check + 10 {
                 w.last_static_check = now_epoch
-                tr_ensure_static(mut w.state.cities[idx], def, true, now_epoch)
+                tr_ensure_static_async(mut w.state.cities[idx], def, now_epoch)
                 if w.state.cities[idx].static_cache.loaded {
                     let ep = w.state.cities[idx].static_cache.fetched_at_epoch
                     w.last_static_epoch.insert(city.clone(), ep)

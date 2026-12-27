@@ -1922,6 +1922,21 @@ pub fn tr_ensure_static(mut cc: TransitCityState, def: TransitCityDef, allow_fet
     }
 }
 
+/// Non-blocking static GTFS ensure for the background worker: loads an
+/// existing extracted cache from disk if present, otherwise schedules a
+/// detached download (cooldown 600 s) and returns immediately so live
+/// vehicles/alerts publish without waiting for all agencies' zips.
+pub fn tr_ensure_static_async(mut cc: TransitCityState, def: TransitCityDef, now_epoch: u64) needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    tr_ensure_static(mut cc, def, false, now_epoch)
+    if !cc.static_cache.loaded {
+        let cool_ok = cc.last_static_spawn_epoch == 0 || now_epoch > cc.last_static_spawn_epoch + 600
+        if cool_ok {
+            cc.last_static_spawn_epoch = now_epoch
+            tr_spawn_static_refresh(def.id, def.static_urls)
+        }
+    }
+}
+
 priv fn tr_due(loaded: bool, fetched_epoch: u64, last_attempt: u64, now_epoch: u64, ttl: u64, force: bool) -> bool {
     let floor_ok = last_attempt == 0 || now_epoch >= last_attempt + TRANSIT_REFRESH_FLOOR
     if !floor_ok { return false }
