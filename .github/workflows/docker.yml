@@ -72,6 +72,9 @@ jobs:
           set -eu
           IMG="${IMAGE_NAME}:sha-${GITHUB_SHA::7}"
           docker pull "$IMG"
+          if [ -n "${{ vars.SMC_DATA_URL }}" ]; then
+            docker run --rm --entrypoint sh "$IMG" -c 'test -f /app/backend/data/derived/land_fill.bin && test -f /app/backend/data/derived/elections/2025/meta.json && test -f /app/backend/data/derived/city_water/index.json && echo "data-baked-ok"'
+          fi
           docker run -d --name smc-smoke -p 18787:8787 "$IMG"
           ok=0
           for i in $(seq 1 20); do
