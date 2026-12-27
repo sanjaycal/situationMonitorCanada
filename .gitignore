@@ -13,3 +13,6 @@ backend/.tmp/
 # python caches
 __pycache__/
 *.pyc
+
+# local data archives for Docker / Cloud Run (never commit data)
+smc-data*.tar.gz
