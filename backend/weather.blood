@@ -1078,6 +1078,7 @@ pub fn refresh_weather(mut cache: WeatherCache, server_pid: u64) -> RefreshOutco
     }
     if smc_abort_requested(server_pid) { return .Aborted }
     let wrote: bool = try {
+        std.sys.Fs.make_dir_all("data/weather")?
         std.sys.Fs.write_atomic("data/weather/fill.bin", p.fill)?
         std.sys.Fs.write_atomic("data/weather/borders.bin", p.borders)?
         std.sys.Fs.write_atomic("data/weather/alerts.json", p.doc)?

@@ -368,6 +368,8 @@ pub fn main() -> u8 needs { std.sys.Host } {
         // publish server pid for workers; pre-create marker dirs so cold requests stay light
         let _ = try { std.sys.Fs.make_dir_all("data/transit/tmp")?; true } catch { std.sys.IoError { .. } => false }
         let _ = try { std.sys.Fs.make_dir_all("data/ready/refresh")?; true } catch { std.sys.IoError { .. } => false }
+        let _ = try { std.sys.Fs.make_dir_all("data/weather")?; true } catch { std.sys.IoError { .. } => false }
+        let _ = try { std.sys.Fs.make_dir_all("data/temperature")?; true } catch { std.sys.IoError { .. } => false }
         let _ = try {
             std.sys.Fs.write_atomic("data/transit/tmp/server.pid", std.bytes.of_str("${std.sys.Process.pid()}"))?
             true
