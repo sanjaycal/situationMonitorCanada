@@ -2454,3 +2454,9 @@ both so every released boundary level is viewable:
   cities/rural/holes, tiles load as zoom/pan, no requests at boot/wide zoom,
   buffer draw alignment & deep zoom, selection outline, phone, credits,
   regressions, data archive/Cloud Run deployment updated afterward.
+- Deployment note: with all 10 levels the runtime archive is ~565 MB and
+  extracts to ~1.1 GB of derived data, so the Cloud Run bootstrap extraction
+  peak exceeds 2 GiB alongside the running server/workers. Cloud Run therefore
+  runs with 4 GiB memory (2 CPU, CPU always allocated, min-instances 0,
+  max-instances 1, CPU boost); the server still answers immediately and all
+  sources become ready ~17 s after a cold start. README documents `--memory 4Gi`.

@@ -702,13 +702,17 @@ worker working set exceeds the 512 MiB default. Use at least:
 ```sh
 gcloud run deploy situation-monitor \
   --image ghcr.io/sanjaycal/situationmonitorcanada:latest \
-  --memory 2Gi --cpu 2 --no-cpu-throttling --min-instances 1 \
+  --memory 4Gi --cpu 2 --no-cpu-throttling --min-instances 1 \
   --set-secrets SMC_TRANSLINK_API_KEY=...,SMC_OCTRANSPO_KEY=...
 ```
 
 (With default request-based CPU throttling the transit/refresh workers are
-starved outside requests and the Site cannot fetch live feeds; 1 GiB can work
-but 2 GiB gives headroom for the extracted data and static GTFS caches.)
+starved outside requests and the Site cannot fetch live feeds. 4 GiB is needed
+for the current archive: the 565 MB tar.gz is written and then extracted to
+about 1.1 GB of derived data (including the tiled dissemination-block census
+buffers) while the server/workers are already running, so 2 GiB hits the
+container memory limit during bootstrap. The server still answers immediately;
+data becomes ready in ~15–20 s on a cold instance.)
 
 ```sh
 docker run --rm -p 8787:8787 \
