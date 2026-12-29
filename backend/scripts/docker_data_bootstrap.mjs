@@ -1,4 +1,9 @@
 #!/usr/bin/env node
+// LEGACY (pre-Addendum 31). The reader no longer downloads or extracts the data
+// archive (it serves the frontend immediately and reads from the GCS DB); the
+// writer rebuilds/uploads tiles from the source archive via writer_pipeline.mjs.
+// Kept only for local/reference use; docker-entrypoint.sh does not invoke it.
+//
 // Container-startup data bootstrap.
 //
 // Images never contain prepared data (see NOTICE.md: data belongs to its owners

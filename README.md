@@ -41,18 +41,20 @@ Canada land base (enable one map or several at once, or none for just the map) (
   census consolidated subdivisions, aggregate dissemination areas, dissemination areas,
   dissemination blocks and federal electoral districts (2023 representation order).
   Dissemination areas are a full standard level in the 2026 release (59,604 features;
-  borders ~3.15 MB br and feature list ~431 KB br, loaded with a spinner). Dissemination
-  blocks (508,248 features) are tiled on a 30 km map-space grid (11,904 non-empty tiles;
-  manifest ~5 MB raw / ~208 KB br) and the panel only loads visible map tiles when zoomed
-  in (viewport width ≤ ~90 km, up to 24 tiles per view, 4 parallel fetches, bounded
-  session tile cache of 48 tiles / 40 MB); wider views show a “Zoom in to see
-  dissemination blocks” hint and a disabled search note. If a manifest marks another
-  level tiled (e.g. DA) it uses the same tiled path. Full levels have a debounced feature
-  search (name, UID, DGUID, type or province); all levels have a selected-feature card
-  (name, type, UID, DGUID, province, land area km²), tooltip on hover, click selection
-  with a topmost outline, loading/error/retry states and `census_level` URL sync (plus
-  `census=<uid>` deep links for full levels; tiled levels ignore/drop the uid). Combines
-  with elections, weather, temperature and transit; credits list dataset/level details.
+  feature list ~431 KB br). All non-DB levels (including DA) stream their indigo boundary
+  lines through the unified tile catalog (`census/2026/<level>/borders`, visible
+  country/region/city tiles); dissemination blocks (508,248 features) remain a tiled
+  level on a 30 km map-space grid (11,904 non-empty tiles; manifest ~5 MB raw / ~208 KB
+  br) and the panel only loads visible DB map tiles when zoomed in (viewport width ≤
+  ~90 km, up to 24 tiles per view, 4 parallel fetches, bounded session tile cache of 48
+  tiles / 40 MB); wider views show a “Zoom in to see dissemination blocks” hint and a
+  disabled search note. If a manifest marks another level tiled it uses the same tiled
+  path. Full levels have a debounced feature search (name, UID, DGUID, type or province);
+  all levels have a selected-feature card (name, type, UID, DGUID, province, land area
+  km²), tooltip on hover, click selection with a topmost outline, loading/error/retry
+  states and `census_level` URL sync (plus `census=<uid>` deep links for full levels;
+  tiled levels ignore/drop the uid). Combines with elections, weather, temperature and
+  transit; credits list dataset/level details.
 
 The look is the light, square-cornered `Share Tech Mono` dashboard style; election
 geometry/results are rendered with a WebGL2 canvas fed by precomputed buffers (no WebGPU,
@@ -60,6 +62,34 @@ no client-side triangulation or earcut in the browser). The 2025 election is pre
 Elections Canada's 45th GE official results, poll-by-poll files and boundary shapefiles;
 the 2021 election is prepared from Elections Canada's 44th GE official results,
 poll-by-poll files and 2013-representation-order boundary shapefiles in the same way.
+
+**Tiled data plane (Addenda 30–31).** All streamed map geometry — base land/lakes/coast/
+province borders, rivers, 2026 Census Road Network File (RNF) roads, road labels,
+election ridings fill/borders, weather fill/borders, temperature fill/fill-low and 2026
+Census boundaries (all non-DB levels) — is fetched from `/api/tiles/catalog` and
+`/api/tiles/<layer>/<level>/<tileId>` (SMCG buffers or JSON road labels, compressed by
+the browser via `.br`/`.gz` siblings). The catalog has three map-space levels: one
+`country` tile (`0_0`), a 4×4 `region` grid and `city` tiles (30 km cells only over the
+8 city-water coverage boxes, anchored at `[-2700000,-2800000]`). The frontend chooses
+`country` when the viewport is wider than ~2,200 km, `region` for medium widths (or when
+city coverage does not intersect the view / the layer lacks city tiles) and `city` at
+≤ ~180 km viewport width when the rotation-aware visible bounds intersect city coverage
+(only visible tiles, up to 32 nearest city tiles with a small margin). Country tiles are
+one request per layer; region requests the visible 4×4 cells. Tiles load through a small
+global fetch queue (5 parallel), bounded in-memory LRU cache (256 tiles / 64 MB), upload
+into per-layer WebGL tile groups (multiple buffers per layer; out-of-view buffers are
+unloaded while cached tiles remain available), and auto-retry failures once with manual
+retry paths. Only active layers request tiles (base land fill + coastline/lake shores/
+province borders at boot; elections/weather/temperature/census/transit only when
+enabled; rivers/roads/road-label tiles lazily on toggle or persisted prefs; road labels
+only while ROADS and ROAD LABELS are both on). Pans/zooms/rotations/resizes schedule a
+throttled tile sync using the same rotation-aware `visibleMapBounds` culling as the
+overlays. Explicit weather/temperature refresh reloads the catalog (`?t=...`, no-store)
+and bumps cache-busting tile query versions (`?v=N`) after clearing the JS cache so
+updated live geometry is fetched. Missing/empty tiles (404) are cached as empty and do
+not retry. In the deployed reader/writer architecture the tile catalog and tiles are
+served from the GCS tile DB (`smc-db/tiles/v1/...`); locally the same API is served from
+`backend/data/tiled/tiles/v1/`.
 
 ## Interface
 
@@ -132,10 +162,20 @@ poll-by-poll files and 2013-representation-order boundary shapefiles in the same
   arrivals/alert detail) or a minimal `loading: true` transit doc (summary/vehicles/alerts);
   the frontend shows a muted `preparing live data…` state and auto-retries about every 1 s
   for up to 55 s before falling back to the usual inline error + retry buttons.
+- **Tiled base map & overlays.** The base map, elections, weather, temperature and
+  census boundary geometry stream as tiles from `/api/tiles/catalog` (country / region /
+  city levels), including the 2026 Statistics Canada Road Network File (RNF) roads and
+  RNF road labels. A subtle `map tiles · loading N` / failed indicator with retry appears
+  under BASE MAP in the right panel while base tiles are loading or retried; inactive
+  layers request nothing. City water buffers, transit overlays, poll geometry and
+  election/census detail/pick/feature endpoints remain on their existing on-demand APIs.
 - **Road labels.** With ROADS on, a `ROAD LABELS` toggle appears under BASE MAP (default
-  on): highway names/numbers (e.g. `HWY 1 · TRANS-CANADA HIGHWAY`, `HWY 201 · STONEY
-  TRAIL`) are drawn along the roads, decluttered by importance and revealing more as you
-  zoom in. Backed by `/api/base/road-labels`.
+  on): RNF road names/numbers (e.g. `HWY 1`, `HWY 401`, `FINCH AVE W`) are loaded from
+  `base/road-labels` JSON tiles for the visible tiles (merged and deduped by anchor),
+  drawn along the roads, decluttered by importance and revealing more as you zoom in.
+  Labels load only while ROADS and ROAD LABELS are both on; turning them off unloads the
+  label tiles while caching them for a fast re-enable; if the catalog has no label layer
+  the toggle shows n/a.
 - **Poll hover.** While a riding's polling-division split is shown (2025 or 2021), hovering
   a poll highlights its outline and shows a tooltip with the poll number/name, winning
   party, votes by party (with party colours), electors and rejected ballots (or "no votes
@@ -156,8 +196,9 @@ poll-by-poll files and 2013-representation-order boundary shapefiles in the same
 - **Credits page at `/credits`** ("Credits & Sources") — data sources listed dynamically
   from the backend status (Elections Canada 2025 & 2021, Environment Canada weather
   alerts and temperatures, live transit agencies, Statistics Canada 2026 Census Boundary
-  Files, NRCan Atlas 1:1M government base map, official provincial city hydrography) with live
-  ready/updated/detail info, plus licences,
+  Files, Statistics Canada 2026 Road Network File (RNF), NRCan Atlas 1:1M government base
+  map, official provincial city hydrography) with live ready/updated/detail info, plus
+  licences,
   software/tools, hosting notes and app/about info. `← BACK TO MAP` returns to `/`.
 - Drag to pan, scroll to zoom; on touch screens one-finger drag pans and **two-finger pinch
   zooms** (anchored at the finger midpoint, two-finger drag pans while pinching) and
@@ -226,10 +267,23 @@ backend/scripts/
                                             province borders; calls land_fill.mjs + vendored
                                             earcut for fills (run directly or via prepare_land)
               prepare_land.py               NRCan Atlas 1:1M Rivers (snapped to riding
-                                            boundaries where a river forms one) + StatCan
-                                            National Road Network (highways/arterials) +
-                                            road_labels.json; runs prepare_base_gov.py first
-                                            by default (--skip-base / --skip-roads available)
+                                            boundaries where a river forms one) + legacy
+                                            StatCan NRN roads/labels fallback; runs
+                                            prepare_base_gov.py first by default
+              prepare_rnf_2026.py           Statistics Canada 2026 Census Road Network File
+                                            (Ranks 1–5, detailed ArcGIS REST) -> map-space
+                                            SMCG rank buffers + RNF road labels + manifest
+              build_tiles.mjs               Node-only 3-level tile builder (country 1 tile,
+                                            region 4x4, city 30 km only in city coverage);
+                                            emits SMCG/JSON tiles + catalog + .br/.gz
+              validate_tiles.mjs            deep tile validation (headers, bounds, colours,
+                                            siblings, coverage invariants)
+              writer_server.mjs             Cloud Run writer HTTP service (/internal/update,
+                                            /healthz, secret-protected)
+              writer_pipeline.mjs           source archive -> live refresh -> build tiles ->
+                                            upload derived data + tiles + catalog to GCS DB
+              reader_start_trigger.mjs      fire-and-forget reader startup signal to writer
+                                            (+ ?refresh=1 file watcher, retry/backoff)
               weather_reference.mjs         reference weather pipeline; seeds data/weather/
                                             cache (the runtime pipeline is Blood code)
               compress_assets.mjs           precompresses derived data + frontend/dist into
@@ -254,7 +308,12 @@ backend/data/
             derived/elections/2021/  same layout for the 2021 election
             derived/land_fill.bin, land_fill_solid.bin, coastline.bin,
                     lake_shores.bin, province_borders.bin   base map buffers
-            derived/rivers.bin, roads.bin, road_labels.json   official rivers/roads + labels
+            derived/rivers.bin, roads.bin, road_labels.json   rivers + legacy roads/labels
+            derived/rnf/              2026 Census Road Network File: rank1..5.bin (SMCG
+                                      kind 11 lines) + road_labels.json + manifest.json
+                                      (all + .br/.gz)
+            tiled/tiles/v1/           built 3-level tile store + catalog.json (+ .br/.gz);
+                                      populated by build_tiles.mjs / uploaded to smc-db/
             derived/city_water/       official provincial city hydrography: index.json manifest
                                       + per-city <city>.fill.bin / .land.bin / .shore.bin /
                                       .rivers.bin (+ .br/.gz)
@@ -429,23 +488,25 @@ Elections are addressed by year id `<eid>` = `2025` or `2021`.
 | Endpoint | Description |
 | --- | --- |
 | `GET /api/status` | server time + data-source registry: each source has `id,name,provider,url,ready,updated,detail` plus `kind` (`election`/`weather`/`basemap`), `map` (selectable as a map layer), `label` and `eid` — drives the right-panel MAP selector, the credits page rows and the active-map URL state |
+| `GET /api/tiles/catalog` | tiled data-plane catalog: `version`, `generated_at`, `map_extent`, level grids (`country` tile `0_0`, `region` 4×4 grid, `city` origin/tile_m/coverage boxes) and `layers` metadata (`label`, `kind`/`ext`, available `levels`, `url` template) for base/elections/weather/temperature/census layers; stored in GCS `smc-db/tiles/v1/catalog.json` in the deployed reader |
+| `GET /api/tiles/<layer>/<level>/<tileId>` | one SMCG buffer tile (`.bin`, precompressed `.br`/`.gz` siblings) or JSON road-label tile (`.json`), e.g. `base/land-fill/city/c119_12`, `base/road-labels/country/0_0`, `elections/2025/ridings-fill/region/r2_1`, `census/2026/cd/borders/country/0_0`; cacheable, 404 for missing/empty tiles |
 | `GET /api/elections/<eid>/meta` | election metadata, parties/seats/vote, ridings summaries, extent |
 | `GET /api/elections/<eid>/ridings/<ed>` | riding detail: candidates, stats, rings, poll link |
-| `GET /api/elections/<eid>/geometry/ridings/fill` / `borders` | SMCG binary vertex buffers (kind 1 / 2) |
+| `GET /api/elections/<eid>/geometry/ridings/fill` / `borders` | legacy whole-country SMCG buffers (kind 1 / 2) kept for compatibility; the frontend streams `elections/<eid>/ridings-fill` / `ridings-borders` tiles instead |
 | `GET /api/elections/<eid>/polls/<ed>` (+ `/fill`, `/borders`) | poll-winner summary, local-space buffers (kind 3 / 4), and the `polls` array powering hover: `n`, `name`, `winner`, `votes` (party → count), `electors`, `rejected`, poll-local `bbox` + `rings` |
-| `GET /api/base/geometry/land/fill` / `land/fill-solid` | land fill with lakes cut out (kind 7) / solid land incl. lakes (kind 7) |
-| `GET /api/base/geometry/coastline` / `lake-shores` / `provinces/borders` | outer coastline, lake outlines (kind 8), internal province borders (kind 9) |
-| `GET /api/base/geometry/rivers` / `roads` | NRCan Atlas 1:1M rivers (blue, kind 10; aligned to riding boundaries where a river forms one) and Statistics Canada NRN highways/arterials (grey, kind 11), clipped to Canada |
-| `GET /api/base/road-labels` | JSON label anchors along major roads (`text`, map-space `x`/`y`, `angle`, `length`) for the ROAD LABELS overlay |
+| `GET /api/base/geometry/land/fill` / `land/fill-solid` | legacy whole-country land fill with lakes cut out (kind 7) / solid land incl. lakes (kind 7); frontend streams `base/land-fill` / `base/land-fill-solid` tiles |
+| `GET /api/base/geometry/coastline` / `lake-shores` / `provinces/borders` | legacy whole-country coastline, lake outlines (kind 8), internal province borders (kind 9); frontend streams `base/coastline`, `base/lake-shores`, `base/province-borders` tiles |
+| `GET /api/base/geometry/rivers` / `roads` | legacy whole-country NRCan Atlas 1:1M rivers (blue, kind 10) and Statistics Canada 2026 Road Network File (RNF) roads (grey, kind 11); frontend streams `base/rivers` / `base/roads` tiles |
+| `GET /api/base/road-labels` | legacy whole-country JSON label anchors (`text`, map-space `x`/`y`, `angle`, `length`); frontend merges visible `base/road-labels` JSON tiles instead |
 | `GET /api/base/city-water` | manifest for the accurate city hydrography overlay: per-city `map_bbox`, `suggested_zoom_m` / `fade_from_m`, buffer metadata (`fill`/`land`/`shore`/`rivers`), fill-only omission metadata (`fill_only_omissions`), per-city official provincial `source` (name, dataset URL, attribution, licence/licence URL) and aggregate provincial attribution/licence list |
 | `GET /api/base/city-water/<city>/fill` / `land` / `shore` / `rivers` | SMCG binary buffers: water-fill triangles kind 13 (`#f4f3ee`), island land-fill triangles kind 16 (`#e8e4d8`, triangulated from the water polygons' hole rings), shoreline lines kind 14 (`#6f7c76`), river lines kind 15 (blue) — precompressed `.br`/`.gz` siblings, cacheable for ~1 h |
 | `GET /api/weather/alerts` (`?refresh=1`) | active alerts **summary list** (id, type, names, region, province, status, issued/expires, bbox/center, colour, `detail_url` — no full text/rings); refreshes live when older than 10 min |
 | `GET /api/weather/alerts/<id>` | full single alert: summary fields + `text_en`, `text_fr` and projected `rings` (fetched lazily when an alert is selected; 404 unknown id) |
-| `GET /api/weather/geometry/fill` / `borders` | SMCG binary buffers for active alerts (kind 5 / 6) |
+| `GET /api/weather/geometry/fill` / `borders` | legacy whole-country SMCG buffers for active alerts (kind 5 / 6); frontend streams `weather/fill` / `weather/borders` tiles |
 | `GET /api/temperature` (`?refresh=1`) | current temperature **summary** doc: stats, fixed colour-scale stops, grid info (incl. `low_cols`/`low_rows`), providers, `stale`, `fill_url`, `fill_low_url`, `stations_url` — no station array; plain GETs are stale-while-revalidate (live refresh only via `?refresh=1` or no cache), TTL 5 min |
 | `GET /api/temperature/stations` | temperature stations (id, name, temp, observed UTC, x, y, `source` MSC/QC/MB), sorted hottest first; served from cache |
-| `GET /api/temperature/geometry/fill-low` | coarse 45×45-cell SMCG kind 12 temperature grid (same ramp/blend) for the first paint |
-| `GET /api/temperature/geometry/fill` | full 180×180-cell SMCG kind 12 temperature grid triangles (vertex-coloured from the black→white −60…+50 °C ramp); clip to land with the stencil mask |
+| `GET /api/temperature/geometry/fill-low` | legacy whole-country coarse 45×45-cell SMCG kind 12 temperature grid; frontend streams `temperature/fill-low` tiles first for the first paint |
+| `GET /api/temperature/geometry/fill` | legacy whole-country full 180×180-cell SMCG kind 12 temperature grid; frontend streams `temperature/fill` tiles on top (vertex-coloured from the black→white −60…+50 °C ramp, clipped to land) |
 | `GET /api/transit/cities` | live transit city registry (only cities with a live source configured): id, name, agency, modes, map-space center/bbox, `metro_m` / `street_m` zoom thresholds, timezone, attribution |
 | `GET /api/transit/<city>/summary` | city metadata + static GTFS readiness/counts + live feed state |
 | `GET /api/transit/<city>/vehicles` (`?refresh=1`) | live vehicle positions (route, mode, x/y, bearing, vehicle, trip, headsign, next stop/ETA; TTC includes estimated subway trains derived from subway predictions) + counts by mode |
@@ -455,7 +516,7 @@ Elections are addressed by year id `<eid>` = `2025` or `2021`.
 | `GET /api/transit/<city>/routes` | **all** routes (bus, streetcar, subway, rail/LRT, ferry) with label/name, colour, mode, route_type and simplified map-space polylines — fetched lazily at street zoom |
 | `GET /api/transit/<city>/stops/<stop_id>/arrivals` (`?refresh=1`) | live arrival predictions at that stop from all trip updates, sorted by time (`route`, `headsign`, `time`, `minutes`, `vehicle`, …) |
 | `GET /api/census/2026/meta` | 2026 Census boundary manifest: Statistics Canada source/licence/dataset URLs, level list (id, name, group, count, description, border bytes/points) and geometry metadata (SMCG kind 17) |
-| `GET /api/census/2026/geometry/<level>/borders` | SMCG kind 17 indigo boundary lines for one level (map space; precompressed `.br`/`.gz`, cacheable) |
+| `GET /api/census/2026/geometry/<level>/borders` | legacy whole-country SMCG kind 17 boundary lines for one level (kept for compatibility); the frontend streams non-DB levels via `census/2026/<level>/borders` tiles instead |
 | `GET /api/census/2026/features/<level>` | per-level feature attribute list (`features.json`: uid, dguid, name, name_fr, type, province, land_area_m2) used for the left-panel search; attributes only |
 | `GET /api/census/2026/pick?level=&x=&y=` | map-space point → `{ level, index, feature }` or `feature: null` for that level's boundary polygons |
 | `GET /api/census/2026/feature/<level>/<index>` | full selected feature: attributes + map-space `rings` for the topmost outline and fit-to-feature |
@@ -467,6 +528,13 @@ Elections are addressed by year id `<eid>` = `2025` or `2021`.
 | `GET /` + static paths | built frontend from `frontend/dist` (SPA fallback serves `/credits` etc.) |
 
 Legacy 2025 aliases (`/api/election/...`, `/api/pick` without `election`) still work.
+The legacy whole-country `/api/base/geometry/*`, `/api/elections/<eid>/geometry/ridings/*`,
+`/api/weather/geometry/*`, `/api/temperature/geometry/*`, `/api/base/road-labels` and
+`/api/census/2026/geometry/<level>/borders` endpoints remain compatible but are no longer
+called by the frontend; all streamed map layers use `/api/tiles/...` tiles. In the
+two-service Cloud Run deployment the reader serves these routes from the GCS tile DB
+(`smc-db/tiles/v1/...` + `smc-db/data/...`), while the writer builds/refreshes the tiles
+and catalog (see CONTRACT.md Addendum 31).
 
 Binary buffers are little-endian: 16-byte header (`SMCG`, version 1, kind, vertex count)
 followed by 12-byte vertices `f32 x, f32 y, u8 r, u8 g, u8 b, u8 a`. Coordinates are
@@ -491,16 +559,25 @@ NRCan Atlas 1:1M base map are projected into the same space by the backend tooli
   1:1,000,000* (2017 release: Landmass, Waterbodies, Islands, BoundaryLines;
   Open Government Licence – Canada). Waterbodies use the official "sparse" Atlas
   selection with a 50 km² area floor; coastline, lake shores and borders are simplified
-  ~600 m / ~250 m in map space.
+  ~600 m / ~250 m in map space. Geometry is served as country / region / city tiles from
+  the backend tile catalog (GCS-backed tile DB in the deployed reader).
 - **Rivers** — Natural Resources Canada, *Atlas of Canada National Scale Data 1:1,000,000 —
   Rivers* (Open Government Licence – Canada), reprojected from NAD83 Canada Atlas Lambert
   into the map space. Where a river forms an electoral-district boundary (e.g. the Bow
   River along Calgary Confederation), the river line is aligned to that boundary so the two
-  coincide at city zoom.
-- **Roads & highway labels** — Statistics Canada, *National Road Network (NRN)* provincial
-  GeoPackages (Open Government Licence – Canada): Expressway/Highway, Freeway and Arterial
-  classes, clipped to Canada; labels are built from NRN route numbers/names (e.g.
-  `HWY 1 · TRANS-CANADA HIGHWAY`) at arc midpoints.
+  coincide at city zoom. Streamed as `base/rivers` tiles on demand.
+- **Roads & highway labels** — Statistics Canada, *2026 Census Road Network File (RNF)*
+  (official ArcGIS REST services
+  <https://geo.statcan.gc.ca/geo_wa/rest/services/2026/Road_Network_File/MapServer> and
+  <https://geo.statcan.gc.ca/geo_wa/rest/services/2026/Generalized_Road_Network_File/MapServer>,
+  Open Government Licence – Canada). Credit “Statistics Canada, 2026 Road Network File”.
+  RNF replaces the older National Road Network GeoPackages for the base-map ROADS/ROAD
+  LABELS layers: 2,225,125 road arcs across RANK 1–5 (22,526 / 40,644 / 95,143 / 247,670 /
+  1,839,142), projected from Statistics Canada Lambert (EPSG:3347) into the app map space.
+  Streamed as `base/roads` tiles (`country` tiles keep major ranks only for legibility,
+  `region` tiles add more ranks, `city` tiles include street-level RANK 1–5 detail where
+  covered); labels are RNF NAME/TYPE/DIR-derived anchors for major roads, assigned to
+  visible `base/road-labels` JSON tiles and decluttered/deduped in the browser.
   Lakes, rivers, roads and road labels can be toggled from the right panel.
 - **Weather alerts** — Environment and Climate Change Canada, `https://weather.gc.ca/`
   public weather alerts via the MSC GeoMet API
@@ -594,13 +671,17 @@ NRCan Atlas 1:1M base map are projected into the same space by the backend tooli
   blocks are a tiled level (30 km map-space grid, 11,904 non-empty tiles, 508,248
   features; `db/manifest.json` + `db/tiles/<tileId>/…` in
   `backend/data/derived/census/2026/db/`) so only visible map tiles are fetched at deep
-  zoom; a manifest can mark any level tiled. Boundary lines are simplified and served as
-  indigo SMCG kind-17 buffers from `backend/data/derived/census/2026/`; data is not stored
-  in the repository. Listed on `/credits`.
+  zoom; a manifest can mark any level tiled. Non-DB boundary geometry is built into the
+  unified tile catalog (`census/2026/<level>/borders`, country/region/city tiles) and
+  streamed by the frontend; DB keeps its manifest + per-tile borders/pick/feature
+  endpoints. Boundary lines are simplified indigo SMCG kind-17 buffers; data is not
+  stored in the repository. Listed on `/credits`.
 - Official sources are stored/prepared with the backend: derived rivers/roads/labels, city
-  water, census boundaries and all election/base layers live in `backend/data/derived/`;
-  the running app never fetches Natural Resources Canada, Statistics Canada, Elections
-  Canada or the provincial hydrography services at runtime.
+  water, census boundaries and all election/base layers live in `backend/data/derived/`
+  and are built into the tiled store (`backend/data/tiled/tiles/v1/`; uploaded to the GCS
+  tile DB in the deployed writer/reader architecture); the running app never fetches
+  Natural Resources Canada, Statistics Canada, Elections Canada or the provincial
+  hydrography services at runtime.
 - **Triangulation** — election/base-map prep uses vendored
   [Mapbox earcut](https://github.com/mapbox/earcut) (ISC, `backend/scripts/vendor/`); the
   runtime weather triangulator is Blood code implementing ear clipping.
@@ -626,105 +707,119 @@ takes ~2.5 minutes (Brotli q11 over ~380 MB of derived data), later runs are sub
 `prepare_election.mjs` reads `<raw dir>/info.json` (`id`, `title`, `short_title`, `date`,
 `source`, `source_url`) and writes `meta.json`, riding/poll detail JSON and the SMCG
 binaries for that election. The base-map script needs `uv` (shapely + pyproj) and network
-access on first run for the NRCan rivers zip and the 13 Statistics Canada NRN GeoPackages
-(cached in a temp dir, ~1.6 GB download; not committed); the election scripts need Node
-(earcut is vendored).
+access on first run for the NRCan rivers zip; the 2026 Census Road Network File is
+prepared separately with `backend/scripts/prepare_rnf_2026.py` from Statistics Canada's
+2026 RNF ArcGIS REST service (raw page cache under `/tmp/opencode/rnf2026/`, not
+committed), and tiles are built with `backend/scripts/build_tiles.mjs`; the election
+scripts need Node (earcut is vendored).
 
-## Docker
+## Docker / Cloud Run (reader + writer, GCS tile DB)
 
-A multi-stage `Dockerfile` builds the frontend (Node 24 + Vite, precompressed
+One multi-stage `Dockerfile` builds the frontend (Node 24 + Vite, precompressed
 `.br`/`.gz`), compiles the Blood backend with the prebuilt Blood 0.0.25 release
-compiler on Ubuntu 24.04, and produces a data-free runtime image with Node (for
-the worker helper scripts), the server binary and `frontend/dist`.
-`docker-entrypoint.sh` starts the artifact server + transit/refresh worker
-supervisors and **in parallel launches the data bootstrap in the background**
-(`backend/scripts/docker_data_bootstrap.mjs`). The server is listening
-immediately — cold requests return loading/unavailable responses until the data
-lands, then everything works without a restart (including `/api/pick`).
+compiler, and produces a **data-free** runtime image with Node, the Blood binary,
+the writer/tile scripts and `frontend/dist`. The same image runs both Cloud Run
+services selected by `SMC_SERVICE_ROLE`:
 
-**Data is never committed to the repo or baked into the image.** Pack the static
-data (`backend/data/derived` + `.br`/`.gz` siblings and the extracted static
-GTFS caches under `transit/<city>/static`; no keys, live caches or runtime
-state), upload it where the container can read it, and point the image at it:
+- **Reader** (`SMC_SERVICE_ROLE=reader`, default): Blood server + frontend dist.
+  It **never downloads or extracts the data archive** and answers immediately on
+  cold start. All data reads come from the GCS object DB
+  (`gs://situation-monitor-canada-bucket/smc-db/`, configurable via
+  `SMC_GCS_BUCKET`/`SMC_GCS_PREFIX`/`SMC_GCS_BASE_URL`) through a bounded
+  in-memory LRU cache, including the tile catalog/tiles, static API artifacts and
+  live snapshots. Reader env:
+  `SMC_SERVICE_ROLE=reader`, `SMC_GCS_ENABLED=1`, `SMC_GCS_BUCKET`,
+  `SMC_GCS_PREFIX=smc-db`, `SMC_WRITER_URL=https://<writer-url>`,
+  `SMC_WRITER_SECRET` (secret), optional `SMC_CACHE_MAX_BYTES` (default
+  256 MiB). On startup it sends a fire-and-forget **“update this”** signal
+  (`POST {SMC_WRITER_URL}/internal/update` with `X-SMC-Writer-Secret`), with
+  retry/backoff and no blocking of responses.
+- **Writer** (`SMC_SERVICE_ROLE=writer`): Node `writer_server.mjs` with
+  `/internal/update` (secret-required; synchronously runs the full update:
+  download `SMC_SOURCE_URL`, refresh live weather/temperature/transit snapshots,
+  run `build_tiles.mjs` for all 3-level tiles + RNF, upload derived artifacts,
+  live snapshots, tiles and **catalog last** to `smc-db/`, write
+  `writer/status.json` + `generation.json`) and `/healthz`; concurrent updates
+  return 409. Writer env: `SMC_SERVICE_ROLE=writer`, `SMC_WRITER_SECRET`,
+  `SMC_GCS_BUCKET`, `SMC_GCS_PREFIX=smc-db`,
+  `SMC_SOURCE_URL=https://storage.googleapis.com/situation-monitor-canada-bucket/smc-data.tar.gz`
+  (optional `SMC_SOURCE_SHA256`), live API keys
+  (`SMC_TRANSLINK_API_KEY`, `SMC_OCTRANSPO_KEY`, optional `SMC_STM_API_KEY`).
+  The runtime service account needs `roles/storage.objectAdmin` on the bucket.
+  Local testing supports `SMC_DB_DIR=<dir>` and `SMC_GCS_UPLOAD_MOCK=1`.
 
-1. Pack and upload:
+Both Cloud Run services run with **`--min-instances=0 --max-instances=1
+--no-cpu-throttling --cpu-boost`**: the reader uses 2 CPU / 1 GiB (cache
+headroom), the writer 4 CPU / 8 GiB with `--timeout=3600` for the full build +
+upload (subsequent runs skip unchanged GCS objects). Neither has min-instances
+set to 1. On a cold reader start the server answers immediately from the DB; the
+trigger wakes the writer which updates the DB asynchronously in the background.
+`?refresh=1` requests received by the reader write a refresh marker forwarded by
+the trigger watcher to the writer. In DB mode the reader runs no upstream
+fetchers; writer refreshes live feeds on its update runs.
 
-   ```sh
-   backend/scripts/pack_data.sh /tmp/smc-data.tar.gz
-   # upload to e.g. a GCS bucket / any HTTPS URL; note the sha256 printed
-   ```
-
-2. The GitHub Actions workflow passes repository **variables** (or secrets)
-   `SMC_DATA_URL` and `SMC_DATA_SHA256` as build args, which become the image's
-   **default runtime environment** (`ENV SMC_DATA_URL=… SMC_DATA_SHA256=…` — the
-   URL/checksum only, not the data):
-
-   ```sh
-   gh variable set SMC_DATA_URL --body "https://storage.googleapis.com/situation-monitor-canada-bucket/smc-data.tar.gz"
-   gh variable set SMC_DATA_SHA256 --body "<sha256>"
-   ```
-
-   You can also override them at `docker run` / Cloud Run time. `SMC_DATA_URL`
-   accepts `https://`, `http://` or `gs://bucket/key`;
-   `storage.cloud.google.com/...` URLs are normalised to the direct
-   `storage.googleapis.com` API host, and private GCS objects can use the
-   Cloud Run/Cloud Build metadata-server token (or a signed URL). The download
-   is verified (optional checksum) and checked to be a gzip archive, then
-   extracted atomically into `/app/backend/data` (retrying with backoff if a
-   transient error occurs).
+**Prepare/upload the canonical source archive** (data is never committed to the
+repo or baked into the image). The archive contains the prepared derived data
+(including RNF rank buffers/labels and census), fallback weather/temperature
+caches and extracted static GTFS caches; no API keys or live ready snapshots:
 
 ```sh
-docker build -t situation-monitor-canada .
-docker run --rm -p 8787:8787 \
-  -e SMC_DATA_URL=https://storage.googleapis.com/my-bucket/smc-data.tar.gz \
-  -e SMC_DATA_SHA256=<sha256> \
-  -e SMC_TRANSLINK_API_KEY=... -e SMC_OCTRANSPO_KEY=... \
-  situation-monitor-canada
+backend/scripts/pack_data.sh /tmp/smc-data.tar.gz
+gcloud storage cp /tmp/smc-data.tar.gz \
+  gs://situation-monitor-canada-bucket/smc-data.tar.gz
 ```
 
-With data already present (a mounted `backend/data` volume, or a previous
-startup in the same container) the bootstrap skips the download; use
-`SMC_DATA_FORCE=1` to replace existing data at runtime. You can still mount a
-prepared directory instead of pulling: `-v "$PWD/backend/data:/app/backend/data"`
-(the bootstrap skips immediately when required files exist and `SMC_DATA_URL`
-is unset). Inside the image the server listens on `0.0.0.0:8787` (`BIND`, `PORT`
-overridable; Cloud Run's injected `PORT` works). API keys are passed as
-environment variables (`SMC_TRANSLINK_API_KEY`, `SMC_OCTRANSPO_KEY`,
-`SMC_STM_API_KEY`) or via `backend/data/transit/keys.json` in a mounted volume.
-Without data the server still starts and reports missing layers.
+On the first writer run (or after resetting the DB prefix) it populates
+`smc-db/tiles/v1/...`, `smc-db/data/derived/...`, `smc-db/data/derived/live/...`
+and catalog/status objects. The local tile store can be built/validated with:
+
+```sh
+node backend/scripts/build_tiles.mjs --source backend/data --out backend/data/tiled --validate
+node backend/scripts/validate_tiles.mjs --source backend/data --out backend/data/tiled --deep
+```
 
 **GitHub Actions:** `.github/workflows/docker.yml` builds the image on every
 push to `main` (and version tags / manual dispatch) and publishes it to GitHub
 Container Registry as `ghcr.io/sanjaycal/situationmonitorcanada:latest` plus
 `main`, tag and `sha-<commit>` tags. Pull requests build without pushing. The
-post-push smoke test starts the image, checks the server comes up immediately,
-and (when `SMC_DATA_URL` is configured) waits until the background data pull
-makes the election/base sources ready. On Cloud Run, set the API keys as
-secrets; `SMC_DATA_URL`/`SMC_DATA_SHA256` are already defaulted in the image
-when built by the workflow (override or remove as needed). **Cloud Run needs
-CPU always allocated and more memory** for this architecture: background
-workers and the GTFS-RT prefetcher must run between requests, and the data +
-worker working set exceeds the 512 MiB default. Use at least:
+post-push smoke test starts the reader role with no archive and verifies
+instant `/api/status` + frontend shell, runs the trigger self-test, and starts
+the writer role to verify `/healthz` and that `/internal/update` rejects
+unauthorized requests (401) without GCS credentials.
+
+Example Cloud Run deployment (project `polinodes`, region
+`northamerica-northeast2`; deploy the reader first or writer first, then point
+the reader at the writer URL; both min-instances 0):
 
 ```sh
-gcloud run deploy situation-monitor \
+gcloud run deploy situationmonitorcanada-writer \
   --image ghcr.io/sanjaycal/situationmonitorcanada:latest \
-  --memory 4Gi --cpu 2 --no-cpu-throttling --min-instances 1 \
-  --set-secrets SMC_TRANSLINK_API_KEY=...,SMC_OCTRANSPO_KEY=...
+  --region northamerica-northeast2 --allow-unauthenticated \
+  --min-instances=0 --max-instances=1 --no-cpu-throttling --cpu-boost \
+  --cpu=4 --memory=8Gi --timeout=3600 \
+  --set-env-vars SMC_SERVICE_ROLE=writer,SMC_GCS_BUCKET=situation-monitor-canada-bucket,SMC_GCS_PREFIX=smc-db,SMC_SOURCE_URL=https://storage.googleapis.com/situation-monitor-canada-bucket/smc-data.tar.gz \
+  --set-secrets SMC_WRITER_SECRET=SMC_WRITER_SECRET:latest,SMC_TRANSLINK_API_KEY=SMC_TRANSLINK_API_KEY:latest,SMC_OCTRANSPO_KEY=SMC_OCTRANSPO_KEY:latest
+
+gcloud run services update situationmonitorcanada \
+  --region northamerica-northeast2 \
+  --min-instances=0 --max-instances=1 --no-cpu-throttling --cpu-boost \
+  --cpu=2 --memory=1Gi \
+  --set-env-vars SMC_SERVICE_ROLE=reader,SMC_GCS_ENABLED=1,SMC_GCS_BUCKET=situation-monitor-canada-bucket,SMC_GCS_PREFIX=smc-db,SMC_WRITER_URL=https://<writer-url> \
+  --set-secrets SMC_WRITER_SECRET=SMC_WRITER_SECRET:latest
 ```
 
-(With default request-based CPU throttling the transit/refresh workers are
-starved outside requests and the Site cannot fetch live feeds. 4 GiB is needed
-for the current archive: the 565 MB tar.gz is written and then extracted to
-about 1.1 GB of derived data (including the tiled dissemination-block census
-buffers) while the server/workers are already running, so 2 GiB hits the
-container memory limit during bootstrap. The server still answers immediately;
-data becomes ready in ~15–20 s on a cold instance.)
-
-```sh
-docker run --rm -p 8787:8787 \
-  ghcr.io/sanjaycal/situationmonitorcanada:latest
-```
+The writer endpoint is protected by the shared secret header; the Cloud Run
+service allows unauthenticated invocation only so the reader's startup signal
+can wake it without an ID token (use Cloud Run IAM/ID tokens if you prefer).
+Local development still works without GCS:
+`./run.sh` (legacy filesystem mode: starts worker supervisors and serves local
+`backend/data` plus `backend/data/tiled` tiles); set `SMC_DB_DIR=<dir>` or
+`SMC_GCS_ENABLED=1` to run the reader in DB mode locally and
+`SMC_SERVICE_ROLE=writer` to run the writer server. API keys can be passed as
+`SMC_TRANSLINK_API_KEY`, `SMC_OCTRANSPO_KEY`, `SMC_STM_API_KEY` or via
+`backend/data/transit/keys.json` in local dev. Without data the reader still
+starts instantly and reports missing sources; the writer fills the DB when
+signalled. `SMC_WRITER_URL` empty disables the trigger.
 
 ## Deployment
 

@@ -51,6 +51,8 @@ pub enum ApiRoute {
     CensusTileFeatures { level: str, tile: str }
     CensusTilePick { level: str, tile: str }
     CensusTileFeature { level: str, tile: str, index: str }
+    TilesCatalog
+    Tile { layer: str, level: str, tile: str }
     Pick
     Unknown
 }
@@ -310,6 +312,18 @@ pub fn match_api(path: str) -> ApiRoute {
         }
         return .Unknown
     }
+    if path == "/api/tiles/catalog" {
+        return .TilesCatalog
+    }
+    if path.starts_with("/api/tiles/") {
+        if parse_tile_route(path) is .Some(parsed) {
+            let layer = parsed.0
+            let level = parsed.1
+            let tile = parsed.2
+            return .Tile { layer, level, tile }
+        }
+        return .Unknown
+    }
     if path == "/api/census/2026/meta" {
         return .CensusMeta
     }
@@ -389,12 +403,16 @@ pub struct Server {
     pub pick_2025: PickIndex,
     pub pick_2021: PickIndex,
     pub weather: WeatherCache,
+    pub weather_gen: u64,
     pub temperature: TemperatureCache,
     pub transit: TransitState,
     pub census: Vec<CensusLevelCache>,
     pub census_tiles: Vec<CensusTileCache>,
     pub census_base: str,
-    pub dist: str
+    pub dist: str,
+    pub store: Store,
+    pub status_probe_ns: u64,
+    pub status_catalog_ok: bool
 }
 
 fn load_pick_index(eid: str) -> PickIndex needs { std.sys.Fs } {
@@ -411,15 +429,32 @@ fn load_pick_index(eid: str) -> PickIndex needs { std.sys.Fs } {
     }
 }
 
-/// Load both elections' pick polygons and the weather cache from disk. Missing
-/// files degrade gracefully (no riding picking / weather unavailable/refreshed).
-pub fn Server.load(dist: str) -> Server needs { std.sys.Fs } {
-    let pick_2025 = load_pick_index("2025")
-    let pick_2021 = load_pick_index("2021")
-    let weather = load_cache_from_disk()
+/// Load local legacy pick polygons/weather cache. In GCS/DB mode no disk I/O
+/// or network happens here: artifacts are fetched lazily from the object store
+/// on first request so the reader can listen immediately.
+pub fn Server.load(dist: str) -> Server needs { std.sys.Fs, std.sys.Env } {
+    let store = store_from_env()
+    let legacy = store_is_legacy(store)
+    let pick_2025 = if legacy { load_pick_index("2025") } else { PickIndex.empty() }
+    let pick_2021 = if legacy { load_pick_index("2021") } else { PickIndex.empty() }
+    let weather = if legacy { load_cache_from_disk() } else { WeatherCache.empty() }
     let temperature = TemperatureCache.empty()
     let transit = transit_state_with_keys("", "", "")
-    Server { pick_2025, pick_2021, weather, temperature, transit, census: [], census_tiles: [], census_base: "data/derived/census/2026".clone(), dist: dist.clone() }
+    Server {
+        pick_2025,
+        pick_2021,
+        weather,
+        weather_gen: 0,
+        temperature,
+        transit,
+        census: [],
+        census_tiles: [],
+        census_base: "data/derived/census/2026".clone(),
+        dist: dist.clone(),
+        store,
+        status_probe_ns: 0,
+        status_catalog_ok: false,
+    }
 }
 
 // ------------------------------------------------------------ JSON helpers
@@ -609,12 +644,25 @@ priv fn path_exists(path: str) -> bool needs { std.sys.Fs } {
     }
 }
 
-fn handle_status(srv: Server) -> Response needs { std.sys.Clock, std.sys.Fs } {
+fn handle_status(mut srv: Server) -> Response needs { std.sys.Clock, std.sys.Fs, std.sys.Env, http.Client } {
     let now = std.time.format_rfc3339(std.sys.Clock.wall())
-    let election_2025_ready = path_exists("data/derived/elections/2025/meta.json")
-    let election_2021_ready = path_exists("data/derived/elections/2021/meta.json")
-    let base_ready = path_exists("data/derived/land_fill.bin")
-    let census_ready = path_exists("data/derived/census/2026/index.json")
+    let db_mode = store_is_db(srv.store)
+    let mut_catalog_ok = false
+    if db_mode {
+        let now_ns = std.sys.Clock.now()
+        let cached = srv.status_probe_ns > 0 && now_ns <= srv.status_probe_ns + 5_000_000_000
+        if cached {
+            mut_catalog_ok = srv.status_catalog_ok
+        } else {
+            mut_catalog_ok = store_exists(mut srv.store, "tiles/v1/catalog.json", 600)
+            srv.status_probe_ns = now_ns
+            srv.status_catalog_ok = mut_catalog_ok
+        }
+    }
+    let election_2025_ready = if db_mode { mut_catalog_ok } else { path_exists("data/derived/elections/2025/meta.json") }
+    let election_2021_ready = if db_mode { mut_catalog_ok } else { path_exists("data/derived/elections/2021/meta.json") }
+    let base_ready = if db_mode { mut_catalog_ok } else { path_exists("data/derived/land_fill.bin") }
+    let census_ready = if db_mode { mut_catalog_ok } else { path_exists("data/derived/census/2026/index.json") }
     let w = std.json.Writer.new()
     w.begin_object()
     w.field_bool("ok", true)
@@ -659,7 +707,11 @@ fn handle_status(srv: Server) -> Response needs { std.sys.Clock, std.sys.Fs } {
     w.field_str("name", "Weather alerts")
     w.field_str("provider", "Environment and Climate Change Canada")
     w.field_str("url", "https://weather.gc.ca/")
-    let wm = read_weather_ready_ptr()
+    let wm = if db_mode {
+        if mut_catalog_ok { db_weather_ptr_t(mut srv.store, 600) } else { WeatherReadyPtr.none() }
+    } else {
+        read_weather_ready_ptr()
+    }
     let w_ready = wm.exists && wm.ready
     w.field_bool("ready", w_ready)
     if w_ready {
@@ -683,7 +735,11 @@ fn handle_status(srv: Server) -> Response needs { std.sys.Clock, std.sys.Fs } {
     w.field_str("name", "Current temperatures")
     w.field_str("provider", "Environment and Climate Change Canada")
     w.field_str("url", "https://weather.gc.ca/")
-    let tm = read_temp_ready_ptr()
+    let tm = if db_mode {
+        if mut_catalog_ok { db_temp_ptr_t(mut srv.store, 600) } else { TempReadyPtr.none() }
+    } else {
+        read_temp_ready_ptr()
+    }
     let t_ready = tm.exists && tm.ready
     w.field_bool("ready", t_ready)
     if t_ready {
@@ -855,6 +911,66 @@ fn binary_file_response(rel: str, want: u8) -> Response needs { std.sys.Fs } {
         resp
     } else {
         json_error(500, "derived geometry file missing")
+    }
+}
+
+fn srv_json_derived(
+    mut srv: Server,
+    rel: str,
+    missing_status: u16,
+    missing_msg: str,
+    want: u8,
+    accept: str,
+) -> Response needs { std.sys.Fs, std.sys.Clock, std.sys.Env, http.Client } {
+    if store_is_db(srv.store) {
+        db_derived_response(
+            mut srv.store,
+            rel,
+            "application/json; charset=utf-8",
+            want,
+            accepts_gzip(accept),
+            CACHE_API_DATA,
+            missing_status,
+            missing_msg,
+            DB_SMALL_TIMEOUT_MS,
+        )
+    } else {
+        let found = serve_derived_file(rel, "application/json; charset=utf-8", true, want, CACHE_API_DATA)
+        if found is .Some(resp) {
+            resp
+        } else {
+            json_error(missing_status, missing_msg)
+        }
+    }
+}
+
+fn srv_binary_derived(
+    mut srv: Server,
+    rel: str,
+    missing_status: u16,
+    missing_msg: str,
+    want: u8,
+    accept: str,
+) -> Response needs { std.sys.Fs, std.sys.Clock, std.sys.Env, http.Client } {
+    if store_is_db(srv.store) {
+        db_derived_response(
+            mut srv.store,
+            rel,
+            "application/octet-stream",
+            want,
+            accepts_gzip(accept),
+            CACHE_API_DATA,
+            missing_status,
+            missing_msg,
+            DB_SMALL_TIMEOUT_MS,
+        )
+    } else {
+        let found = serve_derived_file(rel, "application/octet-stream", true, want, CACHE_API_DATA)
+        if found is .Some(resp) {
+            resp
+        } else {
+            json_error(missing_status, missing_msg)
+        }
     }
 }
 
@@ -1073,24 +1189,94 @@ fn parse_census_features(data: [u8]) -> Option<Vec<CensusFeature>> {
     parsed
 }
 
-fn census_load_pick_features(pick_path: str, feat_path: str) -> Option<(PickIndex, Vec<CensusFeature>)> needs { std.sys.Fs } {
-    let pick_opt = read_file_opt(pick_path)
-    if pick_opt is .None { return .None }
-    let parsed_pick = PickIndex.parse(pick_opt ?? [])
+fn census_asset_bytes(
+    mut srv: Server,
+    path: str,
+) -> Option<Vec<u8>> needs { std.sys.Fs, std.sys.Clock, std.sys.Env, http.Client } {
+    if store_is_db(srv.store) {
+        match store_get_raw(mut srv.store, path, DB_SMALL_TIMEOUT_MS) {
+            .Found { data, .. } => .Some(data),
+            _ => .None,
+        }
+    } else {
+        read_file_opt(path)
+    }
+}
+
+fn census_parse_pick_features(
+    pick_opt: Option<Vec<u8>>,
+    feat_opt: Option<Vec<u8>>,
+) -> Option<(PickIndex, Vec<CensusFeature>)> {
+    let pick_bytes: Vec<u8> = if pick_opt is .Some(v) { v.clone() } else { return .None }
+    let feat_bytes: Vec<u8> = if feat_opt is .Some(v) { v.clone() } else { return .None }
+    let parsed_pick = PickIndex.parse(move pick_bytes)
     if parsed_pick is .None { return .None }
-    let feat_opt = read_file_opt(feat_path)
-    if feat_opt is .None { return .None }
-    let parsed_feats = parse_census_features(feat_opt ?? [])
+    let parsed_feats = parse_census_features(feat_bytes)
     if parsed_feats is .None { return .None }
     .Some((parsed_pick ?? PickIndex.empty(), parsed_feats ?? []))
 }
 
-fn census_load_level(base: str, level: str) -> Option<(PickIndex, Vec<CensusFeature>)> needs { std.sys.Fs } {
-    census_load_pick_features("${base}/${level}/pick.bin", "${base}/${level}/features.json")
+fn census_load_pick_features(
+    mut srv: Server,
+    pick_path: str,
+    feat_path: str,
+) -> Option<(PickIndex, Vec<CensusFeature>)> needs { std.sys.Fs, std.sys.Clock, std.sys.Env, http.Client } {
+    let pick_opt = census_asset_bytes(mut srv, pick_path)
+    let feat_opt = census_asset_bytes(mut srv, feat_path)
+    census_parse_pick_features(pick_opt, feat_opt)
 }
 
-fn census_level_tiled(base: str, level: str) -> bool needs { std.sys.Fs } {
-    path_exists("${base}/${level}/manifest.json")
+fn census_load_level(
+    mut srv: Server,
+    base: str,
+    level: str,
+) -> Option<(PickIndex, Vec<CensusFeature>)> needs { std.sys.Fs, std.sys.Clock, std.sys.Env, http.Client } {
+    census_load_pick_features(mut srv, "${base}/${level}/pick.bin", "${base}/${level}/features.json")
+}
+
+fn census_level_tiled(
+    mut srv: Server,
+    base: str,
+    level: str,
+) -> bool needs { std.sys.Fs, std.sys.Clock, std.sys.Env, http.Client } {
+    if store_is_db(srv.store) {
+        store_exists(mut srv.store, "${base}/${level}/manifest.json", DB_SMALL_TIMEOUT_MS)
+    } else {
+        path_exists("${base}/${level}/manifest.json")
+    }
+}
+
+fn census_serve_file(
+    mut srv: Server,
+    path: str,
+    content_type: str,
+    want: u8,
+    accept: str,
+    cache: str,
+    missing_status: u16,
+    missing_msg: str,
+) -> Response needs { std.sys.Fs, std.sys.Clock, std.sys.Env, http.Client } {
+    if store_is_db(srv.store) {
+        db_file_response(
+            mut srv.store,
+            path,
+            content_type,
+            true,
+            want,
+            accepts_gzip(accept),
+            cache,
+            missing_status,
+            missing_msg,
+            DB_SMALL_TIMEOUT_MS,
+        )
+    } else {
+        let found = serve_disk_path(path, content_type, true, want, cache)
+        if found is .Some(resp) {
+            resp
+        } else {
+            json_error(missing_status, missing_msg)
+        }
+    }
 }
 
 fn census_cache_find(srv: Server, level: str) -> Option<u64> {
@@ -1103,14 +1289,14 @@ fn census_cache_find(srv: Server, level: str) -> Option<u64> {
 }
 
 /// Lazy per-level loader (data may appear after server start).
-pub fn census_ensure_loaded_at(mut srv: Server, level: str, base: str) -> bool needs { std.sys.Fs } {
+pub fn census_ensure_loaded_at(mut srv: Server, level: str, base: str) -> bool needs { std.sys.Fs, std.sys.Clock, std.sys.Env, http.Client } {
     let found_opt = census_cache_find(srv, level)
     if found_opt is .None {
         srv.census.push(CensusLevelCache { level: level.clone(), loaded: false, pick: PickIndex.empty(), features: [] })
     }
     let idx = census_cache_find(srv, level) ?? 0
     if !srv.census[idx].loaded {
-        let loaded_opt = census_load_level(base, level)
+        let loaded_opt = census_load_level(mut srv, base, level)
         if loaded_opt is .Some(pair) {
             srv.census[idx].pick = pair.0
             srv.census[idx].features = pair.1
@@ -1120,7 +1306,7 @@ pub fn census_ensure_loaded_at(mut srv: Server, level: str, base: str) -> bool n
     srv.census[idx].loaded
 }
 
-fn census_ensure_loaded(mut srv: Server, level: str) -> bool needs { std.sys.Fs } {
+fn census_ensure_loaded(mut srv: Server, level: str) -> bool needs { std.sys.Fs, std.sys.Clock, std.sys.Env, http.Client } {
     let base = srv.census_base.clone()
     census_ensure_loaded_at(mut srv, level, base)
 }
@@ -1134,7 +1320,7 @@ fn census_tile_cache_find(srv: Server, level: str, tile: str) -> Option<u64> {
     .None
 }
 
-pub fn census_ensure_tile_loaded_at(mut srv: Server, level: str, tile: str, base: str) -> bool needs { std.sys.Fs } {
+pub fn census_ensure_tile_loaded_at(mut srv: Server, level: str, tile: str, base: str) -> bool needs { std.sys.Fs, std.sys.Clock, std.sys.Env, http.Client } {
     let found_opt = census_tile_cache_find(srv, level, tile)
     if found_opt is .None {
         if srv.census_tiles.len() >= CENSUS_TILE_CACHE_CAP {
@@ -1145,8 +1331,9 @@ pub fn census_ensure_tile_loaded_at(mut srv: Server, level: str, tile: str, base
     let idx = census_tile_cache_find(srv, level, tile) ?? 0
     if !srv.census_tiles[idx].loaded {
         let loaded_opt = census_load_pick_features(
+            mut srv,
             "${base}/${level}/tiles/${tile}/pick.bin",
-            "${base}/${level}/tiles/${tile}/features.json"
+            "${base}/${level}/tiles/${tile}/features.json",
         )
         if loaded_opt is .Some(pair) {
             srv.census_tiles[idx].pick = pair.0
@@ -1157,7 +1344,7 @@ pub fn census_ensure_tile_loaded_at(mut srv: Server, level: str, tile: str, base
     srv.census_tiles[idx].loaded
 }
 
-fn census_ensure_tile_loaded(mut srv: Server, level: str, tile: str) -> bool needs { std.sys.Fs } {
+fn census_ensure_tile_loaded(mut srv: Server, level: str, tile: str) -> bool needs { std.sys.Fs, std.sys.Clock, std.sys.Env, http.Client } {
     let base = srv.census_base.clone()
     census_ensure_tile_loaded_at(mut srv, level, tile, base)
 }
@@ -1189,43 +1376,55 @@ fn write_census_rings(mut w: std.json.Writer, rings: Vec<Vec<Pt>>) {
     w.end_array()
 }
 
-fn handle_census_meta(base: str, want: u8) -> Response needs { std.sys.Fs } {
-    let found = serve_disk_path("${base}/index.json", "application/json; charset=utf-8", true, want, CACHE_API_DATA)
-    if found is .Some(resp) {
-        resp
-    } else {
-        json_error(503, "census data unavailable")
-    }
+fn handle_census_meta(mut srv: Server, base: str, want: u8, accept: str) -> Response needs { std.sys.Fs, std.sys.Clock, std.sys.Env, http.Client } {
+    census_serve_file(
+        mut srv,
+        "${base}/index.json",
+        "application/json; charset=utf-8",
+        want,
+        accept,
+        CACHE_API_DATA,
+        503,
+        "census data unavailable",
+    )
 }
 
-fn handle_census_borders(base: str, level: str, want: u8) -> Response needs { std.sys.Fs } {
+fn handle_census_borders(mut srv: Server, base: str, level: str, want: u8, accept: str) -> Response needs { std.sys.Fs, std.sys.Clock, std.sys.Env, http.Client } {
     if !census_level_known(level) {
         return json_error(404, "unknown census level")
     }
-    if census_level_tiled(base, level) {
+    if census_level_tiled(mut srv, base.clone(), level) {
         return json_error(404, "census level is tiled")
     }
-    let found = serve_disk_path("${base}/${level}/borders.bin", "application/octet-stream", true, want, CACHE_API_DATA)
-    if found is .Some(resp) {
-        resp
-    } else {
-        json_error(404, "census data unavailable")
-    }
+    census_serve_file(
+        mut srv,
+        "${base}/${level}/borders.bin",
+        "application/octet-stream",
+        want,
+        accept,
+        CACHE_API_DATA,
+        404,
+        "census data unavailable",
+    )
 }
 
-fn handle_census_features(base: str, level: str, want: u8) -> Response needs { std.sys.Fs } {
+fn handle_census_features(mut srv: Server, base: str, level: str, want: u8, accept: str) -> Response needs { std.sys.Fs, std.sys.Clock, std.sys.Env, http.Client } {
     if !census_level_known(level) {
         return json_error(404, "unknown census level")
     }
-    if census_level_tiled(base, level) {
+    if census_level_tiled(mut srv, base.clone(), level) {
         return json_error(404, "census level is tiled")
     }
-    let found = serve_disk_path("${base}/${level}/features.json", "application/json; charset=utf-8", true, want, CACHE_API_DATA)
-    if found is .Some(resp) {
-        resp
-    } else {
-        json_error(404, "census data unavailable")
-    }
+    census_serve_file(
+        mut srv,
+        "${base}/${level}/features.json",
+        "application/json; charset=utf-8",
+        want,
+        accept,
+        CACHE_API_DATA,
+        404,
+        "census data unavailable",
+    )
 }
 
 fn census_pick_response(level: str, pick: PickIndex, features: Vec<CensusFeature>, x: f64, y: f64) -> Response {
@@ -1250,7 +1449,7 @@ fn census_pick_response(level: str, pick: PickIndex, features: Vec<CensusFeature
     Response.json_text(200, w.finish())
 }
 
-fn handle_census_pick(mut srv: Server, query: str) -> Response needs { std.sys.Fs } {
+fn handle_census_pick(mut srv: Server, query: str) -> Response needs { std.sys.Fs, std.sys.Clock, std.sys.Env, http.Client } {
     let level_opt = query_param(query, "level")
     let x_opt = query_param(query, "x")
     let y_opt = query_param(query, "y")
@@ -1271,7 +1470,8 @@ fn handle_census_pick(mut srv: Server, query: str) -> Response needs { std.sys.F
     }
     let x = x_val ?? 0.0
     let y = y_val ?? 0.0
-    if census_level_tiled(srv.census_base.clone(), level) {
+    let base = srv.census_base.clone()
+    if census_level_tiled(mut srv, base, level) {
         return json_error(404, "census level is tiled")
     }
     if !census_ensure_loaded(mut srv, level) {
@@ -1299,7 +1499,7 @@ fn census_feature_response(level: str, idx: u64, pick: PickIndex, features: Vec<
     Response.json_text(200, w.finish())
 }
 
-fn handle_census_feature(mut srv: Server, level: str, index_str: str) -> Response needs { std.sys.Fs } {
+fn handle_census_feature(mut srv: Server, level: str, index_str: str) -> Response needs { std.sys.Fs, std.sys.Clock, std.sys.Env, http.Client } {
     if !census_level_known(level) {
         return json_error(404, "unknown census level")
     }
@@ -1316,7 +1516,8 @@ fn handle_census_feature(mut srv: Server, level: str, index_str: str) -> Respons
         return json_error(400, "invalid feature index")
     }
     let idx = parsed_idx ?? 0
-    if census_level_tiled(srv.census_base.clone(), level) {
+    let base = srv.census_base.clone()
+    if census_level_tiled(mut srv, base, level) {
         return json_error(404, "census level is tiled")
     }
     if !census_ensure_loaded(mut srv, level) {
@@ -1326,52 +1527,64 @@ fn handle_census_feature(mut srv: Server, level: str, index_str: str) -> Respons
     census_feature_response(level, idx, srv.census[slot].pick, srv.census[slot].features)
 }
 
-fn handle_census_tiles(base: str, level: str, want: u8) -> Response needs { std.sys.Fs } {
+fn handle_census_tiles(mut srv: Server, base: str, level: str, want: u8, accept: str) -> Response needs { std.sys.Fs, std.sys.Clock, std.sys.Env, http.Client } {
     if !census_level_known(level) {
         return json_error(404, "unknown census level")
     }
-    let found = serve_disk_path("${base}/${level}/manifest.json", "application/json; charset=utf-8", true, want, CACHE_API_DATA)
-    if found is .Some(resp) {
-        resp
-    } else {
-        json_error(404, "census tiles unavailable")
-    }
+    census_serve_file(
+        mut srv,
+        "${base}/${level}/manifest.json",
+        "application/json; charset=utf-8",
+        want,
+        accept,
+        CACHE_API_DATA,
+        404,
+        "census tiles unavailable",
+    )
 }
 
-fn handle_census_tile_borders(base: str, level: str, tile: str, want: u8) -> Response needs { std.sys.Fs } {
+fn handle_census_tile_borders(mut srv: Server, base: str, level: str, tile: str, want: u8, accept: str) -> Response needs { std.sys.Fs, std.sys.Clock, std.sys.Env, http.Client } {
     if !census_level_known(level) {
         return json_error(404, "unknown census level")
     }
     if !census_tile_id_ok(tile) {
         return json_error(404, "unknown census tile")
     }
-    if !census_level_tiled(base, level) {
+    if !census_level_tiled(mut srv, base.clone(), level) {
         return json_error(404, "unknown census tile")
     }
-    let found = serve_disk_path("${base}/${level}/tiles/${tile}/borders.bin", "application/octet-stream", true, want, CACHE_API_DATA)
-    if found is .Some(resp) {
-        resp
-    } else {
-        json_error(404, "census tile data unavailable")
-    }
+    census_serve_file(
+        mut srv,
+        "${base}/${level}/tiles/${tile}/borders.bin",
+        "application/octet-stream",
+        want,
+        accept,
+        CACHE_API_DATA,
+        404,
+        "census tile data unavailable",
+    )
 }
 
-fn handle_census_tile_features(base: str, level: str, tile: str, want: u8) -> Response needs { std.sys.Fs } {
+fn handle_census_tile_features(mut srv: Server, base: str, level: str, tile: str, want: u8, accept: str) -> Response needs { std.sys.Fs, std.sys.Clock, std.sys.Env, http.Client } {
     if !census_level_known(level) {
         return json_error(404, "unknown census level")
     }
     if !census_tile_id_ok(tile) {
         return json_error(404, "unknown census tile")
     }
-    if !census_level_tiled(base, level) {
+    if !census_level_tiled(mut srv, base.clone(), level) {
         return json_error(404, "unknown census tile")
     }
-    let found = serve_disk_path("${base}/${level}/tiles/${tile}/features.json", "application/json; charset=utf-8", true, want, CACHE_API_DATA)
-    if found is .Some(resp) {
-        resp
-    } else {
-        json_error(404, "census tile data unavailable")
-    }
+    census_serve_file(
+        mut srv,
+        "${base}/${level}/tiles/${tile}/features.json",
+        "application/json; charset=utf-8",
+        want,
+        accept,
+        CACHE_API_DATA,
+        404,
+        "census tile data unavailable",
+    )
 }
 
 fn census_tile_pick_response(level: str, tile: str, pick: PickIndex, features: Vec<CensusFeature>, x: f64, y: f64) -> Response {
@@ -1397,14 +1610,15 @@ fn census_tile_pick_response(level: str, tile: str, pick: PickIndex, features: V
     Response.json_text(200, w.finish())
 }
 
-fn handle_census_tile_pick(mut srv: Server, level: str, tile: str, query: str) -> Response needs { std.sys.Fs } {
+fn handle_census_tile_pick(mut srv: Server, level: str, tile: str, query: str) -> Response needs { std.sys.Fs, std.sys.Clock, std.sys.Env, http.Client } {
     if !census_level_known(level) {
         return json_error(404, "unknown census level")
     }
     if !census_tile_id_ok(tile) {
         return json_error(404, "unknown census tile")
     }
-    if !census_level_tiled(srv.census_base.clone(), level) {
+    let base = srv.census_base.clone()
+    if !census_level_tiled(mut srv, base, level) {
         return json_error(404, "unknown census tile")
     }
     let x_opt = query_param(query, "x")
@@ -1445,14 +1659,15 @@ fn census_tile_feature_response(level: str, tile: str, idx: u64, pick: PickIndex
     Response.json_text(200, w.finish())
 }
 
-fn handle_census_tile_feature(mut srv: Server, level: str, tile: str, index_str: str) -> Response needs { std.sys.Fs } {
+fn handle_census_tile_feature(mut srv: Server, level: str, tile: str, index_str: str) -> Response needs { std.sys.Fs, std.sys.Clock, std.sys.Env, http.Client } {
     if !census_level_known(level) {
         return json_error(404, "unknown census level")
     }
     if !census_tile_id_ok(tile) {
         return json_error(404, "unknown census tile")
     }
-    if !census_level_tiled(srv.census_base.clone(), level) {
+    let base = srv.census_base.clone()
+    if !census_level_tiled(mut srv, base, level) {
         return json_error(404, "unknown census tile")
     }
     if !all_digits(index_str) {
@@ -1489,6 +1704,43 @@ pub fn pick_election(query: str) -> Option<str> {
         }
     } else {
         .Some("2025")
+    }
+}
+
+fn load_pick_index_store(mut store: Store, eid: str) -> PickIndex needs { std.sys.Fs, std.sys.Clock, std.sys.Env, http.Client } {
+    let key = "data/derived/elections/${eid}/ridings_pick.bin"
+    match store_get_raw(mut store, key, 8000) {
+        .Found { data, .. } => PickIndex.parse(data) ?? PickIndex.empty(),
+        _ => PickIndex.empty(),
+    }
+}
+
+fn ensure_pick_data(mut srv: Server) needs { std.sys.Fs, std.sys.Clock, std.sys.Env, http.Client } {
+    if store_is_db(srv.store) {
+        if !PickIndex.is_loaded(srv.pick_2025) {
+            srv.pick_2025 = load_pick_index_store(mut srv.store, "2025")
+        }
+        if !PickIndex.is_loaded(srv.pick_2021) {
+            srv.pick_2021 = load_pick_index_store(mut srv.store, "2021")
+        }
+        let ptr = db_weather_ptr(mut srv.store)
+        if ptr.exists && ptr.ready && ptr.generation != srv.weather_gen {
+            let cache = db_load_weather_cache(mut srv.store)
+            if cache.loaded {
+                srv.weather = cache
+                srv.weather_gen = ptr.generation
+            }
+        }
+    } else {
+        if !PickIndex.is_loaded(srv.pick_2025) {
+            srv.pick_2025 = load_pick_index("2025")
+        }
+        if !PickIndex.is_loaded(srv.pick_2021) {
+            srv.pick_2021 = load_pick_index("2021")
+        }
+        if !srv.weather.loaded {
+            srv.weather = load_cache_from_disk()
+        }
     }
 }
 
@@ -1545,103 +1797,200 @@ fn api_timing_header(elapsed_ns: u64) -> str {
     "gen;dur=${ms}.${f1}${f2}${f3}"
 }
 
-fn handle_api_inner(mut srv: Server, path: str, query: str, accept: str) -> Response needs { std.sys.Fs, std.sys.Clock } {
-    // Data may be pulled in the background after the server starts (container
-    // startup bootstrap): lazily load pick indexes + weather cache once their
-    // files appear, so picking works without restarting the server.
+fn handle_api_inner(mut srv: Server, path: str, query: str, accept: str) -> Response needs { std.sys.Fs, std.sys.Clock, std.sys.Env, http.Client } {
+    // Lazy pick/weather cache loading (local files appear after startup; DB
+    // mode fetches the pick index + live weather snapshot from the object DB).
     if path == "/api/pick" {
-        if !PickIndex.is_loaded(srv.pick_2025) {
-            srv.pick_2025 = load_pick_index("2025")
-        }
-        if !PickIndex.is_loaded(srv.pick_2021) {
-            srv.pick_2021 = load_pick_index("2021")
-        }
-        if !srv.weather.loaded {
-            srv.weather = load_cache_from_disk()
-        }
+        ensure_pick_data(mut srv)
     }
     let want = choose_encoding(accept)
     let gz = accepts_gzip(accept)
+    let db_mode = store_is_db(srv.store)
     match match_api(path) {
-        .Status => gzip_dynamic(handle_status(srv), gz),
+        .Status => gzip_dynamic(handle_status(mut srv), gz),
         .ElectionMeta { eid } => {
             let rel = "elections/${eid}/meta.json"
-            json_file_response(rel, 500, "election metadata unavailable", want)
+            srv_json_derived(mut srv, rel, 500, "election metadata unavailable", want, accept)
         },
         .Riding { eid, ed } => {
             let rel = "elections/${eid}/ridings/${ed}.json"
-            json_file_response(rel, 404, "riding not found", want)
+            srv_json_derived(mut srv, rel, 404, "riding not found", want, accept)
         },
         .RidingsFill { eid } => {
             let rel = "elections/${eid}/ridings_fill.bin"
-            binary_file_response(rel, want)
+            srv_binary_derived(mut srv, rel, 500, "derived geometry file missing", want, accept)
         },
         .RidingsBorders { eid } => {
             let rel = "elections/${eid}/ridings_borders.bin"
-            binary_file_response(rel, want)
+            srv_binary_derived(mut srv, rel, 500, "derived geometry file missing", want, accept)
         },
         .Poll { eid, ed } => {
             let rel = "elections/${eid}/polls/${ed}.json"
-            json_file_response(rel, 404, "poll data not found", want)
+            srv_json_derived(mut srv, rel, 404, "poll data not found", want, accept)
         },
         .PollFill { eid, ed } => {
             let rel = "elections/${eid}/polls/${ed}_fill.bin"
-            binary_file_response(rel, want)
+            srv_binary_derived(mut srv, rel, 500, "derived geometry file missing", want, accept)
         },
         .PollBorders { eid, ed } => {
             let rel = "elections/${eid}/polls/${ed}_borders.bin"
-            binary_file_response(rel, want)
+            srv_binary_derived(mut srv, rel, 500, "derived geometry file missing", want, accept)
         },
         .UnknownElection => json_error(404, "unknown election"),
-        .LandFill => binary_file_response("land_fill.bin", want),
-        .LandFillSolid => binary_file_response("land_fill_solid.bin", want),
-        .Coastline => binary_file_response("coastline.bin", want),
-        .LakeShores => binary_file_response("lake_shores.bin", want),
-        .ProvinceBorders => binary_file_response("province_borders.bin", want),
-        .Rivers => binary_file_response("rivers.bin", want),
-        .Roads => binary_file_response("roads.bin", want),
-        .RoadLabels => json_file_response("road_labels.json", 404, "road labels unavailable", want),
-        .CityWaterManifest => handle_city_water_manifest(want),
-        .CityWaterCity { city } => handle_city_water_city(city, want),
-        .CityWaterBuffer { city, buffer } => handle_city_water_buffer(city, buffer, want),
-        .WeatherAlerts => handle_weather_alerts(query, accept, current_epoch()),
-        .WeatherAlert { id } => handle_weather_alert_ready(id, accept),
-        .WeatherFill => handle_weather_geometry(true, accept),
-        .WeatherBorders => handle_weather_geometry(false, accept),
-        .Temperature => handle_temperature(query, accept, current_epoch()),
-        .TemperatureStations => handle_temperature_stations_ready(accept),
-        .TemperatureFill => handle_temperature_geometry(false, accept),
-        .TemperatureFillLow => handle_temperature_geometry(true, accept),
-        .TransitCities => gzip_dynamic(tr_handle_cities(srv.transit), gz),
-        .TransitSummary { city } => tr_handle_city(mut srv.transit, city, "summary", "", query_is(query, "refresh", "1"), current_epoch(), accept),
-        .TransitVehicles { city } => tr_handle_city(mut srv.transit, city, "vehicles", "", query_is(query, "refresh", "1"), current_epoch(), accept),
-        .TransitAlerts { city } => tr_handle_city(mut srv.transit, city, "alerts", "", query_is(query, "refresh", "1"), current_epoch(), accept),
-        .TransitAlert { city, id } => tr_handle_city(mut srv.transit, city, "alert", id, query_is(query, "refresh", "1"), current_epoch(), accept),
-        .TransitStops { city } => tr_handle_city(mut srv.transit, city, "stops", "", query_is(query, "refresh", "1"), current_epoch(), accept),
-        .TransitRoutes { city } => tr_handle_city(mut srv.transit, city, "routes", "", query_is(query, "refresh", "1"), current_epoch(), accept),
-        .TransitRoute { city, route_id } => tr_handle_city(mut srv.transit, city, "route", route_id, query_is(query, "refresh", "1"), current_epoch(), accept),
-        .TransitArrivals { city, stop_id } => tr_handle_city(mut srv.transit, city, "arrivals", stop_id, query_is(query, "refresh", "1"), current_epoch(), accept),
-        .CensusMeta => handle_census_meta(srv.census_base.clone(), want),
-        .CensusBorders { level } => handle_census_borders(srv.census_base.clone(), level, want),
-        .CensusFeatures { level } => handle_census_features(srv.census_base.clone(), level, want),
+        .LandFill => srv_binary_derived(mut srv, "land_fill.bin", 500, "derived geometry file missing", want, accept),
+        .LandFillSolid => srv_binary_derived(mut srv, "land_fill_solid.bin", 500, "derived geometry file missing", want, accept),
+        .Coastline => srv_binary_derived(mut srv, "coastline.bin", 500, "derived geometry file missing", want, accept),
+        .LakeShores => srv_binary_derived(mut srv, "lake_shores.bin", 500, "derived geometry file missing", want, accept),
+        .ProvinceBorders => srv_binary_derived(mut srv, "province_borders.bin", 500, "derived geometry file missing", want, accept),
+        .Rivers => srv_binary_derived(mut srv, "rivers.bin", 500, "derived geometry file missing", want, accept),
+        .Roads => srv_binary_derived(mut srv, "roads.bin", 500, "derived geometry file missing", want, accept),
+        .RoadLabels => srv_json_derived(mut srv, "road_labels.json", 404, "road labels unavailable", want, accept),
+        .CityWaterManifest => {
+            if db_mode {
+                srv_json_derived(mut srv, "city_water/index.json", 404, "city water manifest unavailable", want, accept)
+            } else {
+                handle_city_water_manifest(want)
+            }
+        },
+        .CityWaterCity { city } => {
+            if db_mode {
+                srv_json_derived(mut srv, "city_water/${city}.json", 404, "city water not found", want, accept)
+            } else {
+                handle_city_water_city(city, want)
+            }
+        },
+        .CityWaterBuffer { city, buffer } => {
+            if db_mode {
+                srv_binary_derived(mut srv, "city_water/${city}.${buffer}.bin", 404, "city water buffer not found", want, accept)
+            } else {
+                handle_city_water_buffer(city, buffer, want)
+            }
+        },
+        .WeatherAlerts => {
+            if db_mode {
+                db_handle_weather_alerts(mut srv, query, accept, current_epoch())
+            } else {
+                handle_weather_alerts(query, accept, current_epoch())
+            }
+        },
+        .WeatherAlert { id } => {
+            if db_mode {
+                db_handle_weather_alert(mut srv, id, accept)
+            } else {
+                handle_weather_alert_ready(id, accept)
+            }
+        },
+        .WeatherFill => {
+            if db_mode { db_handle_weather_geometry(mut srv, true, accept) } else { handle_weather_geometry(true, accept) }
+        },
+        .WeatherBorders => {
+            if db_mode { db_handle_weather_geometry(mut srv, false, accept) } else { handle_weather_geometry(false, accept) }
+        },
+        .Temperature => {
+            if db_mode {
+                db_handle_temperature(mut srv, query, accept, current_epoch())
+            } else {
+                handle_temperature(query, accept, current_epoch())
+            }
+        },
+        .TemperatureStations => {
+            if db_mode { db_handle_temperature_stations(mut srv, accept) } else { handle_temperature_stations_ready(accept) }
+        },
+        .TemperatureFill => {
+            if db_mode { db_handle_temperature_geometry(mut srv, false, accept) } else { handle_temperature_geometry(false, accept) }
+        },
+        .TemperatureFillLow => {
+            if db_mode { db_handle_temperature_geometry(mut srv, true, accept) } else { handle_temperature_geometry(true, accept) }
+        },
+        .TransitCities => gzip_dynamic(
+            if db_mode { db_handle_transit_cities(mut srv) } else { tr_handle_cities(srv.transit) },
+            gz,
+        ),
+        .TransitSummary { city } => {
+            if db_mode {
+                db_handle_transit_city(mut srv, city, "summary", "", query_is(query, "refresh", "1"), current_epoch(), accept)
+            } else {
+                tr_handle_city(mut srv.transit, city, "summary", "", query_is(query, "refresh", "1"), current_epoch(), accept)
+            }
+        },
+        .TransitVehicles { city } => {
+            if db_mode {
+                db_handle_transit_city(mut srv, city, "vehicles", "", query_is(query, "refresh", "1"), current_epoch(), accept)
+            } else {
+                tr_handle_city(mut srv.transit, city, "vehicles", "", query_is(query, "refresh", "1"), current_epoch(), accept)
+            }
+        },
+        .TransitAlerts { city } => {
+            if db_mode {
+                db_handle_transit_city(mut srv, city, "alerts", "", query_is(query, "refresh", "1"), current_epoch(), accept)
+            } else {
+                tr_handle_city(mut srv.transit, city, "alerts", "", query_is(query, "refresh", "1"), current_epoch(), accept)
+            }
+        },
+        .TransitAlert { city, id } => {
+            if db_mode {
+                db_handle_transit_city(mut srv, city, "alert", id, query_is(query, "refresh", "1"), current_epoch(), accept)
+            } else {
+                tr_handle_city(mut srv.transit, city, "alert", id, query_is(query, "refresh", "1"), current_epoch(), accept)
+            }
+        },
+        .TransitStops { city } => {
+            if db_mode {
+                db_handle_transit_city(mut srv, city, "stops", "", query_is(query, "refresh", "1"), current_epoch(), accept)
+            } else {
+                tr_handle_city(mut srv.transit, city, "stops", "", query_is(query, "refresh", "1"), current_epoch(), accept)
+            }
+        },
+        .TransitRoutes { city } => {
+            if db_mode {
+                db_handle_transit_city(mut srv, city, "routes", "", query_is(query, "refresh", "1"), current_epoch(), accept)
+            } else {
+                tr_handle_city(mut srv.transit, city, "routes", "", query_is(query, "refresh", "1"), current_epoch(), accept)
+            }
+        },
+        .TransitRoute { city, route_id } => {
+            if db_mode {
+                db_handle_transit_city(mut srv, city, "route", route_id, query_is(query, "refresh", "1"), current_epoch(), accept)
+            } else {
+                tr_handle_city(mut srv.transit, city, "route", route_id, query_is(query, "refresh", "1"), current_epoch(), accept)
+            }
+        },
+        .TransitArrivals { city, stop_id } => {
+            if db_mode {
+                db_handle_transit_city(mut srv, city, "arrivals", stop_id, query_is(query, "refresh", "1"), current_epoch(), accept)
+            } else {
+                tr_handle_city(mut srv.transit, city, "arrivals", stop_id, query_is(query, "refresh", "1"), current_epoch(), accept)
+            }
+        },
+        .CensusMeta => handle_census_meta(mut srv, srv.census_base.clone(), want, accept),
+        .CensusBorders { level } => handle_census_borders(mut srv, srv.census_base.clone(), level, want, accept),
+        .CensusFeatures { level } => handle_census_features(mut srv, srv.census_base.clone(), level, want, accept),
         .CensusPick => gzip_dynamic(handle_census_pick(mut srv, query), gz),
         .CensusFeature { level, index } => gzip_dynamic(handle_census_feature(mut srv, level, index), gz),
-        .CensusTiles { level } => handle_census_tiles(srv.census_base.clone(), level, want),
-        .CensusTileBorders { level, tile } => handle_census_tile_borders(srv.census_base.clone(), level, tile, want),
-        .CensusTileFeatures { level, tile } => handle_census_tile_features(srv.census_base.clone(), level, tile, want),
+        .CensusTiles { level } => handle_census_tiles(mut srv, srv.census_base.clone(), level, want, accept),
+        .CensusTileBorders { level, tile } => handle_census_tile_borders(mut srv, srv.census_base.clone(), level, tile, want, accept),
+        .CensusTileFeatures { level, tile } => handle_census_tile_features(mut srv, srv.census_base.clone(), level, tile, want, accept),
         .CensusTilePick { level, tile } => gzip_dynamic(handle_census_tile_pick(mut srv, level, tile, query), gz),
         .CensusTileFeature { level, tile, index } => gzip_dynamic(handle_census_tile_feature(mut srv, level, tile, index), gz),
+        .TilesCatalog => handle_tiles_catalog(mut srv, want, accept),
+        .Tile { layer, level, tile } => handle_tile(mut srv, layer, level, tile, want, accept),
         .Pick => gzip_dynamic(handle_pick(srv, query), gz),
         .Unknown => json_error(404, "not found"),
     }
 }
 
-fn handle_api(mut srv: Server, path: str, query: str, accept: str) -> Response needs { std.sys.Fs, std.sys.Clock } {
+fn handle_api(mut srv: Server, path: str, query: str, accept: str) -> Response needs { std.sys.Fs, std.sys.Clock, std.sys.Env, http.Client } {
     let t0 = std.sys.Clock.now()
     let resp = handle_api_inner(mut srv, path, query, accept)
     let t1 = std.sys.Clock.now()
     let elapsed = if t1 >= t0 { t1 - t0 } else { 0 }
-    resp.with_server_timing(api_timing_header(elapsed))
+    let gen = api_timing_header(elapsed)
+    if resp.server_timing.is_empty() {
+        resp.with_server_timing(gen)
+    } else {
+        let combined = "${resp.server_timing}, ${gen}"
+        resp.with_server_timing(combined)
+    }
 }
 
 // ------------------------------------------------------------ static files
@@ -1712,7 +2061,7 @@ fn serve_static(srv: Server, rel: str, want: u8) -> Response needs { std.sys.Fs 
 // ------------------------------------------------------------ entry point
 
 /// Handle one parsed HTTP request (GET/HEAD) and return the response.
-pub fn Server.handle(mut srv: Server, method: str, target: str, accept_encoding: str) -> Response needs { std.sys.Fs, std.sys.Clock } {
+pub fn Server.handle(mut srv: Server, method: str, target: str, accept_encoding: str) -> Response needs { std.sys.Fs, std.sys.Clock, std.sys.Env, http.Client } {
     let (path, query) = split_target(target)
     let is_api = path.starts_with("/api/")
     if method != "GET" && method != "HEAD" {

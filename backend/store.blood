@@ -1,0 +1,788 @@
+namespace backend
+
+// Object store backing the tiled reader (Addendum 31).
+//
+// Modes:
+//   - Legacy   : original local-disk layout (`data/derived`, `data/tiled`) used
+//                by local dev/tests when no GCS/SMC_DB_DIR env is configured.
+//   - LocalDir : `SMC_DB_DIR` directory mirroring the bucket prefix layout
+//                (`<root>/tiles/v1/...`, `<root>/data/derived/...`).
+//   - Gcs      : `SMC_GCS_ENABLED=1` (or `SMC_GCS_BASE_URL` set) fetches objects
+//                over HTTPS from `<base_url>/<prefix>/<object>` with an
+//                in-memory bounded LRU cache and metadata-server bearer token
+//                fallback for private buckets.
+//
+// Cache lookup is keyed by the logical object path under the DB prefix
+// (siblings `.br`/`.gz` are distinct cached keys). The HTTP server is
+// single-threaded, so cache mutation is serialized by the event loop; cached
+// entries are immutable once inserted (a refresh inserts/replaces the entry).
+
+pub enum StoreMode {
+    Legacy
+    LocalDir { root: str }
+    Gcs { bucket: str, prefix: str, base_url: str }
+}
+
+pub struct StoreCacheEntry {
+    pub key: str
+    pub enc: u8
+    pub data: Vec<u8>
+    pub last_used: u64
+    pub expires_at_ns: u64
+}
+
+pub struct Store {
+    pub mode: StoreMode
+    pub cache: Vec<StoreCacheEntry>
+    pub cache_bytes: u64
+    pub max_cache_bytes: u64
+    pub tick: u64
+    pub auth_token: str
+    pub auth_token_expires_ns: u64
+    pub token_attempt_ns: u64
+    pub token_failed: bool
+    pub last_error: str
+    pub last_fetch_ns: u64
+    pub last_fetch_cached: bool
+    pub exists_cache: Map<str, u64>
+    pub exists_known: Map<str, bool>
+    pub missing_until: Map<str, u64>
+    pub tile_ext: Map<str, str>
+    pub catalog_exts_loaded: bool
+}
+
+pub enum ObjResult {
+    Found { data: Vec<u8>, enc: u8, cached: bool }
+    NotFound
+    Error { message: str }
+}
+
+pub fn store_is_legacy(store: Store) -> bool {
+    store.mode is .Legacy
+}
+
+pub fn store_is_db(store: Store) -> bool {
+    !(store.mode is .Legacy)
+}
+
+fn store_env(name: str) -> Option<str> needs { std.sys.Env } {
+    std.sys.Env.var_non_empty(name)
+}
+
+fn store_env_parse_u64(text: str) -> Option<u64> {
+    let parsed: Option<u64> = try {
+        .Some(std.num.parse_u64(text.trim())?)
+    } catch {
+        std.Malformed { .. } => .None,
+        std.Overflow {} => .None
+    }
+    parsed
+}
+
+fn store_trim_trailing_slashes(s: str) -> str {
+    let out: str = s.clone()
+    while out.ends_with("/") && out.len() > 1 {
+        out = out[..out.len() - 1].clone()
+    }
+    out
+}
+
+fn store_trim_leading_slashes(s: str) -> str {
+    let out: str = s.clone()
+    while out.starts_with("/") {
+        out = out[1..].clone()
+    }
+    out
+}
+
+fn store_trim_slashes(s: str) -> str {
+    let a = store_trim_leading_slashes(s)
+    store_trim_trailing_slashes(a)
+}
+
+/// Build the store from environment. Never performs network I/O.
+pub fn store_from_env() -> Store needs { std.sys.Env } {
+    let max_bytes: u64 = 256 * 1024 * 1024
+    let max_env = store_env("SMC_CACHE_MAX_BYTES")
+    if max_env is .Some(raw) {
+        if store_env_parse_u64(raw) is .Some(v) {
+            max_bytes = v
+        }
+    }
+    let base = Store {
+        mode: .Legacy,
+        cache: [],
+        cache_bytes: 0,
+        max_cache_bytes: max_bytes,
+        tick: 0,
+        auth_token: "",
+        auth_token_expires_ns: 0,
+        token_attempt_ns: 0,
+        token_failed: false,
+        last_error: "",
+        last_fetch_ns: 0,
+        last_fetch_cached: false,
+        exists_cache: Map.new(),
+        exists_known: Map.new(),
+        missing_until: Map.new(),
+        tile_ext: Map.new(),
+        catalog_exts_loaded: false,
+    }
+    let gcs_base_opt = store_env("SMC_GCS_BASE_URL")
+    let enabled_opt = store_env("SMC_GCS_ENABLED")
+    let gcs_enabled = if gcs_base_opt is .Some(_) {
+        true
+    } else if enabled_opt is .Some(v) {
+        let lower = v.trim()
+        !(lower == "0" || lower == "false" || lower == "off" || lower == "no")
+    } else if store_env("SMC_GCS_BUCKET") is .Some(_) || store_env("K_SERVICE") is .Some(_) {
+        // On Cloud Run (K_SERVICE set) or when a bucket is configured
+        // explicitly, default to GCS mode unless SMC_GCS_ENABLED=0.
+        true
+    } else {
+        false
+    }
+    if gcs_enabled {
+        let bucket_opt = store_env("SMC_GCS_BUCKET")
+        let bucket = if bucket_opt is .Some(v) { v.trim().clone() } else { "situation-monitor-canada-bucket".clone() }
+        let prefix_opt = store_env("SMC_GCS_PREFIX")
+        let prefix_raw = if prefix_opt is .Some(v) { v.trim().clone() } else { "smc-db".clone() }
+        let prefix = store_trim_slashes(prefix_raw)
+        let base_url = if gcs_base_opt is .Some(v) {
+            store_trim_trailing_slashes(v.trim().clone())
+        } else {
+            "https://storage.googleapis.com/${bucket}"
+        }
+        base.mode = .Gcs { bucket, prefix, base_url }
+        return base
+    }
+    let dir_opt = store_env("SMC_DB_DIR")
+    if dir_opt is .Some(v) {
+        let root = store_trim_trailing_slashes(v.trim().clone())
+        if !root.is_empty() {
+            base.mode = .LocalDir { root }
+            return base
+        }
+    }
+    base
+}
+
+// ------------------------------------------------------------ cache
+
+fn store_cache_expiry(key: str, now_ns: u64) -> u64 {
+    // Mutable live/catalog/status markers expire quickly so writer updates and
+    // live snapshots become visible without a restart; immutable artifacts stay
+    // cached until LRU eviction.
+    if key.contains("/live/") || key.starts_with("live/") {
+        return now_ns + 3_000_000_000
+    }
+    if key.ends_with("/current.json") || key == "tiles/v1/catalog.json" || key == "writer/status.json" {
+        return now_ns + 10_000_000_000
+    }
+    if key.starts_with("tiles/v1/weather/") || key.starts_with("tiles/v1/temperature/") {
+        return now_ns + 5_000_000_000
+    }
+    0
+}
+
+fn store_cache_remove(mut s: Store, idx: u64) {
+    if idx >= s.cache.len() {
+        return
+    }
+    let n: u64 = 0
+    let ok = try {
+        let entry = s.cache.remove(idx)?
+        n = entry.data.len()
+        true
+    } catch {
+        std.NotFound { .. } => false
+    }
+    if ok {
+        if s.cache_bytes >= n {
+            s.cache_bytes -= n
+        } else {
+            s.cache_bytes = 0
+        }
+    }
+}
+
+fn store_cache_get(mut s: Store, key: str, now_ns: u64) -> Option<(Vec<u8>, u8)> {
+    let found = false
+    let idx: u64 = 0
+    for i in 0..s.cache.len() {
+        if s.cache[i].key == key {
+            found = true
+            idx = i
+            break
+        }
+    }
+    if !found {
+        return .None
+    }
+    let expired = s.cache[idx].expires_at_ns > 0 && now_ns > s.cache[idx].expires_at_ns
+    if expired {
+        store_cache_remove(mut s, idx)
+        return .None
+    }
+    s.tick += 1
+    let tick = s.tick
+    s.cache[idx].last_used = tick
+    let enc = s.cache[idx].enc
+    let data = s.cache[idx].data.clone()
+    .Some((data, enc))
+}
+
+fn store_cache_put(mut s: Store, key: str, enc: u8, move data: Vec<u8>, now_ns: u64) {
+    // Drop an existing entry with the same key first.
+    for i in 0..s.cache.len() {
+        if s.cache[i].key == key {
+            store_cache_remove(mut s, i)
+            break
+        }
+    }
+    let cap = s.max_cache_bytes
+    if cap == 0 {
+        return
+    }
+    let n = data.len()
+    if n > cap {
+        return
+    }
+    while s.cache_bytes + n > cap && s.cache.len() > 0 {
+        // Evict least-recently-used entry.
+        let lru_idx: u64 = 0
+        let lru_used: u64 = s.cache[0].last_used
+        for i in 1..s.cache.len() {
+            if s.cache[i].last_used < lru_used {
+                lru_idx = i
+                lru_used = s.cache[i].last_used
+            }
+        }
+        store_cache_remove(mut s, lru_idx)
+    }
+    s.tick += 1
+    let tick = s.tick
+    s.cache.push(StoreCacheEntry {
+        key: key.clone(),
+        enc,
+        data,
+        last_used: tick,
+        expires_at_ns: store_cache_expiry(key, now_ns),
+    })
+    s.cache_bytes += n
+}
+
+fn store_enc_for_path(rel: str) -> u8 {
+    if rel.ends_with(".br") {
+        2
+    } else if rel.ends_with(".gz") {
+        1
+    } else {
+        0
+    }
+}
+
+// ------------------------------------------------------------ URL / auth
+
+fn store_hex_digit(v: u8) -> u8 {
+    if v < 10 { '0' + v } else { 'a' + (v - 10) }
+}
+
+fn store_hex_upper(v: u8) -> u8 {
+    if v < 10 { '0' + v } else { 'A' + (v - 10) }
+}
+
+fn store_url_encode_path(path: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(path.len() + 16)
+    for i in 0..path.len() {
+        let c = path.byte(i)
+        let unreserved = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+            (c >= '0' && c <= '9') || c == '-' || c == '_' || c == '.' || c == '~' || c == '/'
+        if unreserved {
+            out.push_byte(c)
+        } else {
+            out.push_byte('%')
+            out.push_byte(store_hex_upper(c >> 4))
+            out.push_byte(store_hex_upper(c & 15))
+        }
+    }
+    out.to_str() ?? ""
+}
+
+fn store_encode_object_path(rel: str) -> str {
+    // Encode each segment, preserving '/'.
+    store_url_encode_path(store_trim_leading_slashes(rel))
+}
+
+fn store_url_for(mode: StoreMode, rel: str) -> str {
+    match mode {
+        .Gcs { bucket, prefix, base_url } => {
+            let _ = bucket
+            let path = if prefix.is_empty() {
+                store_encode_object_path(rel)
+            } else {
+                "${prefix}/${store_encode_object_path(rel)}"
+            }
+            "${base_url}/${path}"
+        },
+        _ => "",
+    }
+}
+
+fn store_is_redirect(status: u16) -> bool {
+    status == 301 || status == 302 || status == 303 || status == 307 || status == 308
+}
+
+fn store_resolve_location(base: str, loc: str) -> Option<str> {
+    let l = loc.trim()
+    if l.is_empty() {
+        return .None
+    }
+    if l.starts_with("http://") || l.starts_with("https://") {
+        return .Some(l.clone())
+    }
+    // Find scheme://authority in base.
+    let scheme_end = base.find("://") ?? 0
+    if scheme_end == 0 {
+        return .None
+    }
+    let after = scheme_end + 3
+    let slash_rel = base[after..].find("/") ?? (base.len() - after)
+    let origin = base[..after + slash_rel].clone()
+    if l.starts_with("/") {
+        .Some("${origin}${l}")
+    } else {
+        // Resolve relative to base directory.
+        let base_dir = if slash_rel == 0 { "${origin}/" } else { "${base[..after + slash_rel]}${"/"}" }
+        .Some("${base_dir}${l}")
+    }
+}
+
+fn store_now_ns() -> u64 needs { std.sys.Clock } {
+    std.sys.Clock.now()
+}
+
+/// Fetch metadata-server access token (or env override) lazily. Never logs it.
+fn store_metadata_token(mut s: Store) -> Option<str> needs { std.sys.Env, std.sys.Clock, http.Client } {
+    let env_tok = store_env("SMC_GCS_TOKEN")
+    if env_tok is .Some(t) {
+        let trimmed = t.trim().clone()
+        if !trimmed.is_empty() {
+            s.auth_token = trimmed.clone()
+            s.auth_token_expires_ns = 0
+            s.token_failed = false
+            return .Some(trimmed)
+        }
+    }
+    let now = store_now_ns()
+    if s.token_failed && now < s.token_attempt_ns + 30_000_000_000 {
+        return .None
+    }
+    if !s.auth_token.is_empty() && (s.auth_token_expires_ns == 0 || now + 30_000_000_000 < s.auth_token_expires_ns) {
+        return .Some(s.auth_token.clone())
+    }
+    s.token_attempt_ns = now
+    let url = "http://metadata.google.internal/computeMetadata/v1/instance/service-accounts/default/token"
+    let parsed: Option<str> = try {
+        let timeout = http.ClientTimeout { connect_ms: 1500, headers_ms: 1500, total_ms: 2000, idle_ms: 1000 }
+        let req = http.ClientRequest.get(url)
+            .with_header("Metadata-Flavor", "Google")?
+            .with_timeout(timeout)
+            .with_max_response_bytes(65536)
+        let resp = http.Client.execute(req)?
+        if resp.status != 200 {
+            .None
+        } else {
+            let txt = std.bytes.to_str(resp.body)?
+            let cur = std.json.Cursor.new(std.bytes.of_str(txt))
+            let tok_opt = cur.opt_str("access_token")?
+            let exp_opt = cur.opt_u64("expires_in")? ?? 3600
+            let tok = if tok_opt is .Some(t) { t } else { "".clone() }
+            if tok.is_empty() {
+                .None
+            } else {
+                s.auth_token = tok.clone()
+                s.auth_token_expires_ns = now + exp_opt * 1_000_000_000
+                .Some(tok)
+            }
+        }
+    } catch {
+        err => {
+            let _ = err
+            .None
+        }
+    }
+    match parsed {
+        .Some(token) => {
+            s.token_failed = false
+            s.last_error = ""
+            .Some(token)
+        },
+        .None => {
+            s.token_failed = true
+            .None
+        },
+    }
+}
+
+fn store_gcs_request(
+    mut s: Store,
+    method_head: bool,
+    url_in: str,
+    timeout_ms: u64,
+) -> ObjResult needs { std.sys.Env, std.sys.Clock, http.Client } {
+    let url = url_in.clone()
+    let mut_attempt: u64 = 0
+    let redirected: u64 = 0
+    while true {
+        let tok_opt: Option<str> = if !s.auth_token.is_empty() {
+            .Some(s.auth_token.clone())
+        } else if mut_attempt == 1 {
+            store_metadata_token(mut s)
+        } else {
+            .None
+        }
+        let timeout_total = if timeout_ms == 0 { 15000 } else { timeout_ms }
+        let result: ObjResult = try {
+            let timeout = http.ClientTimeout {
+                connect_ms: timeout_total,
+                headers_ms: timeout_total,
+                total_ms: timeout_total,
+                idle_ms: timeout_total,
+            }
+            let mut_req = if method_head {
+                http.ClientRequest.head(url.clone())
+            } else {
+                http.ClientRequest.get(url.clone())
+            }
+            let req0 = mut_req
+                .with_timeout(timeout)
+                .with_max_response_bytes(64 * 1024 * 1024)
+            let req1 = req0.with_header("User-Agent", "situation-monitor-canada/0.1")?
+            let req2 = if method_head {
+                req1
+            } else {
+                req1.with_header("Accept-Encoding", "identity")?
+            }
+            let req3 = if tok_opt is .Some(t) {
+                req2.with_header("Authorization", "Bearer ${t}")?
+            } else {
+                req2
+            }
+            let resp = http.Client.execute(req3)?
+            let status = resp.status
+            if store_is_redirect(status) && !method_head {
+                let loc_opt = resp.header("Location")
+                if redirected >= 4 {
+                    ObjResult.Error { message: "gcs too many redirects" }
+                } else if loc_opt is .Some(loc) {
+                    if store_resolve_location(url.clone(), loc) is .Some(next_url) {
+                        url = next_url
+                        redirected += 1
+                        continue
+                    } else {
+                        ObjResult.Error { message: "gcs bad redirect" }
+                    }
+                } else {
+                    ObjResult.Error { message: "gcs redirect without location" }
+                }
+            } else if status == 200 {
+                if method_head {
+                    ObjResult.Found { data: [], enc: 0, cached: true }
+                } else {
+                    ObjResult.Found { data: resp.body, enc: 0, cached: false }
+                }
+            } else if status == 404 {
+                ObjResult.NotFound
+            } else if (status == 401 || status == 403) && mut_attempt == 0 {
+                // Retry once with a metadata-server token.
+                mut_attempt = 1
+                continue
+            } else if status == 401 || status == 403 {
+                ObjResult.Error { message: "gcs access denied (${status})" }
+            } else {
+                ObjResult.Error { message: "gcs http ${status}" }
+            }
+        } catch {
+            err => {
+                let _ = err
+                ObjResult.Error { message: "gcs request failed" }
+            }
+        }
+        return result
+    }
+    ObjResult.Error { message: "gcs request failed" }
+}
+
+// ------------------------------------------------------------ fetch API
+
+fn store_local_read(path: str) -> Option<Vec<u8>> needs { std.sys.Fs } {
+    let out: Option<Vec<u8>> = try {
+        .Some(std.sys.Fs.read(path)?)
+    } catch {
+        std.sys.IoError { .. } => .None
+    }
+    out
+}
+
+fn store_local_exists(path: str) -> bool needs { std.sys.Fs } {
+    let ok: bool = try {
+        std.sys.Fs.exists(path)?
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+    ok
+}
+
+fn store_mark_missing(mut s: Store, rel: str, now: u64) {
+    let ttl: u64 = if rel.contains("/live/") || rel.starts_with("live/") { 2_000_000_000 } else { 5_000_000_000 }
+    s.missing_until.insert(rel.clone(), now + ttl)
+}
+
+/// Fetch one exact object path (no sibling probing). Caches successful reads.
+pub fn store_get_exact(mut s: Store, rel: str, timeout_ms: u64) -> ObjResult needs { std.sys.Fs, std.sys.Clock, std.sys.Env, http.Client } {
+    let now = store_now_ns()
+    s.last_fetch_ns = 0
+    s.last_fetch_cached = false
+    match s.missing_until.get_cloned(rel.clone()) {
+        .Some(exp) => {
+            if exp > now {
+                return .NotFound
+            }
+        },
+        .None => (),
+    }
+    match s.mode {
+        .Legacy => {
+            // Legacy callers read local disk directly; this helper treats `rel`
+            // as a filesystem path for convenience.
+            let path = rel
+            if store_local_read(path) is .Some(data) {
+                .Found { data, enc: 0, cached: false }
+            } else {
+                .NotFound
+            }
+        },
+        .LocalDir { root } => {
+            if s.max_cache_bytes > 0 {
+                let hit = store_cache_get(mut s, rel, now)
+                if hit is .Some(pair) {
+                    s.last_fetch_cached = true
+                    return .Found { data: pair.0, enc: pair.1, cached: true }
+                }
+            }
+            let t0 = store_now_ns()
+            let path = "${root}/${rel}"
+            if store_local_read(path) is .Some(data) {
+                let t1 = store_now_ns()
+                s.last_fetch_ns = if t1 >= t0 { t1 - t0 } else { 0 }
+                let enc = store_enc_for_path(rel)
+                s.exists_cache.insert(rel.clone(), 0)
+                s.exists_known.insert(rel.clone(), true)
+                if s.max_cache_bytes > 0 {
+                    store_cache_put(mut s, rel.clone(), enc, data.clone(), now)
+                }
+                .Found { data, enc, cached: false }
+            } else {
+                let t1 = store_now_ns()
+                s.last_fetch_ns = if t1 >= t0 { t1 - t0 } else { 0 }
+                store_mark_missing(mut s, rel, now)
+                .NotFound
+            }
+        },
+        .Gcs { .. } => {
+            if s.max_cache_bytes > 0 {
+                let hit = store_cache_get(mut s, rel, now)
+                if hit is .Some(pair) {
+                    s.last_fetch_cached = true
+                    return .Found { data: pair.0, enc: pair.1, cached: true }
+                }
+            }
+            let url = store_url_for(s.mode.clone(), rel)
+            let t0 = store_now_ns()
+            let got = store_gcs_request(mut s, false, url, timeout_ms)
+            let t1 = store_now_ns()
+            s.last_fetch_ns = if t1 >= t0 { t1 - t0 } else { 0 }
+            match got {
+                .Found { data, .. } => {
+                    let enc = store_enc_for_path(rel)
+                    s.last_error = ""
+                    s.exists_cache.insert(rel.clone(), 0)
+                    s.exists_known.insert(rel.clone(), true)
+                    s.missing_until.insert(rel.clone(), 0)
+                    if s.max_cache_bytes > 0 {
+                        store_cache_put(mut s, rel.clone(), enc, data.clone(), now)
+                    }
+                    .Found { data, enc, cached: false }
+                },
+                .NotFound => {
+                    s.last_error = ""
+                    store_mark_missing(mut s, rel, now)
+                    .NotFound
+                },
+                .Error { message } => {
+                    s.last_error = message.clone()
+                    .Error { message }
+                },
+            }
+        },
+    }
+}
+
+/// Fetch raw identity bytes (no precompressed sibling probing), cached.
+pub fn store_get_raw(mut s: Store, rel: str, timeout_ms: u64) -> ObjResult needs { std.sys.Fs, std.sys.Clock, std.sys.Env, http.Client } {
+    store_get_exact(mut s, rel, timeout_ms)
+}
+
+fn store_is_not_found(r: ObjResult) -> bool {
+    r is .NotFound
+}
+
+/// Fetch an object using precompressed sibling negotiation.
+/// `want`: 2 = brotli preferred, 1 = gzip preferred, 0 = identity.
+/// Falls back br -> gz (when gzip accepted) -> raw, and gz -> raw.
+pub fn store_get_sibling(
+    mut s: Store,
+    rel: str,
+    want: u8,
+    accept_gz: bool,
+    timeout_ms: u64,
+) -> ObjResult needs { std.sys.Fs, std.sys.Clock, std.sys.Env, http.Client } {
+    let total_ns: u64 = 0
+    if want == 2 {
+        let t0 = store_now_ns()
+        let got_br = store_get_exact(mut s, "${rel}.br", timeout_ms)
+        let t1 = store_now_ns()
+        if t1 >= t0 { total_ns += t1 - t0 }
+        match got_br {
+            .Found { data, .. } => {
+                s.last_fetch_ns = total_ns
+                return .Found { data, enc: 2, cached: false }
+            },
+            .Error { message } => {
+                s.last_fetch_ns = total_ns
+                return .Error { message }
+            },
+            .NotFound => (),
+        }
+        if accept_gz {
+            let t2 = store_now_ns()
+            let got_gz = store_get_exact(mut s, "${rel}.gz", timeout_ms)
+            let t3 = store_now_ns()
+            if t3 >= t2 { total_ns += t3 - t2 }
+            match got_gz {
+                .Found { data, .. } => {
+                    s.last_fetch_ns = total_ns
+                    return .Found { data, enc: 1, cached: false }
+                },
+                .Error { message } => {
+                    s.last_fetch_ns = total_ns
+                    return .Error { message }
+                },
+                .NotFound => (),
+            }
+        }
+    } else if want == 1 {
+        let t0 = store_now_ns()
+        let got_gz = store_get_exact(mut s, "${rel}.gz", timeout_ms)
+        let t1 = store_now_ns()
+        if t1 >= t0 { total_ns += t1 - t0 }
+        match got_gz {
+            .Found { data, .. } => {
+                s.last_fetch_ns = total_ns
+                return .Found { data, enc: 1, cached: false }
+            },
+            .Error { message } => {
+                s.last_fetch_ns = total_ns
+                return .Error { message }
+            },
+            .NotFound => (),
+        }
+    }
+    let t4 = store_now_ns()
+    let got_raw = store_get_exact(mut s, rel, timeout_ms)
+    let t5 = store_now_ns()
+    if t5 >= t4 { total_ns += t5 - t4 }
+    s.last_fetch_ns = total_ns
+    match got_raw {
+        .Found { data, .. } => .Found { data, enc: 0, cached: false },
+        .NotFound => .NotFound,
+        .Error { message } => .Error { message },
+    }
+}
+
+/// Whether `rel` exists (positive results cached forever, misses briefly).
+/// Uses a local filesystem check in local modes and a HEAD request in GCS mode.
+pub fn store_exists(mut s: Store, rel: str, timeout_ms: u64) -> bool needs { std.sys.Fs, std.sys.Clock, std.sys.Env, http.Client } {
+    let now = store_now_ns()
+    match s.exists_known.get_cloned(rel.clone()) {
+        .Some(v) => {
+            if v {
+                return true
+            }
+            if s.exists_cache.get_cloned(rel.clone()) is .Some(exp) {
+                if exp == 0 || now <= exp {
+                    return false
+                }
+            }
+        },
+        .None => (),
+    }
+    match s.mode {
+        .Legacy => {
+            let ok = store_local_exists(rel)
+            s.exists_known.insert(rel.clone(), ok)
+            if !ok {
+                s.exists_cache.insert(rel.clone(), now + 3_000_000_000)
+            }
+            ok
+        },
+        .LocalDir { root } => {
+            let ok = store_local_exists("${root}/${rel}")
+            s.exists_known.insert(rel.clone(), ok)
+            if !ok {
+                s.exists_cache.insert(rel.clone(), now + 3_000_000_000)
+            }
+            ok
+        },
+        .Gcs { .. } => {
+            let url = store_url_for(s.mode.clone(), rel)
+            match store_gcs_request(mut s, true, url, timeout_ms) {
+                .Found { .. } => {
+                    s.exists_known.insert(rel.clone(), true)
+                    true
+                },
+                .NotFound => {
+                    s.exists_known.insert(rel.clone(), false)
+                    s.exists_cache.insert(rel.clone(), now + 15_000_000_000)
+                    false
+                },
+                .Error { message } => {
+                    s.last_error = message
+                    false
+                },
+            }
+        },
+    }
+}
+
+pub fn store_clear_cache(mut s: Store) {
+    s.cache.clear()
+    s.cache_bytes = 0
+    s.exists_known.clear()
+    s.exists_cache.clear()
+    s.missing_until.clear()
+}
+
+priv fn store_cache_len(s: Store) -> u64 {
+    s.cache.len()
+}
+
+priv fn store_cache_bytes(s: Store) -> u64 {
+    s.cache_bytes
+}
+
+/// Convenience: localized relative path under the DB data/derived prefix.
+pub fn store_derived_rel(rel: str) -> str {
+    "data/derived/${rel}"
+}

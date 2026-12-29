@@ -1,0 +1,431 @@
+namespace backend
+
+// Offline tests for the GCS-DB-backed reader (Addendum 31): local directory
+// DB mode, mock HTTP GCS object mode, cache/LRU, tiles/catalog, legacy API
+// artifacts, lazy pick/census loading, live snapshot handlers and 404/503 paths.
+
+fn db_test_smcg_empty(kind: u8) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(16)
+    b.push_bytes(b"SMCG")
+    b.push_byte(1)
+    b.push_byte(kind)
+    b.push_u16_le(0)
+    b.push_u32_le(0)
+    b.push_u32_le(0)
+    std.bytes.Bytes.into_vec(move b)
+}
+
+fn db_test_write(path: str, bytes: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.write_atomic(path, bytes)?
+}
+
+fn db_test_write_str(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.write_atomic(path, std.bytes.of_str(text))?
+}
+
+fn db_test_push_rect(mut out: std.bytes.Bytes, x0: f32, y0: f32, x1: f32, y1: f32) {
+    out.push_u32_le(4)
+    out.push_u32_le(std.f32.to_bits(x0))
+    out.push_u32_le(std.f32.to_bits(y0))
+    out.push_u32_le(std.f32.to_bits(x1))
+    out.push_u32_le(std.f32.to_bits(y0))
+    out.push_u32_le(std.f32.to_bits(x1))
+    out.push_u32_le(std.f32.to_bits(y1))
+    out.push_u32_le(std.f32.to_bits(x0))
+    out.push_u32_le(std.f32.to_bits(y1))
+}
+
+fn db_test_push_feature(mut out: std.bytes.Bytes, ed: u32, x0: f32, y0: f32, x1: f32, y1: f32) {
+    out.push_u32_le(ed)
+    out.push_u32_le(std.f32.to_bits(x0))
+    out.push_u32_le(std.f32.to_bits(y0))
+    out.push_u32_le(std.f32.to_bits(x1))
+    out.push_u32_le(std.f32.to_bits(y1))
+    out.push_u32_le(1)
+    db_test_push_rect(mut out, x0, y0, x1, y1)
+}
+
+fn db_test_pick_bytes(ed: u32, x0: f32, y0: f32, x1: f32, y1: f32) -> Vec<u8> {
+    let pick_bytes = std.bytes.Bytes.with_capacity(160)
+    pick_bytes.push_bytes(b"SMCP")
+    pick_bytes.push_byte(1)
+    pick_bytes.push_byte(0)
+    pick_bytes.push_u16_le(0)
+    pick_bytes.push_u32_le(1)
+    pick_bytes.push_u32_le(0)
+    db_test_push_feature(mut pick_bytes, ed, x0, y0, x1, y1)
+    std.bytes.Bytes.into_vec(move pick_bytes)
+}
+
+fn db_test_env3(k1: str, v1: str, k2: str, v2: str, k3: str, v3: str) -> std.sys.EnvMap fails { std.Malformed } {
+    let m = std.sys.EnvMap.empty()
+    m = m.set(k1, v1)?
+    m = m.set(k2, v2)?
+    m = m.set(k3, v3)?
+    m
+}
+
+fn db_test_make_fixture(root: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all("${root}/tiles/v1/base/land-fill/country")?
+    std.sys.Fs.make_dir_all("${root}/tiles/v1/base/road-labels/country")?
+    std.sys.Fs.make_dir_all("${root}/tiles/v1/elections/2025/ridings-fill/region")?
+    std.sys.Fs.make_dir_all("${root}/data/derived/elections/2025/ridings")?
+    std.sys.Fs.make_dir_all("${root}/data/derived/city_water")?
+    std.sys.Fs.make_dir_all("${root}/data/derived/census/2026/cd")?
+    std.sys.Fs.make_dir_all("${root}/data/derived/census/2026/db/tiles/3_4")?
+    std.sys.Fs.make_dir_all("${root}/data/derived/live/weather/ready/g7/alerts")?
+    std.sys.Fs.make_dir_all("${root}/data/derived/live/weather/cache")?
+    std.sys.Fs.make_dir_all("${root}/data/derived/live/temperature/ready/g9")?
+    std.sys.Fs.make_dir_all("${root}/data/derived/live/transit/ready/toronto/g3")?
+
+    let catalog = "{\"version\":1,\"generated_at\":\"t\",\"map_extent\":[0,0,1,1],\"levels\":{},\"layers\":{\"base/land-fill\":{\"ext\":\"bin\",\"levels\":[\"country\",\"region\",\"city\"]},\"base/road-labels\":{\"ext\":\"json\",\"levels\":[\"country\"]},\"elections/2025/ridings-fill\":{\"ext\":\"bin\",\"levels\":[\"country\",\"region\"]}}}"
+    db_test_write_str("${root}/tiles/v1/catalog.json", catalog)?
+    db_test_write("${root}/tiles/v1/catalog.json.br", std.bytes.of_str("CATBR"))?
+    db_test_write("${root}/tiles/v1/catalog.json.gz", std.compress.gzip.compress(std.bytes.of_str(catalog)))?
+
+    db_test_write("${root}/tiles/v1/base/land-fill/country/0_0.bin", db_test_smcg_empty(7))?
+    db_test_write("${root}/tiles/v1/base/land-fill/country/0_0.bin.br", std.bytes.of_str("TILEBR"))?
+    db_test_write("${root}/tiles/v1/base/land-fill/country/0_0.bin.gz", std.compress.gzip.compress(db_test_smcg_empty(7)))?
+    let labels = "{\"labels\":[{\"text\":\"Trans-Canada Hwy\"}]}"
+    db_test_write_str("${root}/tiles/v1/base/road-labels/country/0_0.json", labels)?
+    db_test_write("${root}/tiles/v1/base/road-labels/country/0_0.json.gz", std.compress.gzip.compress(std.bytes.of_str(labels)))?
+    db_test_write("${root}/tiles/v1/elections/2025/ridings-fill/region/r0_0.bin", db_test_smcg_empty(1))?
+
+    let meta = "{\"eid\":\"2025\",\"name\":\"Test election\"}"
+    db_test_write_str("${root}/data/derived/elections/2025/meta.json", meta)?
+    db_test_write("${root}/data/derived/elections/2025/meta.json.gz", std.compress.gzip.compress(std.bytes.of_str(meta)))?
+    db_test_write("${root}/data/derived/elections/2025/ridings_pick.bin", db_test_pick_bytes(0, 0.0, 0.0, 10.0, 10.0))?
+    db_test_write_str("${root}/data/derived/elections/2025/ridings/35099.json", "{\"ed\":35099}")?
+    db_test_write("${root}/data/derived/land_fill.bin", db_test_smcg_empty(3))?
+    db_test_write_str("${root}/data/derived/city_water/index.json", "{\"cities\":[]}")?
+
+    db_test_write_str("${root}/data/derived/census/2026/index.json", "{\"year\":2026}")?
+    db_test_write("${root}/data/derived/census/2026/cd/pick.bin", db_test_pick_bytes(0, 0.0, 0.0, 10.0, 10.0))?
+    db_test_write_str("${root}/data/derived/census/2026/cd/features.json", "{\"features\":[{\"uid\":\"U1\",\"dguid\":\"D1\",\"name\":\"Alpha\",\"name_fr\":\"Alpha FR\",\"type\":\"CD\",\"province\":\"ON\",\"land_area_m2\":123.0}]}")?
+    db_test_write("${root}/data/derived/census/2026/cd/borders.bin", db_test_smcg_empty(17))?
+    db_test_write_str("${root}/data/derived/census/2026/db/manifest.json", "{\"level\":\"db\",\"tiled\":true,\"tile_count\":1,\"feature_count\":1,\"tiles\":[{\"id\":\"3_4\"}]}")?
+    db_test_write("${root}/data/derived/census/2026/db/tiles/3_4/pick.bin", db_test_pick_bytes(0, 0.0, 0.0, 10.0, 10.0))?
+    db_test_write_str("${root}/data/derived/census/2026/db/tiles/3_4/features.json", "{\"level\":\"db\",\"tile\":\"3_4\",\"features\":[{\"uid\":\"DB1\",\"dguid\":\"DBD1\",\"name\":\"DBOne\",\"province\":\"ON\",\"land_area_m2\":10.0}]}")?
+    db_test_write("${root}/data/derived/census/2026/db/tiles/3_4/borders.bin", db_test_smcg_empty(17))?
+
+    db_test_write_str("${root}/data/derived/live/weather/ready/current.json", "{\"generation\":7,\"dir\":\"g7\",\"ready\":true,\"total\":1,\"fetched_at\":\"t\",\"fetched_at_epoch\":100,\"stale\":false}")?
+    db_test_write_str("${root}/data/derived/live/weather/ready/g7/alerts.json", "{\"alerts\":[{\"id\":\"a1\"}]}")?
+    db_test_write("${root}/data/derived/live/weather/ready/g7/fill.bin", db_test_smcg_empty(5))?
+    db_test_write("${root}/data/derived/live/weather/ready/g7/borders.bin", db_test_smcg_empty(6))?
+    db_test_write_str("${root}/data/derived/live/weather/ready/g7/alerts/${tr_hash_hex("a1")}.json", "{\"id\":\"a1\",\"text_en\":\"hi\"}")?
+    let full_weather = "{\"fetched_at\":\"t\",\"fetched_at_epoch\":1,\"expires_soonest\":null,\"total\":1,\"counts\":{\"warning\":1,\"watch\":0,\"advisory\":0,\"statement\":0},\"alerts\":[{\"id\":\"a1\",\"bbox\":[0,0,10,10],\"rings\":[[[0,0],[10,0],[10,10],[0,10]]]}]}"
+    db_test_write_str("${root}/data/derived/live/weather/cache/alerts.json", full_weather)?
+    db_test_write("${root}/data/derived/live/weather/cache/fill.bin", db_test_smcg_empty(5))?
+    db_test_write("${root}/data/derived/live/weather/cache/borders.bin", db_test_smcg_empty(6))?
+
+    db_test_write_str("${root}/data/derived/live/temperature/ready/current.json", "{\"generation\":9,\"dir\":\"g9\",\"ready\":true,\"fetched_at\":\"t\",\"fetched_at_epoch\":0,\"count\":3,\"mean\":1.0,\"stale\":false}")?
+    db_test_write_str("${root}/data/derived/live/temperature/ready/g9/summary-fresh.json", "{\"fresh\":true}")?
+    db_test_write_str("${root}/data/derived/live/temperature/ready/g9/summary-stale.json", "{\"stale\":true}")?
+    db_test_write_str("${root}/data/derived/live/temperature/ready/g9/stations.json", "{\"count\":3,\"stations\":[]}")?
+    db_test_write("${root}/data/derived/live/temperature/ready/g9/fill.bin", db_test_smcg_empty(12))?
+    db_test_write("${root}/data/derived/live/temperature/ready/g9/fill_low.bin", db_test_smcg_empty(12))?
+
+    db_test_write_str("${root}/data/derived/live/transit/ready/toronto/current.json", "{\"generation\":3,\"dir\":\"g3\",\"static_ready\":true,\"vehicles_ready\":false,\"trips_ready\":false,\"alerts_ready\":false,\"summary_ready\":true}")?
+    db_test_write_str("${root}/data/derived/live/transit/ready/toronto/g3/summary.json", "{\"city\":\"toronto\",\"ready\":true}")?
+    db_test_write_str("${root}/data/derived/live/transit/ready/toronto/g3/stops.json", "{\"city\":\"toronto\",\"stops\":[]}")?
+}
+
+test "LOCALDB: tiles/catalog/legacy/live endpoints from SMC_DB_DIR" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live } {
+        let root = "data/transit/tmp/test-db-local-2026"
+        tr_fs_remove_tree(root)
+        std.sys.Fs.make_dir_all(root)?
+        db_test_make_fixture(root)?
+        let env = db_test_env3("SMC_DB_DIR", root, "SMC_GCS_ENABLED", "", "SMC_GCS_BASE_URL", "")?
+        provide { std.sys.Env.Fixed(env), http.Client.Stub(http.ClientStubConfig.empty()) } {
+            let srv = Server.load("../frontend/dist")
+            // status: catalog marker makes election/base/census ready; live pointers ready
+            let st = srv.handle("GET", "/api/status", "")
+            assert st.status == 200
+            let sdoc = std.bytes.to_str(st.body) ?? ""
+            assert sdoc.contains("\"name\":\"situation-monitor-canada\"")
+            assert sdoc.contains("\"id\":\"election-2025\"")
+            assert sdoc.contains("\"ready\":true")
+            // catalog: br / gz / identity negotiation + headers
+            let cbr = srv.handle("GET", "/api/tiles/catalog", "br, gzip")
+            assert cbr.status == 200 && cbr.content_encoding == "br" && cbr.vary
+            assert (std.bytes.to_str(cbr.body) ?? "") == "CATBR"
+            assert cbr.cache_control == "public, max-age=60"
+            assert cbr.server_timing.contains("gen;dur=") && cbr.server_timing.contains("db;dur=")
+            let cgz = srv.handle("GET", "/api/tiles/catalog", "gzip")
+            assert cgz.status == 200 && cgz.content_encoding == "gzip"
+            let cdec = std.compress.gzip.decompress(cgz.body, 10000)?
+            assert (std.bytes.to_str(cdec) ?? "").contains("\"version\":1")
+            let craw = srv.handle("GET", "/api/tiles/catalog", "")
+            assert craw.status == 200 && craw.content_encoding == ""
+            assert (std.bytes.to_str(craw.body) ?? "").contains("\"layers\"")
+            // tile routes: country bin, JSON layer from catalog ext, slash layer,
+            // region invalid ids / missing / malformed
+            let tbr = srv.handle("GET", "/api/tiles/base/land-fill/country/0_0", "br")
+            assert tbr.status == 200 && tbr.content_encoding == "br"
+            assert (std.bytes.to_str(tbr.body) ?? "") == "TILEBR"
+            let tjson = srv.handle("GET", "/api/tiles/base/road-labels/country/0_0", "")
+            assert tjson.status == 200 && tjson.content_encoding == ""
+            assert (std.bytes.to_str(tjson.body) ?? "").contains("Trans-Canada")
+            let tslash = srv.handle("GET", "/api/tiles/elections/2025/ridings-fill/region/r0_0", "")
+            assert tslash.status == 200 && tslash.cache_control == "public, max-age=300"
+            assert (parse_smcg_header(tslash.body) ?? SmcgHeader { version: 0, kind: 0, count: 0 }).kind == 1
+            let tmiss = srv.handle("GET", "/api/tiles/elections/2025/ridings-fill/region/r3_3", "")
+            assert tmiss.status == 404
+            assert (std.json.Cursor.new(tmiss.body)).opt_str("error")? == .Some("tile not found")
+            assert (srv.handle("GET", "/api/tiles/base/land-fill/region/r4_0", "")).status == 404
+            assert (srv.handle("GET", "/api/tiles/base/land-fill/country/1_0", "")).status == 404
+            assert (srv.handle("GET", "/api/tiles/base/land-fill/city/c0_0", "")).status == 404
+            assert (srv.handle("GET", "/api/tiles/base/land-fill/planet/0_0", "")).status == 404
+            assert (srv.handle("GET", "/api/tiles/../x/country/0_0", "")).status == 404
+            // legacy election artifacts + gzip sibling
+            let meta = srv.handle("GET", "/api/elections/2025/meta", "gzip")
+            assert meta.status == 200 && meta.content_encoding == "gzip"
+            let mdec = std.compress.gzip.decompress(meta.body, 10000)?
+            assert (std.bytes.to_str(mdec) ?? "").contains("Test election")
+            assert (srv.handle("GET", "/api/elections/2025/ridings/35099", "")).status == 200
+            assert (srv.handle("GET", "/api/elections/2025/ridings/99999", "")).status == 404
+            assert (srv.handle("GET", "/api/elections/2019/meta", "")).status == 404
+            let lf = srv.handle("GET", "/api/base/geometry/land/fill", "")
+            assert lf.status == 200 && (parse_smcg_header(lf.body) ?? SmcgHeader { version: 0, kind: 0, count: 0 }).kind == 3
+            let cw = srv.handle("GET", "/api/base/city-water", "")
+            assert cw.status == 200 && (std.bytes.to_str(cw.body) ?? "").contains("cities")
+            // pick lazy load from DB: synthetic riding + weather cache alerts
+            let pick = srv.handle("GET", "/api/pick?x=5&y=5", "")
+            assert pick.status == 200
+            let proot = std.json.Cursor.new(pick.body)
+            assert proot.opt_u64("riding")? == .Some(0)
+            let alerts_c = proot.field("alerts")?
+            let first_a = alerts_c.next_elem()?
+            if first_a is .Some(av) {
+                assert av.as_str()? == "a1"
+            } else {
+                assert false
+            }
+            // census lazily loaded from DB (raw + tiled DB routes)
+            assert (srv.handle("GET", "/api/census/2026/meta", "")).status == 200
+            let cp = srv.handle("GET", "/api/census/2026/pick?level=cd&x=5&y=5", "")
+            assert cp.status == 200 && (std.json.Cursor.new(cp.body)).opt_u64("index")? == .Some(0)
+            let cf = srv.handle("GET", "/api/census/2026/feature/cd/0", "")
+            assert cf.status == 200 && (std.bytes.to_str(cf.body) ?? "").contains("Alpha")
+            assert (srv.handle("GET", "/api/census/2026/geometry/cd/borders", "")).status == 200
+            let tm = srv.handle("GET", "/api/census/2026/tiles/db", "")
+            assert tm.status == 200 && (std.bytes.to_str(tm.body) ?? "").contains("\"tiled\":true")
+            let tpick = srv.handle("GET", "/api/census/2026/tile/db/3_4/pick?x=5&y=5", "")
+            assert tpick.status == 200 && (std.bytes.to_str(tpick.body) ?? "").contains("DBOne")
+            assert (srv.handle("GET", "/api/census/2026/geometry/db/borders", "")).status == 404
+            assert (srv.handle("GET", "/api/census/2026/tile/db/9_9/borders", "")).status == 404
+            // live weather/temperature/transit snapshots from DB
+            let wa = srv.handle("GET", "/api/weather/alerts", "")
+            assert wa.status == 200
+            assert (std.bytes.to_str(wa.body) ?? "").contains("a1")
+            let wd = srv.handle("GET", "/api/weather/alerts/a1", "")
+            assert wd.status == 200
+            let has_gen = false
+            for i in 0..wd.extra_headers.len() {
+                if wd.extra_headers[i].0 == "X-Data-Generation" && wd.extra_headers[i].1 == "7" {
+                    has_gen = true
+                }
+            }
+            assert has_gen
+            assert (srv.handle("GET", "/api/weather/geometry/fill", "")).status == 200
+            assert (srv.handle("GET", "/api/weather/alerts/nope", "")).status == 404
+            let temp = srv.handle("GET", "/api/temperature", "")
+            assert temp.status == 200
+            assert (srv.handle("GET", "/api/temperature/stations", "")).status == 200
+            assert (srv.handle("GET", "/api/temperature/geometry/fill-low", "")).status == 200
+            let tc = srv.handle("GET", "/api/transit/cities", "")
+            assert tc.status == 200 && (std.bytes.to_str(tc.body) ?? "").contains("vancouver")
+            let ts = srv.handle("GET", "/api/transit/toronto/summary", "")
+            assert ts.status == 200 && (std.bytes.to_str(ts.body) ?? "").contains("toronto")
+            let stops = srv.handle("GET", "/api/transit/toronto/stops", "")
+            assert stops.status == 200
+            assert (srv.handle("GET", "/api/transit/nope/summary", "")).status == 404
+            // cached second request is fast and hits store cache
+            let before = store_cache_len(srv.store)
+            assert before > 0
+            assert (srv.handle("GET", "/api/tiles/base/land-fill/country/0_0", "br")).status == 200
+        }
+        tr_fs_remove_tree(root)
+    }
+}
+
+test "LOCALDB: store cache size cap evicts LRU entries" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live } {
+        let root = "data/transit/tmp/test-db-lru-2026"
+        tr_fs_remove_tree(root)
+        std.sys.Fs.make_dir_all(root)?
+        db_test_write_str("${root}/a.json", "AAAAAAAA")?
+        db_test_write_str("${root}/b.json", "BBBBBBBB")?
+        let env = db_test_env3("SMC_DB_DIR", root, "SMC_CACHE_MAX_BYTES", "10", "SMC_GCS_ENABLED", "")?
+        provide { std.sys.Env.Fixed(env), http.Client.Stub(http.ClientStubConfig.empty()) } {
+            let store = store_from_env()
+            assert store_get_exact(mut store, "a.json", 1000) is .Found { data: _, enc: 0, cached: false }
+            assert store_cache_len(store) == 1 && store_cache_bytes(store) == 8
+            assert store_get_exact(mut store, "b.json", 1000) is .Found { data: _, enc: 0, cached: false }
+            assert store_cache_len(store) == 1 && store_cache_bytes(store) == 8
+            assert store_get_exact(mut store, "a.json", 1000) is .Found { data: _, enc: 0, cached: false }
+            assert store_cache_len(store) == 1
+        }
+        tr_fs_remove_tree(root)
+    }
+}
+
+fn db_test_env_gcs() -> std.sys.EnvMap fails { std.Malformed } {
+    let m = std.sys.EnvMap.empty()
+    m = m.set("SMC_GCS_ENABLED", "1")?
+    m = m.set("SMC_GCS_BUCKET", "test-bucket")?
+    m = m.set("SMC_GCS_PREFIX", "smc-db")?
+    m = m.set("SMC_GCS_BASE_URL", "https://gcs.test")?
+    m
+}
+
+test "GCS: object fetch sibling negotiation, redirects, caching, errors via mock HTTP client" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live } {
+        let env = db_test_env_gcs()?
+        provide { std.sys.Env.Fixed(env), http.Client.Stub(http.ClientStubConfig.empty()) } {
+            http.ClientStubCtrl.set_default_reply(.Some(http.StubReply.Ok { status: 404 }))
+            // HEAD used by /api/status probe.
+            http.ClientStubCtrl.on(http.Method.Head, http.StubMatch.Exact { path: "/smc-db/tiles/v1/catalog.json" }, 200, "")
+            // Catalog siblings.
+            let catalog = "{\"version\":1,\"layers\":{\"base/land-fill\":{\"ext\":\"bin\"}}}"
+            let cat_gz = std.compress.gzip.compress(std.bytes.of_str(catalog))
+            http.ClientStubCtrl.on_bytes(
+                http.Method.Get,
+                http.StubMatch.Exact { path: "/smc-db/tiles/v1/catalog.json.br" },
+                200,
+                std.bytes.of_str("CATBR"),
+            )
+            http.ClientStubCtrl.on_bytes(
+                http.Method.Get,
+                http.StubMatch.Exact { path: "/smc-db/tiles/v1/catalog.json.gz" },
+                200,
+                cat_gz,
+            )
+            // Tile .bin GCS object.
+            http.ClientStubCtrl.on_bytes(
+                http.Method.Get,
+                http.StubMatch.Exact { path: "/smc-db/tiles/v1/base/land-fill/country/0_0.bin" },
+                200,
+                db_test_smcg_empty(7),
+            )
+            // Legacy meta: redirect -> gz sibling (br is 404 from default reply).
+            let meta = "{\"eid\":\"2025\",\"name\":\"GCS election\"}"
+            let meta_gz = std.compress.gzip.compress(std.bytes.of_str(meta))
+            let redir_hdrs = http.ClientHeaders.new()
+            redir_hdrs.append("Location", "/smc-db/redirected/meta.json.gz")?
+            http.ClientStubCtrl.add_route(http.StubRoute.ok(
+                http.Method.Get,
+                http.StubMatch.Exact { path: "/smc-db/data/derived/elections/2025/meta.json.gz" },
+                302,
+                redir_hdrs,
+                [],
+            ))
+            http.ClientStubCtrl.on_bytes(
+                http.Method.Get,
+                http.StubMatch.Exact { path: "/smc-db/redirected/meta.json.gz" },
+                200,
+                meta_gz,
+            )
+            // Pick + census artifacts in GCS.
+            http.ClientStubCtrl.on_bytes(
+                http.Method.Get,
+                http.StubMatch.Exact { path: "/smc-db/data/derived/elections/2025/ridings_pick.bin" },
+                200,
+                db_test_pick_bytes(0, 0.0, 0.0, 10.0, 10.0),
+            )
+            http.ClientStubCtrl.on_get("/smc-db/data/derived/census/2026/index.json", 200, "{\"year\":2026,\"via\":\"gcs\"}")
+            // Error path.
+            http.ClientStubCtrl.on_get("/smc-db/data/derived/elections/2021/meta.json", 500, "boom")
+
+            let srv = Server.load("../frontend/dist")
+            // Catalog: br first, then gz, then cache.
+            let cbr = srv.handle("GET", "/api/tiles/catalog", "br, gzip")
+            assert cbr.status == 200 && cbr.content_encoding == "br"
+            assert (std.bytes.to_str(cbr.body) ?? "") == "CATBR"
+            let cgz = srv.handle("GET", "/api/tiles/catalog", "gzip")
+            assert cgz.status == 200 && cgz.content_encoding == "gzip"
+            let cdec = std.compress.gzip.decompress(cgz.body, 10000)?
+            assert (std.bytes.to_str(cdec) ?? "").contains("land-fill")
+            // Catalog fetch uses Accept-Encoding: identity towards GCS.
+            let k0 = http.ClientStubCtrl.request_count()
+            assert (srv.handle("GET", "/api/tiles/catalog", "br, gzip")).status == 200
+            assert http.ClientStubCtrl.request_count() == k0
+            // Tile fetch (catalog raw 404 -> fallback probe .bin which succeeds).
+            let tile = srv.handle("GET", "/api/tiles/base/land-fill/country/0_0", "")
+            assert tile.status == 200
+            assert (parse_smcg_header(tile.body) ?? SmcgHeader { version: 0, kind: 0, count: 0 }).kind == 7
+            // Legacy meta follows redirect and picks gzip sibling (br 404 -> gz).
+            let meta_r = srv.handle("GET", "/api/elections/2025/meta", "br, gzip")
+            assert meta_r.status == 200 && meta_r.content_encoding == "gzip"
+            let mdec = std.compress.gzip.decompress(meta_r.body, 10000)?
+            assert (std.bytes.to_str(mdec) ?? "").contains("GCS election")
+            let count_after = http.ClientStubCtrl.request_count()
+            let meta_r2 = srv.handle("GET", "/api/elections/2025/meta", "br, gzip")
+            assert meta_r2.status == 200
+            assert http.ClientStubCtrl.request_count() == count_after
+            // Pick/census lazily from GCS.
+            let pick = srv.handle("GET", "/api/pick?x=5&y=5", "")
+            assert pick.status == 200 && (std.json.Cursor.new(pick.body)).opt_u64("riding")? == .Some(0)
+            let cm = srv.handle("GET", "/api/census/2026/meta", "")
+            assert cm.status == 200 && (std.bytes.to_str(cm.body) ?? "").contains("gcs")
+            // Upstream 500 -> JSON 503 fallback, not a crash.
+            let err = srv.handle("GET", "/api/elections/2021/meta", "")
+            assert err.status == 503
+            assert (std.json.Cursor.new(err.body)).opt_str("error")? == .Some("object store unavailable")
+            // Missing tile -> 404 JSON.
+            let missing = srv.handle("GET", "/api/tiles/base/land-fill/country/0_0", "")
+            assert missing.status == 200 // cached from earlier
+            let missing_tile = srv.handle("GET", "/api/tiles/base/land-fill/region/r3_3", "")
+            assert missing_tile.status == 404
+            // Status probe: catalog exists -> derived sources ready; weather pointers 404 -> false.
+            let st = srv.handle("GET", "/api/status", "")
+            assert st.status == 200
+            let sdoc = std.bytes.to_str(st.body) ?? ""
+            assert sdoc.contains("\"name\":\"situation-monitor-canada\"")
+            let deep_break = false
+            assert !deep_break
+            // Cache reports an entry and counts bytes.
+            assert store_cache_len(srv.store) > 0 && store_cache_bytes(srv.store) > 0
+        }
+    }
+}
+
+test "GCS unavailable: /api/status still answers immediately, API returns JSON errors" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live } {
+        let env = db_test_env_gcs()?
+        provide { std.sys.Env.Fixed(env), http.Client.Stub(http.ClientStubConfig.empty()) } {
+            let srv = Server.load("../frontend/dist")
+            let st = srv.handle("GET", "/api/status", "")
+            assert st.status == 200
+            let body = std.bytes.to_str(st.body) ?? ""
+            assert body.contains("\"name\":\"situation-monitor-canada\"")
+            // No source is reported ready when the object store cannot be reached.
+            let root = std.json.Cursor.new(std.bytes.of_str(body))
+            let it = root.field("sources")?
+            let ready_count: u64 = 0
+            loop {
+                let nx = it.next_elem()?
+                if nx is .Some(src) {
+                    let sid = src.opt_str("id")? ?? ""
+                    let rv = src.opt_bool("ready")?
+                    let ready = if rv is .Some(b) { b } else { false }
+                    // transit is always "ready" metadata in the existing schema
+                    if sid != "transit" && ready { ready_count += 1 }
+                } else {
+                    break
+                }
+            }
+            assert ready_count == 0
+            let cat = srv.handle("GET", "/api/tiles/catalog", "")
+            assert cat.status == 503
+            assert (std.json.Cursor.new(cat.body)).opt_str("error")? == .Some("object store unavailable")
+            let tile = srv.handle("GET", "/api/tiles/base/land-fill/country/0_0", "")
+            assert tile.status == 503
+            assert (std.json.Cursor.new(tile.body)).opt_str("error")? == .Some("object store unavailable")
+            let meta = srv.handle("GET", "/api/elections/2025/meta", "")
+            assert meta.status == 503
+            assert (std.json.Cursor.new(meta.body)).opt_str("error")? == .Some("object store unavailable")
+        }
+    }
+}

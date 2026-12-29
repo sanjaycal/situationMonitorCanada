@@ -1,15 +1,18 @@
 #!/bin/sh
 # Pack the prepared static data needed to serve the app into a tar.gz archive
-# suitable for SMC_DATA_URL / Google Cloud Storage / Cloud Run startup bootstrap.
+# suitable for the writer source archive (SMC_SOURCE_URL) in the GCS-DB
+# architecture (Addendum 31), or legacy SMC_DATA_URL local startup.
 #
 #   backend/scripts/pack_data.sh [output.tar.gz]
 #
-# Includes backend/data/derived (elections, bases, city hydrography, rivers,
-# roads, labels) with its .br/.gz siblings AND the extracted static GTFS caches
-# (transit/<city>/static: stops/routes/trips/shapes — not raw downloads), so a
-# fresh container does not have to download all agency GTFS zips on cold start.
-# Runtime caches, live/ready artifacts and secrets (transit/keys.json,
-# transit/tmp) are NOT included — workers rebuild/populate them. The archive
+# Includes backend/data/derived (elections, bases, city hydrography, RNF roads/
+# labels, census, city water) with its .br/.gz siblings, the last local weather/
+# temperature caches (fallback before the writer live refresh), AND the
+# extracted static GTFS caches (transit/<city>/static: stops/routes/trips/shapes
+# — not raw downloads), so a fresh container does not have to download all
+# agency GTFS zips on cold start. Runtime ready/live artifacts and secrets
+# (transit/keys.json, transit/tmp) are NOT included — workers rebuild/populate
+# them. The archive
 # contains data owned by Elections Canada / NRCan / StatCan / provincial
 # agencies / transit agencies; host it where your deployment can fetch it and
 # keep SMC_DATA_SHA256 in sync.
@@ -23,10 +26,16 @@ if [ ! -d "$BACKEND/data/derived" ]; then
   exit 1
 fi
 set -- derived
-for d in "$BACKEND"/data/transit/*/static; do
+for d in "$BACKEND"/data/weather "$BACKEND"/data/temperature "$BACKEND"/data/transit/*/static; do
   [ -d "$d" ] || continue
-  city=$(basename "$(dirname "$d")")
-  set -- "$@" "transit/${city}/static"
+  case "$d" in
+    */weather) set -- "$@" "weather" ;;
+    */temperature) set -- "$@" "temperature" ;;
+    *)
+      city=$(basename "$(dirname "$d")")
+      set -- "$@" "transit/${city}/static"
+      ;;
+  esac
 done
 echo ">> packing prepared data ($*) into $OUT"
 tar -czf "$OUT" -C "$BACKEND/data" "$@"

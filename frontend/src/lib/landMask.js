@@ -46,6 +46,9 @@ export class LandMaskRenderer {
     this.program = null
     this.uniforms = {}
     this.layers = {}
+    // Tile-group buffers mirroring the map's land-fill/land-fill-solid tiles:
+    // group ('fill' | 'solid') -> Map(tileKey, layerName).
+    this.tileLayers = { fill: new Map(), solid: new Map() }
     this.ok = false
     this._failed = false
   }
@@ -144,6 +147,57 @@ export class LandMaskRenderer {
     this.layers[name] = { vao, vbo, count: Math.floor(info.count / 3) * 3 }
   }
 
+  _deleteLayer(name) {
+    const gl = this.gl
+    const old = this.layers[name]
+    if (old && gl && !gl.isContextLost()) {
+      gl.deleteVertexArray(old.vao)
+      gl.deleteBuffer(old.vbo)
+    }
+    this.layers[name] = null
+  }
+
+  /** Upload one land tile buffer (group 'fill' or 'solid') into the mask
+   *  renderer; called in parallel with the main map's land tile groups. */
+  setTileBuffer(group, tileKey, buffer) {
+    if (!this._init()) return false
+    const g = group === 'solid' ? 'solid' : 'fill'
+    const key = String(tileKey ?? '')
+    if (!key) return false
+    const name = `t:${g}:${key}`
+    try {
+      this._upload(buffer, name)
+      this.tileLayers[g].set(key, name)
+      return true
+    } catch {
+      this._deleteLayer(name)
+      return false
+    }
+  }
+
+  removeTileBuffer(group, tileKey) {
+    const g = group === 'solid' ? 'solid' : 'fill'
+    const key = String(tileKey ?? '')
+    if (!this.tileLayers[g].has(key)) return false
+    const name = this.tileLayers[g].get(key)
+    this.tileLayers[g].delete(key)
+    this._deleteLayer(name)
+    return true
+  }
+
+  clearTileBuffers(group) {
+    const g = group === 'solid' ? 'solid' : 'fill'
+    let changed = false
+    for (const name of this.tileLayers[g].values()) {
+      if (this.layers[name]) {
+        this._deleteLayer(name)
+        changed = true
+      }
+    }
+    this.tileLayers[g].clear()
+    return changed
+  }
+
   /** Upload the land/fill mask (lake holes cut out) and, when already
    *  available, the solid-land mask. Returns true when the renderer is ready. */
   setLandGeometry(landFillBuffer, landSolidBuffer = null) {
@@ -178,8 +232,16 @@ export class LandMaskRenderer {
     const gl = this.gl
     if (!this.ok || !gl || gl.isContextLost() || !this.program) return null
     if (!(W >= 2 && H >= 2) || !view.scale) return null
-    const layer = lakesOn ? this.layers.fill : this.layers.solid
-    if (!layer || !layer.count) return null
+    const group = lakesOn ? 'fill' : 'solid'
+    const tileMap = this.tileLayers[group]
+    const tileNames = tileMap.size ? [...tileMap.values()] : []
+    const legacy = this.layers[group]
+    const drawNames = tileNames.length
+      ? tileNames
+      : legacy && legacy.count
+        ? [group]
+        : []
+    if (!drawNames.length) return null
     if (this.canvas.width !== W || this.canvas.height !== H) {
       this.canvas.width = W
       this.canvas.height = H
@@ -194,8 +256,12 @@ export class LandMaskRenderer {
     gl.uniform2f(this.uniforms.res, W, H)
     gl.uniform1f(this.uniforms.rotCos, Math.cos(rot))
     gl.uniform1f(this.uniforms.rotSin, Math.sin(rot))
-    gl.bindVertexArray(layer.vao)
-    gl.drawArrays(gl.TRIANGLES, 0, layer.count)
+    for (const name of drawNames) {
+      const layer = name === group ? legacy : this.layers[name]
+      if (!layer || !layer.count) continue
+      gl.bindVertexArray(layer.vao)
+      gl.drawArrays(gl.TRIANGLES, 0, layer.count)
+    }
     gl.bindVertexArray(null)
     return this.canvas
   }
@@ -212,6 +278,7 @@ export class LandMaskRenderer {
       gl.getExtension('WEBGL_lose_context')?.loseContext()
     }
     this.layers = {}
+    this.tileLayers = { fill: new Map(), solid: new Map() }
     this.program = null
     this.gl = null
     this.canvas = null

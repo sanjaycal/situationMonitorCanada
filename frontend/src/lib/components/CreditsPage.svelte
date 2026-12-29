@@ -84,7 +84,7 @@
     },
     'base-map': {
       licence: 'Open Government Licence – Canada',
-      what: 'Natural Resources Canada — Atlas of Canada National Scale Data 1:1,000,000 (Landmass, Waterbodies, Islands, BoundaryLines): land fill with lake holes cut out, coastlines and lake shores, islands and internal provincial/territorial borders, combined with NRCan Atlas 1:1M rivers and Statistics Canada National Road Network roads & highway labels.',
+      what: 'Natural Resources Canada — Atlas of Canada National Scale Data 1:1,000,000 (Landmass, Waterbodies, Islands, BoundaryLines): land fill with lake holes cut out, coastlines and lake shores, islands and internal provincial/territorial borders, combined with NRCan Atlas 1:1M rivers and Statistics Canada 2026 Road Network File roads & road labels.',
       links: [
         {
           href: 'https://natural-resources.canada.ca/maps-tools-and-publications/maps/atlas-canada',
@@ -92,20 +92,45 @@
         }
       ],
       notes:
-        'Official Government of Canada base map stored with the backend and projected to the Elections Canada Lambert Conformal Conic (GRS80) map space; no runtime fetch. Ridings and polling divisions are clipped to this real land mask.'
+        'Official Government of Canada base map; geometry is served as pre-built tiles from the backend tile catalog (country, 4×4 region and city coverage tiles; GCS-backed in the deployed reader). Projected to the Elections Canada Lambert Conformal Conic (GRS80) map space; no runtime fetch from NRCan or Statistics Canada. Ridings and polling divisions are clipped to this real land mask.'
     },
     'base-map-rivers': {
       licence: 'Open Government Licence – Canada',
       what: 'Natural Resources Canada — Atlas of Canada National Scale Data 1:1,000,000 — Rivers (AC_1M_Rivers_sparse): major rivers and lake centerlines for the blue river layer, reprojected, clipped to Canada, simplified lightly and aligned to electoral boundaries where a river follows one (e.g. the Bow River along Calgary Confederation).',
       links: [],
-      notes: 'Stored with the backend; no runtime fetch.'
+      notes: 'Stored with the backend and streamed as tiles on demand; no runtime fetch.'
     },
     'base-map-roads': {
       licence: 'Open Government Licence – Canada',
-      what: 'Statistics Canada — National Road Network (NRN): expressways, freeways and arterial roads for the grey road layer, plus highway/major-road label anchors (route + name, midpoint, direction, arc length) drawn as toggleable map labels.',
-      links: [],
+      what: 'Statistics Canada — 2026 Road Network File (RNF) streets and highways for the grey ROADS layer, plus road-label anchors derived from RNF attributes (text, map-space midpoint, direction, arc length) for the ROAD LABELS overlay. Tiled across country, region and city coverage levels; RNF ranks are progressively included by level (major ranks at country/region overview, all RANK 1–5 street detail in city tiles).',
+      links: [
+        {
+          href: 'https://open.canada.ca/en/open-government-licence-canada',
+          label: 'Open Government Licence – Canada ↗'
+        }
+      ],
       notes:
-        'Stored with the backend; no runtime fetch. NRN lines sit within metres of riding boundaries (e.g. Hwy 1 along Calgary Confederation’s north edge and Deerfoot Trail along its east edge).'
+        '2026 Census Road Network File (RNF) streams from the backend tile catalog (base/roads + base/road-labels); no runtime fetch from Statistics Canada. Road lines preserve the RNF map-space alignment with the base map and riding boundaries; road labels are assigned to tiles by anchor and decluttered in the browser.'
+    },
+    'base-map-rnf': {
+      licence: 'Open Government Licence – Canada',
+      what: 'Statistics Canada — 2026 Census Road Network File (RNF): 2,225,125 road arcs across RANK 1–5 (22,526 / 40,644 / 95,143 / 247,670 / 1,839,142), projected from Statistics Canada Lambert (EPSG:3347) into the app map space. Official ArcGIS REST services: 2026 Road Network File MapServer and Generalized Road Network File MapServer on geo.statcan.gc.ca.',
+      links: [
+        {
+          href: 'https://geo.statcan.gc.ca/geo_wa/rest/services/2026/Road_Network_File/MapServer',
+          label: '2026 Road Network File MapServer ↗'
+        },
+        {
+          href: 'https://geo.statcan.gc.ca/geo_wa/rest/services/2026/Generalized_Road_Network_File/MapServer',
+          label: 'Generalized Road Network File MapServer ↗'
+        },
+        {
+          href: 'https://open.canada.ca/en/open-government-licence-canada',
+          label: 'Open Government Licence – Canada ↗'
+        }
+      ],
+      notes:
+        'Credit: Statistics Canada, 2026 Road Network File — Open Government Licence – Canada. RNF is the official 2026 Census road network and replaces the older National Road Network source for the base-map ROADS and ROAD LABELS layers. Streamed from the backend tile catalog as base/roads and base/road-labels tiles: country tiles keep major ranks only for legibility, region tiles add more ranks, and city-coverage tiles include street-level RANK 1–5 detail; road labels use RNF NAME/TYPE/DIR attributes for major roads. Data is prepared and stored with the backend/GCS tile DB; the browser never calls geo.statcan.gc.ca directly.'
     }
   }
 
@@ -173,7 +198,7 @@
       name: 'Canada base map',
       provider: 'Natural Resources Canada · Statistics Canada',
       url: 'https://open.canada.ca/data/en/dataset/6a8e6c9f-72a7-4bae-8613-40d39c8a1520',
-      detail: 'Atlas of Canada 1:1M land, water, islands, boundaries · rivers · NRN roads',
+      detail: 'Atlas of Canada 1:1M land, water, islands, boundaries · rivers · StatCan 2026 RNF roads',
       updated: null,
       ready: true
     }
@@ -376,8 +401,8 @@
   // updated, link) with per-id editorial copy; unknown ids get a fallback. The
   // backend's combined `base-map` source covers the Government of Canada base
   // datasets, so it expands into NRCan Atlas of Canada 1:1M (land, water,
-  // islands, boundaries), NRCan rivers, Statistics Canada NRN roads & highway
-  // labels and the official provincial city hydrography row.
+  // islands, boundaries), NRCan rivers, Statistics Canada 2026 RNF roads &
+  // road labels, and the official provincial city hydrography row.
   function makeTransitCityRow(city) {
     const modes = Array.isArray(city.modes) ? city.modes.join(', ') : ''
     const sources = Array.isArray(city.source_urls) ? city.source_urls.filter((u) => safeHref(u)) : []
@@ -543,7 +568,7 @@
         licence,
         what: `Statistics Canada — 2026 Census Boundary Files (Generalized cartographic boundary files): ${levelNames.join(', ')}. Official 2026 Census geography published as Esri REST services on geo.statcan.gc.ca, prepared offline in the Elections Canada Lambert Conformal Conic map space and rendered as an indigo WebGL boundary overlay with map pick, hover/click details, feature outline and per-level search. Tiled levels (dissemination blocks, or dissemination areas when tiled) load visible map tiles on demand only when zoomed in (viewport width ≤ ~90 km); full levels are searchable.`,
         links,
-        notes: `Statistics Canada, 2026 Census Boundary Files — ${licence}. Levels included: ${levelNames.join(', ')} (${count}). Data is not stored in this repository; prepared files live with the backend and are served same-origin from /api/census/2026/... (manifest, per-level kind-17 border lines, pick index, feature attributes/rings and feature list; tiled levels add /tiles/<level> plus per-tile borders, pick and feature endpoints). Dissemination blocks are tiled and only fetched for the visible viewport at deep zoom; the browser never calls geo.statcan.gc.ca directly.`
+        notes: `Statistics Canada, 2026 Census Boundary Files — ${licence}. Levels included: ${levelNames.join(', ')} (${count}). Data is not stored in this repository; prepared files live with the backend and are served same-origin (manifest, features, pick and feature detail endpoints; full-level boundary geometry streams through the unified tile catalog at census/2026/<level>/borders, while tiled levels add /tiles/<level> plus per-tile borders, pick and feature endpoints). Dissemination blocks are tiled and only fetched for the visible viewport at deep zoom; the browser never calls geo.statcan.gc.ca directly.`
       }
     )
   }
@@ -599,12 +624,24 @@
             id: 'base-map-roads',
             name: 'Roads & highway labels',
             provider: 'Statistics Canada',
-            url: 'https://www.statcan.gc.ca/',
-            detail: 'National Road Network (NRN)',
+            url: 'https://geo.statcan.gc.ca/geo_wa/rest/services/2026/Road_Network_File/MapServer',
+            detail: '2026 Road Network File (RNF) · roads & road labels',
             updated: null,
             ready
           },
           SOURCE_COPY['base-map-roads']
+        ),
+        makeRow(
+          {
+            id: 'base-map-rnf',
+            name: '2026 Road Network File',
+            provider: 'Statistics Canada',
+            url: 'https://geo.statcan.gc.ca/geo_wa/rest/services/2026/Road_Network_File/MapServer',
+            detail: '2026 Census RNF · RANK 1–5 roads & labels · 2,225,125 arcs',
+            updated: null,
+            ready
+          },
+          SOURCE_COPY['base-map-rnf']
         ),
         makeCityWaterRow()
       ]
@@ -818,11 +855,13 @@
         <div class="note-row">
           <div class="note-name">Hosting</div>
           <div class="note-desc">
-            Static data (election results, geometry, the official Government of Canada base map
-            from Natural Resources Canada and Statistics Canada, official provincial city
-            hydrography, and the 2026 Census boundary files) is hosted by this backend so the app
-            does not rely on source providers at runtime. Only weather alerts, current
-            temperatures and transit feeds are refreshed live by the backend.
+            Static map data (election results and geometry, the official Government of Canada
+            base map from Natural Resources Canada and Statistics Canada 2026 Road Network File
+            roads, official provincial city hydrography, and the 2026 Census boundary files) is
+            served from this backend's tiled data plane (country / region / city tiles; backed by
+            a GCS tile DB in the deployed reader) so the app does not rely on source providers
+            at runtime. Only weather alerts, current temperatures and transit feeds are refreshed
+            live by the backend.
           </div>
         </div>
         <div class="note-row">
@@ -869,10 +908,11 @@
           <div class="sw-name">Base map credit</div>
           <div class="sw-desc">
             Natural Resources Canada Atlas of Canada 1:1M (Landmass, Waterbodies, Islands,
-            BoundaryLines; Rivers) · Statistics Canada NRN roads &amp; labels, Open Government
-            Licence – Canada; official provincial hydrography for city water (OHN · BC Freshwater
-            Atlas + TRIM · Alberta Base Features Hydrography · Québec GRHQ), projected to the
-            Elections Canada Lambert Conformal Conic (GRS80) map space.
+            BoundaryLines; Rivers) · Statistics Canada 2026 Road Network File (RNF) roads &amp;
+            labels, Open Government Licence – Canada; official provincial hydrography for city
+            water (OHN · BC Freshwater Atlas + TRIM · Alberta Base Features Hydrography · Québec
+            GRHQ), projected to the Elections Canada Lambert Conformal Conic (GRS80) map space;
+            streamed as tiles from the backend tile catalog.
           </div>
         </div>
         <div class="sw-row">

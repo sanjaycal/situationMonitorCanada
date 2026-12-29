@@ -155,7 +155,7 @@ priv fn accept_all(mut conns: Map<i32, Conn>, mut poll: std.sys.Poller, listener
     }
 }
 
-priv fn readable_step(mut srv: Server, fd: i32, mut c: Conn, mut poll: std.sys.Poller) -> bool needs { std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll } {
+priv fn readable_step(mut srv: Server, fd: i32, mut c: Conn, mut poll: std.sys.Poller) -> bool needs { std.sys.Fs, std.sys.Clock, std.sys.Env, http.Client, std.sys.Net, std.sys.Poll } {
     let view = c.inbox.view_of()
     let he = find_header_end(view)
     if he < c.inbox.len() {
@@ -206,7 +206,7 @@ priv fn on_client(
     fd: i32,
     writable: bool,
     dead: bool,
-) needs { std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll } {
+) needs { std.sys.Fs, std.sys.Clock, std.sys.Env, http.Client, std.sys.Net, std.sys.Poll } {
     if dead {
         hang_up(mut conns, mut poll, fd)
         return
@@ -253,7 +253,7 @@ priv fn sweep_idle(mut conns: Map<i32, Conn>, mut poll: std.sys.Poller) needs { 
     }
 }
 
-priv fn run_loop(listener: i32, mut poll: std.sys.Poller, mut srv: Server) -> std.sys.IoError needs { std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll } {
+priv fn run_loop(listener: i32, mut poll: std.sys.Poller, mut srv: Server) -> std.sys.IoError needs { std.sys.Fs, std.sys.Clock, std.sys.Env, http.Client, std.sys.Net, std.sys.Poll } {
     let conns: Map<i32, Conn> = Map.new()
     let ready = Vec.with_capacity(std.sys.POLL_BATCH)
     loop {
@@ -280,7 +280,7 @@ priv fn run_loop(listener: i32, mut poll: std.sys.Poller, mut srv: Server) -> st
     }
 }
 
-priv fn serve(port: u16, bind_bits: u32, bind_label: str, mut srv: Server) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Net, std.sys.Poll } fails { std.sys.IoError } {
+priv fn serve(port: u16, bind_bits: u32, bind_label: str, mut srv: Server) needs { std.sys.Fs, std.sys.Clock, std.sys.Env, http.Client, std.sys.Stdio, std.sys.Net, std.sys.Poll } fails { std.sys.IoError } {
     let listener = std.sys.Net.listen(std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(bind_bits), port), std.sys.ListenOptions {})?
     let blocked: Option<std.sys.IoError> = try {
         std.sys.Net.set_nonblocking(listener, true)?
@@ -347,7 +347,7 @@ pub fn main() -> u8 needs { std.sys.Host } {
     // Plain HTTP is permitted for outbound feeds so providers on TLS 1.2-only
     // hosts can fall back to their public HTTP endpoint (the runtime client is
     // TLS 1.3 only); HTTPS remains the first choice everywhere.
-    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, http.Client.Reactor(http.ClientReactorConfig { allow_http: true }) } {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, http.Client.Reactor(http.ClientReactorConfig { allow_http: true, allow_private_ips: true }) } {
         let role_opt = std.sys.Env.var_non_empty("SMC_ROLE")
         let role = if role_opt is .Some(r) { r } else { "server".clone() }
         if role == "worker" {
@@ -364,7 +364,14 @@ pub fn main() -> u8 needs { std.sys.Host } {
         }
         let dist = std.sys.Env.var_non_empty("FRONTEND_DIST") ?? DEFAULT_DIST
         let srv = Server.load(dist)
-        srv.transit = transit_state_enable_env_keys(srv.transit)
+        if store_is_db(srv.store) {
+            // Reader only serves static city metadata + writer-published
+            // snapshots; non-empty markers keep all keyed cities listed
+            // without requiring feed API keys in the reader service.
+            srv.transit = transit_state_with_keys("reader", "reader", "reader")
+        } else {
+            srv.transit = transit_state_enable_env_keys(srv.transit)
+        }
         // publish server pid for workers; pre-create marker dirs so cold requests stay light
         let _ = try { std.sys.Fs.make_dir_all("data/transit/tmp")?; true } catch { std.sys.IoError { .. } => false }
         let _ = try { std.sys.Fs.make_dir_all("data/ready/refresh")?; true } catch { std.sys.IoError { .. } => false }

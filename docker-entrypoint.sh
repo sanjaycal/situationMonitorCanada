@@ -1,29 +1,42 @@
 #!/bin/sh
-# Container entrypoint: starts the artifact server plus the transit/refresh
-# worker supervisors (same process model as run.sh, without the build/compress
-# steps — the binary and compressed frontend assets are baked into the image).
+# Container entrypoint (one image, two Cloud Run roles selected by env):
+#
+#   SMC_SERVICE_ROLE=writer (or SMC_ROLE=writer-service) -> writer Node server
+#   default / reader                                     -> Blood reader server
+#
+# The reader never downloads/extracts the data archive: it serves the frontend
+# shell immediately and reads tiles/artifacts from the GCS object DB (or a
+# mounted legacy local data dir when not in DB mode). In legacy local mode the
+# original transit/refresh worker supervisors still run; in GCS/SMC_DB_DIR mode
+# live snapshots are published by the writer service.
 set -eu
 cd /app/backend
 
-# Pull prepared data into backend/data in the background, in parallel with the
-# web server and workers. When data is already present (mounted volume / image)
-# the bootstrap exits immediately; failures retry with backoff so a transient
-# network error doesn't leave the container data-less. With SMC_DATA_URL unset
-# and no data, the bootstrap just logs a warning and exits.
-(
-    delay=5
-    while :; do
-        if node /app/backend/scripts/docker_data_bootstrap.mjs; then
-            break
-        fi
-        echo "[data-bootstrap] will retry in ${delay}s" >&2
-        sleep "$delay"
-        delay=$((delay * 2))
-        if [ "$delay" -gt 30 ]; then delay=30; fi
-    done
-) &
+role="${SMC_SERVICE_ROLE:-${SMC_ROLE:-reader}}"
+case "$role" in
+    writer|writer-service|writer_service)
+        exec node /app/backend/scripts/writer_server.mjs "$@"
+        ;;
+esac
 
-if [ "${SMC_ROLE:-}" = "" ]; then
+# Fire-and-forget "update this" signal to the writer; disabled when unset and
+# never delays listening (helper retries/backs off in the background).
+if [ -n "${SMC_WRITER_URL:-}" ]; then
+    node /app/backend/scripts/reader_start_trigger.mjs --watch-file data/transit/tmp/writer-refresh.request &
+fi
+
+# Legacy local-disk mode keeps the original worker supervisors. GCS/SMC_DB_DIR
+# modes read live snapshots from the DB and never fetch upstream feeds here.
+db_mode=0
+if [ -n "${SMC_DB_DIR:-}" ] || [ -n "${SMC_GCS_BASE_URL:-}" ]; then
+    db_mode=1
+fi
+case "${SMC_GCS_ENABLED:-}" in
+    ""|0|false|off|no) ;;
+    *) db_mode=1 ;;
+esac
+
+if [ "$db_mode" = "0" ] && [ "${SMC_ROLE:-}" = "" ]; then
     mkdir -p data/transit/tmp data/ready/refresh
     # Clean stale pid files left in a mounted data volume from a previous run.
     for f in supervisor-transit.pid supervisor-refresh.pid worker-transit.pid worker-refresh.pid prefetch.pid; do

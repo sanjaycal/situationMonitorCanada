@@ -60,8 +60,6 @@ jobs:
           labels: ${{ steps.meta.outputs.labels }}
           build-args: |
             BLOOD_VERSION=0.0.25
-            SMC_DATA_URL=${{ vars.SMC_DATA_URL || secrets.SMC_DATA_URL }}
-            SMC_DATA_SHA256=${{ vars.SMC_DATA_SHA256 || secrets.SMC_DATA_SHA256 }}
           cache-from: type=gha
           cache-to: type=gha,mode=max
           provenance: false
@@ -72,27 +70,36 @@ jobs:
           set -eu
           IMG="${IMAGE_NAME}:sha-${GITHUB_SHA::7}"
           docker pull "$IMG"
-          docker run -d --name smc-smoke -p 18787:8787 "$IMG"
-          # The server starts immediately; prepared data is pulled in the background.
+
+          # Reader role (default): must answer /api/status and the frontend shell
+          # immediately with no data archive/bootstrap and no writer trigger.
+          docker run -d --name smc-smoke -p 18787:8787 -e SMC_WRITER_URL= "$IMG"
           ok=0
-          for i in $(seq 1 20); do
-            if curl -fsS http://127.0.0.1:18787/api/status >/tmp/smc-status.json; then ok=1; break; fi
+          for i in $(seq 1 10); do
+            if curl -fsS --max-time 2 http://127.0.0.1:18787/api/status >/tmp/smc-status.json; then ok=1; break; fi
             sleep 1
           done
           if [ "$ok" != "1" ]; then docker logs smc-smoke || true; echo "container did not answer /api/status" >&2; docker rm -f smc-smoke; exit 1; fi
           grep -q '"name":"situation-monitor-canada"' /tmp/smc-status.json
-          curl -fsS http://127.0.0.1:18787/ | grep -qi 'Situation Monitor'
-          if [ -n "${{ vars.SMC_DATA_URL }}" ]; then
-            ready=0
-            for i in $(seq 1 120); do
-              if curl -fsS http://127.0.0.1:18787/api/status >/tmp/smc-status.json && \
-                 python3 -c "import json; d=json.load(open('/tmp/smc-status.json')); s={x['id']:x for x in d['sources']}; raise SystemExit(0 if all(s[k].get('ready') is True for k in ('election-2025','election-2021','base-map')) else 1)"; then
-                ready=1; break
-              fi
-              sleep 1
-            done
-            docker logs smc-smoke | tail -30 || true
-            if [ "$ready" != "1" ]; then echo "background data pull did not become ready" >&2; docker rm -f smc-smoke; exit 1; fi
-            echo "background data pull ready ok"
-          fi
+          curl -fsS --max-time 2 http://127.0.0.1:18787/ | grep -qi 'Situation Monitor'
           docker rm -f smc-smoke
+          echo "reader immediate-start smoke ok"
+
+          # Trigger helper self-test (local mock writer endpoint, retry + auth).
+          docker run --rm --entrypoint node "$IMG" /app/backend/scripts/reader_start_trigger.mjs --self-test
+
+          # Writer role: health + secret enforcement without GCS credentials.
+          docker run -d --name smc-writer-smoke -p 18788:8787 \
+            -e SMC_SERVICE_ROLE=writer -e SMC_WRITER_SECRET=smoke-secret \
+            -e SMC_GCS_UPLOAD_MOCK=1 -e SMC_WRITER_LIVE=0 "$IMG"
+          wok=0
+          for i in $(seq 1 15); do
+            if curl -fsS --max-time 2 http://127.0.0.1:18788/healthz >/tmp/smc-writer-health.json; then wok=1; break; fi
+            sleep 1
+          done
+          if [ "$wok" != "1" ]; then docker logs smc-writer-smoke || true; echo "writer did not answer /healthz" >&2; docker rm -f smc-writer-smoke; exit 1; fi
+          grep -q '"role":"writer"' /tmp/smc-writer-health.json
+          code=$(curl -sS -o /dev/null -w '%{http_code}' --max-time 5 -X POST http://127.0.0.1:18788/internal/update || true)
+          if [ "$code" != "401" ]; then echo "writer unauthorized update returned HTTP $code (expected 401)" >&2; docker logs smc-writer-smoke || true; docker rm -f smc-writer-smoke; exit 1; fi
+          docker rm -f smc-writer-smoke
+          echo "writer smoke ok"

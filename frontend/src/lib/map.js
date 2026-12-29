@@ -108,6 +108,10 @@ export class ElectionMap {
     this.uniforms = {}
     this.layers = {}
     this.raw = {}
+    // Multi-buffer tile groups (Addenda 30–31): map group name -> Map(tileKey,
+    // raw name). Legacy single-buffer layers stay in `raw`/`layers`; a tile
+    // group with the same name as a legacy layer takes precedence when drawn.
+    this.tileGroups = new Map()
     this._lineWidthMax = 1
     // Accurate city hydrography overlay (official provincial sources), keyed per city.
     // `cityWaterLoaded` holds city ids with at least one uploaded buffer and
@@ -329,6 +333,128 @@ export class ElectionMap {
     return true
   }
 
+  // ------------------------------------------------ multi-buffer tile layers
+
+  _tileRawName(group, tileKey) {
+    return `t:${group}:${tileKey}`
+  }
+
+  _tileGroupMap(group, create = false) {
+    let map = this.tileGroups.get(group)
+    if (!map && create) {
+      map = new Map()
+      this.tileGroups.set(group, map)
+    }
+    return map || null
+  }
+
+  _hasTileGroup(group) {
+    const map = this.tileGroups.get(group)
+    return !!(map && map.size)
+  }
+
+  _hasDrawable(group) {
+    return this._hasTileGroup(group) || !!(this.layers[group] && this.layers[group].count)
+  }
+
+  /**
+   * Upload one tile buffer into a logical layer group (e.g. `landFill`,
+   * `coastline`, `rideFill`, `weatherFill`, `temperature`, `censusBorder`).
+   * Any number of visible tile buffers can live in a group; they are drawn in
+   * sorted tile-key order in the layer's normal pass. The buffer/kind is
+   * validated before the previous tile with the same key is replaced.
+   */
+  setTileBuffer(layer, tileKey, buffer, kind, mode, lineWidth = 1) {
+    const group = String(layer ?? '')
+    const key = String(tileKey ?? '')
+    if (!group) throw new Error('tile buffer needs a layer group')
+    if (!key) throw new Error('tile buffer needs a tile key')
+    const info = parseSmcg(buffer)
+    if (kind != null && info.kind !== Number(kind)) {
+      throw new Error(`unexpected geometry kind ${info.kind} (expected ${kind})`)
+    }
+    const drawMode = mode || ([1, 3, 5, 7, 12, 13, 16].includes(info.kind) ? 'TRIANGLES' : 'LINES')
+    const name = this._tileRawName(group, key)
+    this._deleteLayer(name)
+    this.raw[name] = {
+      buffer,
+      kind: info.kind,
+      mode: drawMode,
+      lineWidth: Number.isFinite(lineWidth) ? lineWidth : 1,
+      group,
+      tileKey: key
+    }
+    this._buildLayer(name)
+    this._tileGroupMap(group, true).set(key, name)
+    this.markDirty()
+  }
+
+  /** Remove one uploaded tile buffer from a layer group. */
+  removeTileBuffer(layer, tileKey) {
+    const group = String(layer ?? '')
+    const key = String(tileKey ?? '')
+    if (!group || !key) return false
+    const map = this._tileGroupMap(group)
+    if (!map || !map.has(key)) return false
+    const name = map.get(key)
+    map.delete(key)
+    if (!map.size) this.tileGroups.delete(group)
+    delete this.raw[name]
+    this._deleteLayer(name)
+    this.markDirty()
+    return true
+  }
+
+  /** Remove every tile buffer uploaded to a layer group. */
+  clearTileBuffers(layer) {
+    const group = String(layer ?? '')
+    if (!group) return false
+    const map = this._tileGroupMap(group)
+    if (!map || !map.size) return false
+    let changed = false
+    for (const name of map.values()) {
+      if (this.raw[name]) {
+        delete this.raw[name]
+        this._deleteLayer(name)
+        changed = true
+      }
+    }
+    this.tileGroups.delete(group)
+    if (changed) this.markDirty()
+    return changed
+  }
+
+  _clearTileGroupRaw(group) {
+    const map = this._tileGroupMap(group)
+    if (!map || !map.size) return false
+    let changed = false
+    for (const name of map.values()) {
+      if (this.raw[name]) {
+        delete this.raw[name]
+        this._deleteLayer(name)
+        changed = true
+      }
+    }
+    this.tileGroups.delete(group)
+    return changed
+  }
+
+  /** Draw every buffer in a tile group (sorted for deterministic blends), or
+   *  fall back to the legacy single buffer of the same name. */
+  _drawGroup(name, offsetX, offsetY, hatch, alpha = 1) {
+    const map = this.tileGroups.get(name)
+    if (map && map.size) {
+      const keys = [...map.keys()].sort()
+      for (const key of keys) this._draw(map.get(key), offsetX, offsetY, hatch, alpha)
+      return true
+    }
+    if (this.layers[name] && this.layers[name].count) {
+      this._draw(name, offsetX, offsetY, hatch, alpha)
+      return true
+    }
+    return false
+  }
+
   /** Upload only the land fill with lake holes cut out (kind 7) — the critical
    *  boot base layer. Other core layers arrive progressively via the setters
    *  below; the solid land fill is fetched lazily on the first LAKES-off. */
@@ -437,6 +563,7 @@ export class ElectionMap {
         this._deleteLayer(name)
         changed = true
       }
+      if (this._clearTileGroupRaw(name)) changed = true
     }
     if (changed) this.markDirty()
   }
@@ -564,7 +691,7 @@ export class ElectionMap {
     const key = String(tileKey ?? '')
     if (!key) throw new Error('census tile buffer needs a tile key')
     this._expect(buffer, 17)
-    this._setRaw(`ct:${key}`, buffer, 'LINES')
+    this.setTileBuffer('censusTiles', key, buffer, 17, 'LINES')
     this.censusTileKeys.add(key)
   }
 
@@ -573,18 +700,21 @@ export class ElectionMap {
     const key = String(tileKey ?? '')
     if (!key || !this.censusTileKeys.has(key)) return
     this.censusTileKeys.delete(key)
-    if (this._dropRaw(`ct:${key}`)) this.markDirty()
-    else this.markDirty()
+    this.removeTileBuffer('censusTiles', key)
+    this.markDirty()
   }
 
   /** Remove every tiled census buffer (level switch / tile hide / disable). */
   clearCensusTiles() {
-    if (!this.censusTileKeys.size) return
     let changed = false
-    for (const key of [...this.censusTileKeys]) {
-      if (this._dropRaw(`ct:${key}`)) changed = true
+    if (this.censusTileKeys.size) {
+      this.censusTileKeys.clear()
+      changed = true
     }
-    this.censusTileKeys.clear()
+    if (this._hasTileGroup('censusTiles')) {
+      this.clearTileBuffers('censusTiles')
+      changed = true
+    }
     if (changed) this.markDirty()
   }
 
@@ -1180,30 +1310,33 @@ export class ElectionMap {
     // 1. Land fill pass: colour from vertices (#e8e4d8) and stencil = 1
     //    wherever land is drawn. LAKES on -> land fill with lake holes cut out;
     //    LAKES off -> solid land fill (lakes become land, stencil includes them,
-    //    and no lake shore lines are drawn below).
+    //    and no lake shore lines are drawn below). Multi-tile groups draw every
+    //    visible country/region/city tile buffer with the same stencil REPLACE.
     const lakesOn = this.baseLayers.lakes
-    const landLayer = lakesOn && this.layers.landFill
+    const landLayer = lakesOn && this._hasDrawable('landFill')
       ? 'landFill'
-      : this.layers.landSolid
+      : this._hasDrawable('landSolid')
         ? 'landSolid'
         : 'landFill'
     gl.enable(gl.STENCIL_TEST)
     gl.stencilFunc(gl.ALWAYS, 1, 0xff)
     gl.stencilOp(gl.KEEP, gl.KEEP, gl.REPLACE)
     gl.stencilMask(0xff)
-    this._draw(landLayer, 0, 0, 0)
+    this._drawGroup(landLayer, 0, 0, 0)
     // Nothing after the land pass may modify the stencil buffer.
     gl.stencilMask(0x00)
 
     // 2. Temperature layer (bottom data layer): the opaque station-blended
     //    grid is clipped to land with the same stencil mask — lakes stay --bg
     //    with LAKES on and are land-filled with LAKES off; ocean is never
-    //    covered.
+    //    covered. The coarse fill-low tiles render first, full-res tiles on
+    //    top (progressive loading; gaps keep the coarse field visible).
     if (this.activeLayers.temperature) {
       gl.enable(gl.STENCIL_TEST)
       gl.stencilFunc(gl.EQUAL, 1, 0xff)
       gl.stencilOp(gl.KEEP, gl.KEEP, gl.KEEP)
-      this._draw('temperature', 0, 0, 0)
+      this._drawGroup('temperatureLow', 0, 0, 0)
+      this._drawGroup('temperature', 0, 0, 0)
       gl.disable(gl.STENCIL_TEST)
     }
 
@@ -1211,7 +1344,7 @@ export class ElectionMap {
     //    stay visible; covered by ridings in election mode; visible over the
     //    land base in weather mode).
     gl.disable(gl.STENCIL_TEST)
-    this._draw('provinceBorder', 0, 0, 0)
+    this._drawGroup('provinceBorder', 0, 0, 0)
 
     if (this.activeLayers.election) {
       // 4. Election layer: ridings fill -> ridings borders -> poll fill
@@ -1219,8 +1352,8 @@ export class ElectionMap {
       gl.enable(gl.STENCIL_TEST)
       gl.stencilFunc(gl.EQUAL, 1, 0xff)
       gl.stencilOp(gl.KEEP, gl.KEEP, gl.KEEP)
-      this._draw('rideFill', 0, 0, 0)
-      this._draw('rideBorder', 0, 0, 0)
+      this._drawGroup('rideFill', 0, 0, 0)
+      this._drawGroup('rideBorder', 0, 0, 0)
       if (this.pollCenter) {
         this._draw('pollFill', this.pollCenter[0], this.pollCenter[1], 0)
         this._draw('pollBorder', this.pollCenter[0], this.pollCenter[1], 0)
@@ -1231,13 +1364,13 @@ export class ElectionMap {
     // 5. Rivers, 6. Roads: pre-coloured, pre-clipped lines above fills/borders
     //    (unclipped by stencil; in weather mode they sit under the translucent
     //    weather fills drawn in step 8).
-    if (this.baseLayers.rivers) this._draw('rivers', 0, 0, 0)
-    if (this.baseLayers.roads) this._draw('roads', 0, 0, 0)
+    if (this.baseLayers.rivers) this._drawGroup('rivers', 0, 0, 0)
+    if (this.baseLayers.roads) this._drawGroup('roads', 0, 0, 0)
 
     // 7. Coastline always; lake/Great Lakes shores only while LAKES is on.
     //    (Drawn above the temperature grid and province borders too.)
-    this._draw('coastline', 0, 0, 0)
-    if (lakesOn) this._draw('lakeShores', 0, 0, 0)
+    this._drawGroup('coastline', 0, 0, 0)
+    if (lakesOn) this._drawGroup('lakeShores', 0, 0, 0)
 
     // 7b. Accurate city hydrography (Addenda 22–23, official provincial), above the coarse
     //     coastline/lake shores/roads/rivers so the opaque water fill covers
@@ -1258,19 +1391,19 @@ export class ElectionMap {
 
     // 7c. 2026 Census boundary lines (kind 17, pre-coloured indigo): above
     //     the land/election/city-water layers, below the translucent weather
-    //     layer. Standard levels use one censusBorder buffer; tiled levels
-    //     (dissemination blocks, or DA when tiled) draw all uploaded tile
-    //     buffers together in the same step.
+    //     layer. Non-DB levels stream through the unified tile groups
+    //     (`censusBorder`); legacy single buffer and tiled DB buffers
+    //     (`censusTiles`) still render in the same step.
     if (this.activeLayers.census) {
-      this._draw('censusBorder', 0, 0, 0)
-      for (const key of this.censusTileKeys) this._draw(`ct:${key}`, 0, 0, 0)
+      this._drawGroup('censusBorder', 0, 0, 0)
+      this._drawGroup('censusTiles', 0, 0, 0)
     }
 
     // 8. Weather layer (topmost data layer, translucent): weather fill ->
     //    weather borders (never clipped; sits on top of everything else).
     if (this.activeLayers.weather) {
-      this._draw('weatherFill', 0, 0, WEATHER_HATCH)
-      this._draw('weatherBorder', 0, 0, 0)
+      this._drawGroup('weatherFill', 0, 0, WEATHER_HATCH)
+      this._drawGroup('weatherBorder', 0, 0, 0)
     }
 
     gl.lineWidth(1)

@@ -1,0 +1,981 @@
+namespace backend
+
+// GCS-DB-backed API handlers (Addendum 31): tiles/catalog, live weather,
+// temperature, transit and weather-pick cache. All reads go through `Store`
+// so the Cloud Run reader never touches the 565 MB data archive or live feeds.
+
+pub const DB_TILE_TIMEOUT_MS: u64 = 12_000
+pub const DB_SMALL_TIMEOUT_MS: u64 = 4_000
+pub const CACHE_TILE_DB: str = "public, max-age=300"
+pub const CACHE_CATALOG_DB: str = "public, max-age=60"
+
+fn db_timing_header(name: str, elapsed_ns: u64) -> str {
+    let us = (elapsed_ns + 500) / 1000
+    let ms = us / 1000
+    let frac = us % 1000
+    let f1 = (frac / 100) % 10
+    let f2 = (frac / 10) % 10
+    let f3 = frac % 10
+    "${name};dur=${ms}.${f1}${f2}${f3}"
+}
+
+fn db_with_timing(move resp: Response, start_ns: u64, name: str) -> Response needs { std.sys.Clock } {
+    let end_ns = std.sys.Clock.now()
+    let elapsed = if end_ns >= start_ns { end_ns - start_ns } else { 0 }
+    resp.with_server_timing(db_timing_header(name, elapsed))
+}
+
+pub enum FileFetch {
+    Ok { resp: Response }
+    Missing
+    Error
+}
+
+priv fn db_fetch_file_inner(
+    mut store: Store,
+    key: str,
+    content_type: str,
+    api: bool,
+    want: u8,
+    accept_gz: bool,
+    cache: str,
+    timeout_ms: u64,
+) -> FileFetch needs { std.sys.Fs, std.sys.Clock, std.sys.Env, http.Client } {
+    let t0 = std.sys.Clock.now()
+    let got = store_get_sibling(mut store, key, want, accept_gz, timeout_ms)
+    match got {
+        .Found { data, enc, .. } => {
+            let r0 = Response.bytes(200, content_type, data, api).with_cache(cache).with_vary()
+            let r1 = if enc == 2 {
+                r0.with_encoding("br")
+            } else if enc == 1 {
+                r0.with_encoding("gzip")
+            } else {
+                r0
+            }
+            let r2 = db_with_timing(r1, t0, "db")
+            FileFetch.Ok { resp: r2 }
+        },
+        .NotFound => FileFetch.Missing,
+        .Error { .. } => FileFetch.Error,
+    }
+}
+
+priv fn db_file_response(
+    mut store: Store,
+    key: str,
+    content_type: str,
+    api: bool,
+    want: u8,
+    accept_gz: bool,
+    cache: str,
+    missing_status: u16,
+    missing_msg: str,
+    timeout_ms: u64,
+) -> Response needs { std.sys.Fs, std.sys.Clock, std.sys.Env, http.Client } {
+    match db_fetch_file_inner(mut store, key, content_type, api, want, accept_gz, cache, timeout_ms) {
+        .Ok { resp } => resp,
+        .Missing => json_error(missing_status, missing_msg),
+        .Error => json_error(503, "object store unavailable"),
+    }
+}
+
+pub fn db_derived_response(
+    mut store: Store,
+    rel: str,
+    content_type: str,
+    want: u8,
+    accept_gz: bool,
+    cache: str,
+    missing_status: u16,
+    missing_msg: str,
+    timeout_ms: u64,
+) -> Response needs { std.sys.Fs, std.sys.Clock, std.sys.Env, http.Client } {
+    let key = store_derived_rel(rel)
+    db_file_response(mut store, key, content_type, true, want, accept_gz, cache, missing_status, missing_msg, timeout_ms)
+}
+
+// ------------------------------------------------------------ tiles
+
+fn layer_seg_ok(s: str) -> bool {
+    if s.is_empty() || s.len() > 64 {
+        return false
+    }
+    if s == "." || s == ".." {
+        return false
+    }
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        let ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+            (c >= '0' && c <= '9') || c == '_' || c == '-'
+        if !ok {
+            return false
+        }
+    }
+    true
+}
+
+pub fn tile_level_ok(level: str) -> bool {
+    level == "country" || level == "region" || level == "city"
+}
+
+fn tile_digits(s: str, max_digits: u64) -> bool {
+    if s.is_empty() || s.len() > max_digits {
+        return false
+    }
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if c < '0' || c > '9' {
+            return false
+        }
+    }
+    true
+}
+
+pub fn tile_id_ok(level: str, tile: str) -> bool {
+    if level == "country" {
+        return tile == "0_0"
+    }
+    let parts = tile.split("_")
+    if parts.len() != 2 {
+        return false
+    }
+    let a = parts[0]
+    let b = parts[1]
+    if level == "region" {
+        if !a.starts_with("r") || !tile_digits(b, 1) {
+            return false
+        }
+        if a.len() != 2 || !tile_digits(a[1..], 1) {
+            return false
+        }
+        let ix = std.num.parse_u64(a[1..]) ?? 9
+        let iy = std.num.parse_u64(b) ?? 9
+        return ix <= 3 && iy <= 3
+    }
+    if level == "city" {
+        if !a.starts_with("c") || !tile_digits(b, 6) {
+            return false
+        }
+        if a.len() < 2 || !tile_digits(a[1..], 6) {
+            return false
+        }
+        return true
+    }
+    false
+}
+
+/// Strict parser for `/api/tiles/<layer...>/<level>/<tileId>`. Returns
+/// (layer, level, tileId) when valid; `.None` for malformed paths.
+pub fn parse_tile_route(path: str) -> Option<(str, str, str)> {
+    let prefix = "/api/tiles/"
+    if !path.starts_with(prefix) || path == "/api/tiles/catalog" {
+        return .None
+    }
+    let rest = path[prefix.len()..].clone()
+    let parts = rest.split("/")
+    let n = parts.len()
+    if n < 3 {
+        return .None
+    }
+    let level = parts[n - 2].clone()
+    let tile = parts[n - 1].clone()
+    if !tile_level_ok(level) || !tile_id_ok(level, tile) {
+        return .None
+    }
+    let layer = ""
+    for i in 0..n - 2 {
+        let seg = parts[i]
+        if !layer_seg_ok(seg) {
+            return .None
+        }
+        if i > 0 {
+            layer.push("/")
+        }
+        layer.push(seg)
+    }
+    if layer.is_empty() {
+        return .None
+    }
+    .Some((layer, level, tile))
+}
+
+fn db_path_exists(path: str) -> bool needs { std.sys.Fs } {
+    try {
+        std.sys.Fs.exists(path)?
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+}
+
+fn tile_legacy_serve(path: str, content_type: str, want: u8) -> Option<Response> needs { std.sys.Fs } {
+    serve_disk_path(path, content_type, true, want, CACHE_TILE_DB)
+}
+
+pub fn handle_tiles_catalog(mut srv: Server, want: u8, accept: str) -> Response needs { std.sys.Fs, std.sys.Clock, std.sys.Env, http.Client } {
+    let accept_gz = accepts_gzip(accept)
+    if store_is_legacy(srv.store) {
+        let candidates: [str; 2] = ["data/tiled/tiles/v1/catalog.json", "data/tiled/v1/catalog.json"]
+        for i in 0..candidates.len() {
+            let p = candidates[i]
+            let exists = db_path_exists(p)
+            if exists {
+                if tile_legacy_serve(p, "application/json; charset=utf-8", want) is .Some(r) {
+                    return r
+                }
+            }
+        }
+        return json_error(404, "tile catalog unavailable")
+    }
+    db_file_response(
+        mut srv.store,
+        "tiles/v1/catalog.json",
+        "application/json; charset=utf-8",
+        true,
+        want,
+        accept_gz,
+        CACHE_CATALOG_DB,
+        404,
+        "tile catalog unavailable",
+        DB_TILE_TIMEOUT_MS,
+    )
+}
+
+fn db_tile_ext_for(srv: Server, layer: str, level: str) -> Option<str> {
+    let k = "${layer}/${level}"
+    srv.store.tile_ext.get_cloned(k)
+}
+
+fn db_load_catalog_exts(mut store: Store) needs { std.sys.Fs, std.sys.Clock, std.sys.Env, http.Client } {
+    if store.catalog_exts_loaded {
+        return
+    }
+    store.catalog_exts_loaded = true
+    match store_get_raw(mut store, "tiles/v1/catalog.json", DB_SMALL_TIMEOUT_MS) {
+        .Found { data, .. } => {
+            let parsed: Option<bool> = try {
+                let root = std.json.Cursor.new(data)
+                let layers_it = root.field("layers")?
+                loop {
+                    let nf = layers_it.next_field()?
+                    if nf is .Some(f) {
+                        let layer = f.key_str()?
+                        let lv = f.value
+                        if lv.opt_str("ext")? is .Some(ext) {
+                            let e = ext.trim()
+                            if e == "json" || e == "bin" {
+                                store.tile_ext.insert("${layer}/country", e.clone())
+                                store.tile_ext.insert("${layer}/region", e.clone())
+                                store.tile_ext.insert("${layer}/city", e.clone())
+                            }
+                        }
+                    } else {
+                        break
+                    }
+                }
+                .Some(true)
+            } catch {
+                std.json.Bad { .. } => .None
+            }
+            let _ = parsed
+        },
+        _ => (),
+    }
+}
+
+pub fn handle_tile(
+    mut srv: Server,
+    layer: str,
+    level: str,
+    tile: str,
+    want: u8,
+    accept: str,
+) -> Response needs { std.sys.Fs, std.sys.Clock, std.sys.Env, http.Client } {
+    let accept_gz = accepts_gzip(accept)
+    let rel_base = "${layer}/${level}/${tile}"
+    if store_is_legacy(srv.store) {
+        let roots: [str; 2] = ["data/tiled/tiles/v1", "data/tiled/v1"]
+        for ri in 0..roots.len() {
+            let base = "${roots[ri]}/${rel_base}"
+            let bin_path = "${base}.bin"
+            let bin_exists = db_path_exists(bin_path)
+            if bin_exists {
+                if tile_legacy_serve(bin_path, "application/octet-stream", want) is .Some(r) {
+                    return r
+                }
+            }
+            let json_path = "${base}.json"
+            let json_exists = db_path_exists(json_path)
+            if json_exists {
+                if tile_legacy_serve(json_path, "application/json; charset=utf-8", want) is .Some(r) {
+                    return r
+                }
+            }
+        }
+        return json_error(404, "tile not found")
+    }
+    let db_base = "tiles/v1/${rel_base}"
+    db_load_catalog_exts(mut srv.store)
+    let known = db_tile_ext_for(srv, layer, level)
+    if known is .Some(ext) {
+        let is_json = ext == "json"
+        let key = "${db_base}.${ext}"
+        let missing_msg = "tile not found"
+        let r = db_file_response(
+            mut srv.store,
+            key,
+            if is_json { "application/json; charset=utf-8" } else { "application/octet-stream" },
+            true,
+            want,
+            accept_gz,
+            CACHE_TILE_DB,
+            404,
+            missing_msg,
+            DB_TILE_TIMEOUT_MS,
+        )
+        return r
+    }
+    // Unknown extension yet: probe .bin then .json (the first successful hit
+    // teaches the per-layer/level mapping).
+    match db_fetch_file_inner(mut srv.store, "${db_base}.bin", "application/octet-stream", true, want, accept_gz, CACHE_TILE_DB, DB_TILE_TIMEOUT_MS) {
+        .Ok { resp } => {
+            srv.store.tile_ext.insert("${layer}/${level}", "bin".clone())
+            return resp
+        },
+        .Error => return json_error(503, "object store unavailable"),
+        .Missing => (),
+    }
+    match db_fetch_file_inner(mut srv.store, "${db_base}.json", "application/json; charset=utf-8", true, want, accept_gz, CACHE_TILE_DB, DB_TILE_TIMEOUT_MS) {
+        .Ok { resp } => {
+            srv.store.tile_ext.insert("${layer}/${level}", "json".clone())
+            return resp
+        },
+        .Error => return json_error(503, "object store unavailable"),
+        .Missing => (),
+    }
+    json_error(404, "tile not found")
+}
+
+// ------------------------------------------------------------ live weather
+
+fn db_get_raw_str(mut store: Store, key: str, timeout_ms: u64) -> Option<str> needs { std.sys.Fs, std.sys.Clock, std.sys.Env, http.Client } {
+    match store_get_raw(mut store, key, timeout_ms) {
+        .Found { data, .. } => {
+            let txt: Option<str> = try {
+                .Some(std.bytes.to_str(data)?)
+            } catch {
+                std.Malformed { .. } => .None
+            }
+            txt
+        },
+        _ => .None,
+    }
+}
+
+pub fn db_signal_refresh() needs { std.sys.Fs } {
+    let _ = try {
+        std.sys.Fs.write_atomic("data/transit/tmp/writer-refresh.request", std.bytes.of_str("refresh"))?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+}
+
+pub fn db_weather_ptr_t(mut store: Store, timeout_ms: u64) -> WeatherReadyPtr needs { std.sys.Fs, std.sys.Clock, std.sys.Env, http.Client } {
+    match store_get_raw(mut store, "data/derived/live/weather/ready/current.json", timeout_ms) {
+        .Found { data, .. } => parse_weather_ready_ptr_bytes(data),
+        _ => WeatherReadyPtr.none(),
+    }
+}
+
+pub fn db_weather_ptr(mut store: Store) -> WeatherReadyPtr needs { std.sys.Fs, std.sys.Clock, std.sys.Env, http.Client } {
+    db_weather_ptr_t(mut store, DB_SMALL_TIMEOUT_MS)
+}
+
+pub fn db_temp_ptr_t(mut store: Store, timeout_ms: u64) -> TempReadyPtr needs { std.sys.Fs, std.sys.Clock, std.sys.Env, http.Client } {
+    match store_get_raw(mut store, "data/derived/live/temperature/ready/current.json", timeout_ms) {
+        .Found { data, .. } => parse_temp_ready_ptr_bytes(data),
+        _ => TempReadyPtr.none(),
+    }
+}
+
+pub fn db_temp_ptr(mut store: Store) -> TempReadyPtr needs { std.sys.Fs, std.sys.Clock, std.sys.Env, http.Client } {
+    db_temp_ptr_t(mut store, DB_SMALL_TIMEOUT_MS)
+}
+
+fn db_ready_dir(base: str, dir: str) -> str {
+    if dir.is_empty() { base.clone() } else { "${base}/${dir}" }
+}
+
+pub fn db_handle_weather_alerts(mut srv: Server, query: str, accept: str, now_epoch: u64) -> Response needs { std.sys.Fs, std.sys.Clock, std.sys.Env, http.Client } {
+    let _ = now_epoch
+    let force = query_is(query, "refresh", "1")
+    if force { db_signal_refresh() }
+    let ptr = db_weather_ptr(mut srv.store)
+    if !ptr.exists || !ptr.ready {
+        return json_error(503, "weather cache unavailable")
+    }
+    let base = db_ready_dir("data/derived/live/weather/ready", ptr.dir)
+    let want = choose_encoding(accept)
+    let r = db_file_response(
+        mut srv.store,
+        "${base}/alerts.json",
+        "application/json; charset=utf-8",
+        true,
+        want,
+        accepts_gzip(accept),
+        CACHE_DYNAMIC,
+        503,
+        "weather cache unavailable",
+        DB_SMALL_TIMEOUT_MS,
+    )
+    if r.status == 200 {
+        let r1 = with_gen_value(r, ptr.generation)
+        if force { r1.with_extra_header("X-Refreshing", "1") } else { r1 }
+    } else {
+        r
+    }
+}
+
+pub fn db_handle_weather_alert(mut srv: Server, id: str, accept: str) -> Response needs { std.sys.Fs, std.sys.Clock, std.sys.Env, http.Client } {
+    let ptr = db_weather_ptr(mut srv.store)
+    let base = db_ready_dir("data/derived/live/weather/ready", ptr.dir)
+    if !ptr.exists || !ptr.ready || !store_exists(mut srv.store, "${base}/alerts.json", DB_SMALL_TIMEOUT_MS) {
+        return json_error(503, "weather cache unavailable")
+    }
+    let hash = tr_hash_hex(id)
+    let want = choose_encoding(accept)
+    let r = db_file_response(
+        mut srv.store,
+        "${base}/alerts/${hash}.json",
+        "application/json; charset=utf-8",
+        true,
+        want,
+        accepts_gzip(accept),
+        CACHE_DYNAMIC,
+        404,
+        "alert not found",
+        DB_SMALL_TIMEOUT_MS,
+    )
+    if r.status == 200 { with_gen_value(r, ptr.generation) } else { r }
+}
+
+pub fn db_handle_weather_geometry(mut srv: Server, fill: bool, accept: str) -> Response needs { std.sys.Fs, std.sys.Clock, std.sys.Env, http.Client } {
+    let name = if fill { "fill.bin" } else { "borders.bin" }
+    let ptr = db_weather_ptr(mut srv.store)
+    let base = db_ready_dir("data/derived/live/weather/ready", ptr.dir)
+    let want = choose_encoding(accept)
+    let r = db_file_response(
+        mut srv.store,
+        "${base}/${name}",
+        "application/octet-stream",
+        true,
+        want,
+        accepts_gzip(accept),
+        CACHE_DYNAMIC,
+        503,
+        "weather cache unavailable",
+        DB_SMALL_TIMEOUT_MS,
+    )
+    if r.status == 200 { with_gen_value(r, ptr.generation) } else { r }
+}
+
+pub fn db_load_weather_cache(mut store: Store) -> WeatherCache needs { std.sys.Fs, std.sys.Clock, std.sys.Env, http.Client } {
+    let doc_opt = db_get_raw_str(mut store, "data/derived/live/weather/cache/alerts.json", DB_SMALL_TIMEOUT_MS)
+    if doc_opt is .None {
+        return WeatherCache.empty()
+    }
+    let doc = doc_opt ?? ""
+    let fill: Option<Vec<u8>> = match store_get_raw(mut store, "data/derived/live/weather/cache/fill.bin", DB_SMALL_TIMEOUT_MS) {
+        .Found { data, .. } => .Some(data),
+        _ => .None,
+    }
+    let borders: Option<Vec<u8>> = match store_get_raw(mut store, "data/derived/live/weather/cache/borders.bin", DB_SMALL_TIMEOUT_MS) {
+        .Found { data, .. } => .Some(data),
+        _ => .None,
+    }
+    if fill is .None || borders is .None {
+        return WeatherCache.empty()
+    }
+    let fill_bytes = fill ?? []
+    let borders_bytes = borders ?? []
+    if parse_smcg_header(fill_bytes) is .None || parse_smcg_header(borders_bytes) is .None {
+        return WeatherCache.empty()
+    }
+    let parsed: Option<WeatherCache> = try {
+        parse_cache_doc(doc)?
+    } catch {
+        std.json.Bad { .. } => .None,
+        std.Malformed { .. } => .None,
+    }
+    if parsed is .None {
+        return WeatherCache.empty()
+    }
+    let cache = parsed ?? WeatherCache.empty()
+    cache.fill = fill_bytes
+    cache.borders = borders_bytes
+    cache
+}
+
+// ------------------------------------------------------------ live temperature
+
+pub fn db_handle_temperature(mut srv: Server, query: str, accept: str, now_epoch: u64) -> Response needs { std.sys.Fs, std.sys.Clock, std.sys.Env, http.Client } {
+    let force = query_is(query, "refresh", "1")
+    if force { db_signal_refresh() }
+    let ptr = db_temp_ptr(mut srv.store)
+    if !ptr.exists || !ptr.ready {
+        return json_error(503, "temperature cache unavailable")
+    }
+    let stale = now_epoch > ptr.fetched_at_epoch && now_epoch - ptr.fetched_at_epoch > TEMP_TTL_SECONDS
+    let file = if stale { "summary-stale.json" } else { "summary-fresh.json" }
+    let base = db_ready_dir("data/derived/live/temperature/ready", ptr.dir)
+    let want = choose_encoding(accept)
+    let r = db_file_response(
+        mut srv.store,
+        "${base}/${file}",
+        "application/json; charset=utf-8",
+        true,
+        want,
+        accepts_gzip(accept),
+        CACHE_DYNAMIC,
+        503,
+        "temperature cache unavailable",
+        DB_SMALL_TIMEOUT_MS,
+    )
+    if r.status == 200 {
+        let r1 = with_gen_value(r, ptr.generation)
+        if force { r1.with_extra_header("X-Refreshing", "1") } else { r1 }
+    } else {
+        r
+    }
+}
+
+pub fn db_handle_temperature_stations(mut srv: Server, accept: str) -> Response needs { std.sys.Fs, std.sys.Clock, std.sys.Env, http.Client } {
+    let ptr = db_temp_ptr(mut srv.store)
+    let base = db_ready_dir("data/derived/live/temperature/ready", ptr.dir)
+    let want = choose_encoding(accept)
+    let r = db_file_response(
+        mut srv.store,
+        "${base}/stations.json",
+        "application/json; charset=utf-8",
+        true,
+        want,
+        accepts_gzip(accept),
+        CACHE_DYNAMIC,
+        503,
+        "temperature cache unavailable",
+        DB_SMALL_TIMEOUT_MS,
+    )
+    if r.status == 200 { with_gen_value(r, ptr.generation) } else { r }
+}
+
+pub fn db_handle_temperature_geometry(mut srv: Server, low: bool, accept: str) -> Response needs { std.sys.Fs, std.sys.Clock, std.sys.Env, http.Client } {
+    let name = if low { "fill_low.bin" } else { "fill.bin" }
+    let ptr = db_temp_ptr(mut srv.store)
+    let base = db_ready_dir("data/derived/live/temperature/ready", ptr.dir)
+    let want = choose_encoding(accept)
+    let r = db_file_response(
+        mut srv.store,
+        "${base}/${name}",
+        "application/octet-stream",
+        true,
+        want,
+        accepts_gzip(accept),
+        CACHE_DYNAMIC,
+        503,
+        "temperature cache unavailable",
+        DB_SMALL_TIMEOUT_MS,
+    )
+    if r.status == 200 { with_gen_value(r, ptr.generation) } else { r }
+}
+
+// ------------------------------------------------------------ live transit (GCS ready artifacts)
+
+fn db_parse_tr_pointer(bytes: [u8]) -> TrReadyPointer {
+    let parsed: Option<TrReadyPointer> = try {
+        let root = std.json.Cursor.new(bytes)
+        let gen = root.opt_u64("generation")? ?? 0
+        let dir = root.opt_str("dir")? ?? ""
+        let sr = root.opt_bool("static_ready")? ?? false
+        let vr = root.opt_bool("vehicles_ready")? ?? false
+        let tr = root.opt_bool("trips_ready")? ?? false
+        let ar = root.opt_bool("alerts_ready")? ?? false
+        let sm = root.opt_bool("summary_ready")? ?? false
+        .Some(TrReadyPointer {
+            exists: true,
+            generation: gen,
+            dir,
+            static_ready: sr,
+            vehicles_ready: vr,
+            trips_ready: tr,
+            alerts_ready: ar,
+            summary_ready: sm,
+        })
+    } catch {
+        std.json.Bad { .. } => .None
+    }
+    if parsed is .Some(p) { p } else { TrReadyPointer.none() }
+}
+
+fn db_tr_pointer(mut store: Store, city: str) -> TrReadyPointer needs { std.sys.Fs, std.sys.Clock, std.sys.Env, http.Client } {
+    let key = "data/derived/live/transit/ready/${city}/current.json"
+    match store_get_raw(mut store, key, DB_SMALL_TIMEOUT_MS) {
+        .Found { data, .. } => db_parse_tr_pointer(data),
+        _ => TrReadyPointer.none(),
+    }
+}
+
+fn db_tr_state_all() -> TransitState {
+    // Reader only needs the static city registry; non-empty key markers keep
+    // keyed cities (Vancouver/Ottawa/Montreal) listed without needing secrets.
+    transit_state_with_keys("reader", "reader", "reader")
+}
+
+fn db_tr_serve_opt(
+    mut store: Store,
+    key: str,
+    want: u8,
+    accept_gz: bool,
+    timeout_ms: u64,
+) -> FileFetch needs { std.sys.Fs, std.sys.Clock, std.sys.Env, http.Client } {
+    db_fetch_file_inner(mut store, key, "application/json; charset=utf-8", true, want, accept_gz, CACHE_DYNAMIC, timeout_ms)
+}
+
+fn db_tr_loading(city: str, kind: str) -> Response {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("city", city)
+    w.field_str("loading", "true")
+    w.field_str("error", "transit data loading")
+    w.end_object()
+    let _ = kind
+    Response.json_text(503, w.finish())
+}
+
+fn db_tr_loading_summary(city: str) -> Response {
+    let state = db_tr_state_all()
+    if transit_city_def(state, city) is .Some(def) {
+        let w = std.json.Writer.new()
+        w.begin_object()
+        tr_write_city_common(mut w, def)
+        w.field_str("city", city)
+        w.key("static")
+        w.begin_object()
+        w.field_bool("ready", false)
+        w.field_u64("stops_count", 0)
+        w.field_u64("routes_count", 0)
+        w.field_null("fetched_at")
+        w.field_bool("stale", false)
+        w.field_u64("ttl_s", TRANSIT_STATIC_TTL)
+        w.key("source_urls")
+        tr_write_str_array(mut w, def.static_urls)
+        w.field_str("error", "loading")
+        w.end_object()
+        w.key("live")
+        w.begin_object()
+        w.field_bool("configured", true)
+        w.field_null("last_updated")
+        w.field_bool("ok", false)
+        w.field_str("note", "loading")
+        w.end_object()
+        w.field_bool("loading", true)
+        w.end_object()
+        return Response.json_text(200, w.finish())
+    }
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("city", city)
+    w.field_bool("loading", true)
+    w.field_str("error", "transit data loading")
+    w.end_object()
+    Response.json_text(200, w.finish())
+}
+
+fn db_tr_loading_vehicles(city: str) -> Response {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("city", city)
+    w.field_str("updated", "")
+    w.field_str("fetched_at", "")
+    w.field_bool("stale", true)
+    w.key("vehicles")
+    w.begin_array()
+    w.end_array()
+    w.key("counts")
+    w.begin_object()
+    w.field_u64("total", 0)
+    w.key("by_mode")
+    w.begin_object()
+    w.end_object()
+    w.end_object()
+    w.key("notices")
+    w.begin_array()
+    w.str("loading live data")
+    w.end_array()
+    w.field_bool("loading", true)
+    w.end_object()
+    Response.json_text(200, w.finish())
+}
+
+fn db_tr_loading_alerts(city: str) -> Response {
+    let state = db_tr_state_all()
+    let supported = if transit_city_def(state, city) is .Some(def) { def.alerts_supported } else { false }
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("city", city)
+    w.field_str("updated", "")
+    w.field_str("fetched_at", "")
+    w.field_bool("stale", true)
+    w.field_bool("supported", supported)
+    w.key("alerts")
+    w.begin_array()
+    w.end_array()
+    w.field_u64("count", 0)
+    if supported {
+        w.key("notices")
+        w.begin_array()
+        w.str("loading live data")
+        w.end_array()
+    }
+    w.field_bool("loading", true)
+    w.end_object()
+    Response.json_text(200, w.finish())
+}
+
+fn db_bytes_slice(data: [u8], off: u64, len: u64) -> Vec<u8> {
+    if off > data.len() {
+        return []
+    }
+    let end = if len > data.len() - off { data.len() } else { off + len }
+    let b = std.bytes.Bytes.with_capacity(end - off)
+    b.push_bytes(data[off..end])
+    std.bytes.Bytes.into_vec(move b)
+}
+
+fn db_handle_tr_arrivals(
+    mut srv: Server,
+    city: str,
+    stop_id: str,
+    ptr: TrReadyPointer,
+    base: str,
+    accept: str,
+) -> Response needs { std.sys.Fs, std.sys.Clock, std.sys.Env, http.Client } {
+    if !ptr.static_ready {
+        return db_tr_loading(city, "arrivals")
+    }
+    let stops_idx_res = store_get_raw(mut srv.store, "${base}/stops.idx", DB_SMALL_TIMEOUT_MS)
+    let stops_idx_found = false
+    let stops_idx: Vec<u8> = []
+    match stops_idx_res {
+        .Found { data, .. } => {
+            stops_idx = data
+            stops_idx_found = true
+        },
+        _ => (),
+    }
+    if !stops_idx_found {
+        return json_error(404, "stop not found")
+    }
+    let hash = tr_hash_u64(stop_id)
+    let idx_view = stops_idx.view_linear()
+    let pos_opt = tr_find_index_record(idx_view, hash, 20)
+    if pos_opt is .None {
+        return json_error(404, "stop not found")
+    }
+    let pos = pos_opt ?? 0
+    let data_off = read_u64_le(idx_view, pos + 8)
+    let data_len = read_u32_le(idx_view, pos + 16).to_u64()
+    let stops_frag_opt: Option<Vec<u8>> = match store_get_raw(mut srv.store, "${base}/stops.frag", DB_TILE_TIMEOUT_MS) {
+        .Found { data, .. } => {
+            if data_off <= data.len() && data_len <= data.len() - data_off {
+                .Some(db_bytes_slice(data, data_off, data_len))
+            } else {
+                .None
+            }
+        },
+        _ => .None,
+    }
+    if stops_frag_opt is .None {
+        return json_error(404, "stop not found")
+    }
+    let stop_frag_bytes = stops_frag_opt ?? []
+    let stop_frag_opt_str: Option<str> = try {
+        .Some(std.bytes.to_str(stop_frag_bytes)?)
+    } catch {
+        std.Malformed { .. } => .None
+    }
+    if stop_frag_opt_str is .None {
+        return json_error(404, "stop not found")
+    }
+    let stop_frag = stop_frag_opt_str ?? ""
+    let enc = choose_encoding(accept)
+    let accept_gz = accepts_gzip(accept)
+    if ptr.trips_ready {
+        let arrivals_idx_opt: Option<Vec<u8>> = match store_get_raw(mut srv.store, "${base}/arrivals.idx", DB_SMALL_TIMEOUT_MS) {
+            .Found { data, .. } => .Some(data),
+            _ => .None,
+        }
+        if arrivals_idx_opt is .Some(adx) {
+            let aidx_view = adx.view_linear()
+            let apos_opt = tr_find_index_record(aidx_view, hash, 32)
+            if apos_opt is .Some(apos) {
+                let raw_off = read_u64_le(aidx_view, apos + 8)
+                let raw_len = read_u32_le(aidx_view, apos + 16).to_u64()
+                let gz_off = read_u64_le(aidx_view, apos + 20)
+                let gz_len = read_u32_le(aidx_view, apos + 28).to_u64()
+                let use_gz = (enc == 1 || (enc == 2 && accept_gz)) && gz_len > 0
+                let slice_opt: Option<Vec<u8>> = match store_get_raw(mut srv.store, "${base}/arrivals.bin", DB_TILE_TIMEOUT_MS) {
+                    .Found { data, .. } => {
+                        if use_gz {
+                            if gz_off <= data.len() && gz_len <= data.len() - gz_off {
+                                .Some(db_bytes_slice(data, gz_off, gz_len))
+                            } else {
+                                .None
+                            }
+                        } else if raw_off <= data.len() && raw_len <= data.len() - raw_off {
+                            .Some(db_bytes_slice(data, raw_off, raw_len))
+                        } else {
+                            .None
+                        }
+                    },
+                    _ => .None,
+                }
+                if slice_opt is .Some(data) {
+                    let r0 = Response.bytes(200, "application/json; charset=utf-8", data, true)
+                    if use_gz {
+                        return r0.with_encoding("gzip").with_vary()
+                    } else if accept_gz && r0.body.len() < 8192 {
+                        return gzip_dynamic(r0, true)
+                    } else {
+                        return r0
+                    }
+                }
+            }
+        }
+    }
+    let meta_frag = db_get_raw_str(mut srv.store, "${base}/trips-meta.json", DB_SMALL_TIMEOUT_MS) ?? ""
+    let body = std.bytes.Bytes.with_capacity(512)
+    body.push_str("{\"city\":\"")
+    body.push_str(city)
+    body.push_str("\",\"stop\":")
+    body.push_str(stop_frag)
+    if meta_frag.is_empty() {
+        body.push_str(",\"updated\":\"\",\"fetched_at\":\"\",\"stale\":true,\"arrivals\":[],\"count\":0,\"loading\":true")
+    } else {
+        body.push_str(",")
+        body.push_str(meta_frag)
+        body.push_str(",\"arrivals\":[],\"count\":0")
+    }
+    body.push_str("}")
+    Response.json_text(200, body.to_str() ?? "")
+}
+
+pub fn db_handle_transit_city(
+    mut srv: Server,
+    city: str,
+    action: str,
+    item: str,
+    force: bool,
+    now_epoch: u64,
+    accept: str,
+) -> Response needs { std.sys.Fs, std.sys.Clock, std.sys.Env, http.Client } {
+    if force { db_signal_refresh() }
+    let _ = now_epoch
+    let state = db_tr_state_all()
+    if transit_state_city_idx(state, city) is .None {
+        return json_error(404, "unknown city")
+    }
+    let ptr = db_tr_pointer(mut srv.store, city)
+    let want = choose_encoding(accept)
+    let accept_gz = accepts_gzip(accept)
+    let base = db_ready_dir("data/derived/live/transit/ready/${city}", ptr.dir.clone())
+    if action == "summary" {
+        if ptr.summary_ready {
+            if db_tr_serve_opt(mut srv.store, "${base}/summary.json", want, accept_gz, DB_SMALL_TIMEOUT_MS) is .Ok { resp } {
+                return resp
+            }
+        }
+        return db_tr_loading_summary(city)
+    }
+    if action == "vehicles" {
+        if ptr.vehicles_ready {
+            if db_tr_serve_opt(mut srv.store, "${base}/vehicles.json", want, accept_gz, DB_SMALL_TIMEOUT_MS) is .Ok { resp } {
+                return resp
+            }
+        }
+        return db_tr_loading_vehicles(city)
+    }
+    if action == "alerts" {
+        if ptr.alerts_ready {
+            if db_tr_serve_opt(mut srv.store, "${base}/alerts.json", want, accept_gz, DB_SMALL_TIMEOUT_MS) is .Ok { resp } {
+                return resp
+            }
+        }
+        return db_tr_loading_alerts(city)
+    }
+    if action == "alert" {
+        let supported = if transit_city_def(state, city) is .Some(def) { def.alerts_supported } else { false }
+        if !supported { return json_error(404, "alert not found") }
+        if !ptr.alerts_ready { return db_tr_loading(city, "alert") }
+        let hash = tr_hash_hex(item.clone())
+        return db_file_response(
+            mut srv.store,
+            "${base}/alerts/${hash}.json",
+            "application/json; charset=utf-8",
+            true,
+            want,
+            accept_gz,
+            CACHE_DYNAMIC,
+            404,
+            "alert not found",
+            DB_SMALL_TIMEOUT_MS,
+        )
+    }
+    if action == "stops" || action == "routes" {
+        if !ptr.static_ready { return db_tr_loading(city, action) }
+        let file = if action == "stops" { "stops.json" } else { "routes.json" }
+        return db_file_response(
+            mut srv.store,
+            "${base}/${file}",
+            "application/json; charset=utf-8",
+            true,
+            want,
+            accept_gz,
+            CACHE_DYNAMIC,
+            503,
+            "transit data loading",
+            DB_SMALL_TIMEOUT_MS,
+        )
+    }
+    if action == "route" {
+        if !ptr.static_ready { return db_tr_loading(city, "route") }
+        let hash = tr_hash_hex(item.clone())
+        return db_file_response(
+            mut srv.store,
+            "${base}/routes-detail/${hash}.json",
+            "application/json; charset=utf-8",
+            true,
+            want,
+            accept_gz,
+            CACHE_DYNAMIC,
+            404,
+            "route not found",
+            DB_SMALL_TIMEOUT_MS,
+        )
+    }
+    if action == "arrivals" {
+        return db_handle_tr_arrivals(mut srv, city, item, ptr, base, accept)
+    }
+    json_error(404, "not found")
+}
+
+pub fn db_handle_transit_cities(mut srv: Server) -> Response needs { std.sys.Fs, std.sys.Clock, std.sys.Env, http.Client } {
+    // Prefer a writer-published cities list if present (pins exact metadata);
+    // otherwise the static registry with all cities enabled.
+    if store_is_db(srv.store) {
+        if db_get_raw_str(mut srv.store, "data/derived/live/transit/cities.json", DB_SMALL_TIMEOUT_MS) is .Some(txt) {
+            return Response.json_text(200, txt)
+        }
+    }
+    tr_handle_cities(db_tr_state_all())
+}

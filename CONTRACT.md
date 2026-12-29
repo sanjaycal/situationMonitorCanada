@@ -2520,3 +2520,194 @@ deepest layer for census subdivisions when you zoom in all the way?"
   existing regression suites pass; rebuild dist + compress assets, docs updated,
   commit/push, CI image, data archive unchanged, Cloud Run redeployed and
   verified.
+
+## Addendum 30: 2026 Census Road Network File (RNF)
+
+User: "also can we use the census's road network file as well?" and later
+"and move all the data when streaming to the frontend into a tile based system
+for all of it".
+
+- Source: 2026 Census **Road Network File** (RNF), official Statistics Canada
+  ArcGIS REST service `https://geo.statcan.gc.ca/geo_wa/rest/services/2026/Road_Network_File/MapServer`
+  (also the generalized service `Generalized_Road_Network_File`). Layers 0–4
+  correspond to RANK 1–5 (highest to local streets); counts 22,526 / 40,644 /
+  95,143 / 247,670 / 1,839,142 (2,225,125 arcs). SR EPSG:3347, project to app
+  map space like other data. Fields include `NGD_UID`, `NAME`, `TYPE`, `DIR`,
+  address ranges, `CSDDGUID/UID/NAME/TYPE_L/R`, `PR...`, `RANK`, `CLASS`.
+  Licence Open Government Licence – Canada; credit "Statistics Canada, 2026
+  Road Network File". No data committed to git.
+- Replace the base-map ROADS layer data source (currently older NRN province
+  GeoPackages) with the 2026 Census RNF. Update road labels from RNF attributes
+  (same label schema: text, map-space x/y, angle, length; labels for major roads
+  ranks 1–3/4; local rank5 need not be labelled), base-map panel detail,
+  `/api/status` base-map detail ("StatCan 2026 RNF roads"), README, credits
+  (new Statistics Canada 2026 Road Network File row + source links/licence;
+  dynamic + static fallback credit counts updated), NOTICE. Existing base-map
+  ROADS/ROAD LABELS toggles and styling/palette stay; RNF roads stream through
+  the new tile system (Addendum 31), zoom/level-gated: country tiles use major
+  ranks only (RANK 1–2/3) for legibility, region tiles add more (RANK 1–3/4),
+  city tiles include street-level detail where present (RANK 1–5) — document
+  exact rank cut per level in catalog/README; simplify appropriately (≈10 m
+  city, coarser at region/country) and clip/assign to tiles; road labels tiled
+  too. Keep old `/api/base/geometry/roads` `/api/base/road-labels` compatible
+  via tile-backed/country buffers if needed for tests.
+- Data prep script `backend/scripts/prepare_rnf_2026.py` caches raw RNF under
+  `/tmp/opencode/rnf2026/` (not repo), writes canonical prepared files under
+  `backend/data/derived/rnf/` (or replaces `roads.bin`/`road_labels.json` only
+  if writer/tiler consumes them) and validation: counts per rank, geometry
+  validity, map-space alignment with base map, city probes (Toronto/Montreal/
+  Vancouver/Calgary/Ottawa etc pick/contain road segments), flattened line
+  buffers; report sizes. Because all frontend streaming becomes tiled, RNF
+  roads/labels are emitted as tiles by the tile builder (or writer pipeline)
+  and served from the GCS tile DB like all other layers.
+
+## Addendum 31: Tiled data plane + GCS DB with reader/writer Cloud Run services
+
+User: "and move all the data when streaming to the frontend into a tile based
+system for all of it, also set up the backend to be 2 servers, 1 that just
+loads from a db(say a gcs bucket) and 1 that writes the tiles to the db, and
+have them both be on Google cloud run, and the reader is able to answer the
+user instantly, and the writer spins up after a reader spins up and sends a
+"update this" signal to the writers endpoint"; "also don't forget to swarm it";
+"the tiles should have 1 main level that is all for Canada, 1 level for a say
+Alberta wide section, and a layer for the cities and whatnot like we already
+have and it shouldn't have the lowest level across all of Canada"; "also
+neither should have min instances set to 1, they should both be 0".
+
+### Tile scheme (3 levels, map space)
+
+Universe = app map extent `MAP_EXTENT = [-2680477.51, -2712066.03,
+2680477.61, 2712065.85]` (LCC map metres). Every layer catalog lists the levels
+it has; catalog carries grid definitions so frontend/backend compute tiles.
+
+1. **`country`** — one tile for all Canada: `tile_id = "0_0"`, bbox =
+   MAP_EXTENT. Used at country/continental overview zoom (one request per
+   layer; contains the full-layer overview buffer / RNF major ranks only).
+2. **`region`** — Alberta-wide sections: fixed **4 × 4 grid** over MAP_EXTENT
+   (tile ≈ 1,340 × 1,355 km), `tile_id = "r<ix>_<iy>"` with ix,iy 0..3,
+   bbox = extent cell (`dx=(maxx-minx)/4`, `dy=(maxy-miny)/4`). Only non-empty
+   tiles stored. Used for regional/province-scale zoom.
+3. **`city`** — city/detail level **only where cities are, NOT across all of
+   Canada**: reuse the existing census-block city grid origin `[-2700000,
+   -2800000]`, `tile_m = 30000` (30 km square cells, ids `"c<ix>_<iy>"`,
+   ix=floor((x-ox)/30000), iy=floor((y-oy)/30000), bbox cell). Generate city
+   tiles ONLY for cells intersecting a configured city coverage list derived
+   from the 8 existing city-water cities' `map_bbox` expanded by ~45 km
+   (`derived/city_water/index.json`: toronto, vancouver, victoria, montreal,
+   ottawa, calgary, edmonton, waterloo). No lowest-level tiles elsewhere in
+   Canada; the catalog lists city coverage boxes. Frontend requests city tiles
+   when viewport ≤ ~180 km and visible city tiles exist; otherwise uses
+   region tiles (or country tile when wider) — outside city coverage there is
+   no city level. (Census DB: retain its already-tiled detailed data for
+   coverage but expose it via the unified tile API/catalog; do not proliferate
+   new lowest-level tiles countrywide. If full 3-level DB region/country tiles
+   are impractical, catalog DB city coverage + country/region overview as
+   appropriate; document decisions.)
+- Tile content:
+  - Geometry tiles are SMCG buffers (raw, clipped/assigned per tile bbox;
+    duplicates harmless; lines clipped to tile + small margin; triangles
+    clipped to tile rect; map-space vertices; preserve original kinds/colours;
+    kind 17 census indigo, kind 11 roads etc). Every tile has `.br` and `.gz`
+    siblings. JSON tiles (road labels etc) also precompressed.
+  - **All layers streamed to the frontend become tile-based**: base
+    land/fill, land/fill-solid, coastline, lake shores, province borders,
+    rivers, roads (2026 RNF), road labels; election ridings fill/borders (both
+    2025/2021); weather fill/borders; temperature fill/fill-low; 2026 Census
+    boundaries for all levels (pr,car,er,fed,cd,ccs,csd,ada,da,db); city water
+    buffers/labels and transit static geometry/JSON as applicable; polls /
+    per-entity detail JSONs remain on-demand API artifacts stored in GCS DB
+    (small, not whole-map streams). Live weather/temperature/transit data must
+    continue working (writer refreshes them into the DB or equivalent; reader
+    never fetches external feeds/tiles itself except reading GCS). Determine
+    practical live-refresh handoff and document it; at minimum all static data
+    and map geometry streams are tiles from GCS.
+- **Layer catalog** `/api/tiles/catalog` (JSON, precompressed; also stored in
+  GCS `smc-db/tiles/v1/catalog.json`): `{version, generated_at, map_extent,
+  levels:{country:{...},region:{grid:4,...},city:{origin,tile_m,coverage:[
+  {id,bbox}...]}}, layers:{ "<layer>": {kind:7|8|..., levels:["country",
+  "region","city"], levels_available: {...}, url_template, ... } } }`.
+  Frontend fetches catalog once (on first map data request/layer enable, not
+  boot if no map data? boot needs base tiles, so once at map boot) and then
+  loads visible tiles per layer/level, caching per session (bounded LRU),
+  uploading multiple buffers into the appropriate WebGL layer (map.js must
+  support multi-buffer layers like censusBorder tiles). Labels/road labels are
+  tile JSONs fetched for visible tiles; client merges visible labels with
+  dedupe/culling. Progressive loading/error/retry states; no whole-country
+  geometry endpoints used by frontend anymore. Preserve existing interactions
+  (picking, selections, tooltips, census search/level chips/DB tiles/auto
+  deepest census, rotation, transit overlays etc) and regressions.
+
+### GCS database + reader + writer (2 Cloud Run services, both min-instances 0)
+
+- **Bucket DB**: existing bucket `situation-monitor-canada-bucket`; new prefix
+  `smc-db/` (objects public-read or reader authenticated; reader fetches via
+  HTTPS from `storage.googleapis.com`, no 565 MB archive download/extraction
+  at reader startup). Layout:
+  - `smc-db/tiles/v1/<layer>/<level>/<tile_id>.bin|.json` (+ `.br`/`.gz`);
+    catalog `smc-db/tiles/v1/catalog.json` (written last/atomically; version/
+    generation marker); Census DB existing tiles can live under the same
+    prefix (`census/db/...`).
+  - `smc-db/data/derived/...` for small on-demand API artifacts (election
+    meta/detail/pick, census meta/features/pick, weather/alerts JSONs,
+    temperature doc/stations, city water json, road labels if not tiled, etc)
+    plus live snapshots; reader loads needed objects lazily from GCS and
+    caches in memory. No secrets/keys in bucket.
+  - `smc-db/writer/status.json`: last update status/time/stats.
+- **Reader Cloud Run service** (`situationmonitorcanada`, existing public URL):
+  Blood server + frontend dist only. **Does not download/extract the data
+  archive or prepare tiles.** Answers immediately on cold start (server listens
+  at once; static shell instant). All `/api/...` data/tile requests read from
+  GCS DB (in-memory LRU cache; serve precompressed sibling negotiated; cache
+  headers; `Server-Timing` generation target ≤10 ms for cached responses; GCS
+  reads outside generation timing or measured separately). Keep `/api/status`
+  (ready based on DB manifests/objects, no long bootstrap), pick/feature
+  endpoints (lazy-load pick/features from GCS), `/api/tiles/...` routes,
+  legacy API routes backed by GCS artefacts (or tile-backed where geometry now
+  tiled). Memory modest, `--min-instances=0 --max-instances=1
+  --no-cpu-throttling --cpu-boost`, CPU 2, memory e.g. 1–2 GiB (document).
+  On startup send a fire-and-forget **“update this”** signal (HTTP request
+  with shared secret env, e.g. `POST {SMC_WRITER_URL}/internal/update`
+  header `X-SMC-Writer-Secret`) to the writer endpoint; must not block or
+  slow responses; retry/backoff; log outcome; don't leak secret. Keep API
+  keys for live feeds if any live path remains in reader; document.
+- **Writer Cloud Run service** (new service e.g. `situationmonitorcanada-writer`
+  in same project/region, `--min-instances=0 --max-instances=1
+  --no-cpu-throttling --cpu-boost`, 4 GiB/2 CPU, long request timeout):
+  endpoint `/internal/update` (secret-validated; `POST`/`GET`) wakes writer,
+  runs the **tile builder + RNF/all-layers stream + data artifact publisher**
+  and writes tiles/catalog/data to `smc-db/` in GCS; returns JSON status
+  (`{ok, generation, started_at, finished_at, tiles_written, ...}`); dedupes
+  concurrent requests; writes `writer/status.json`; `/healthz`. Writer must
+  actually generate/upload tiles (not just copy prebuilt tiles): source =
+  canonical prepared/source data archive in GCS (`SMC_SOURCE_URL` e.g.
+  updated `smc-data.tar.gz` / source objects) + live upstream feeds as needed;
+  build script included in image (Node preferred; Python only if installed in
+  image). Both reader and writer images can share one image with role env
+  (`SMC_SERVICE_ROLE=reader|writer` or entrypoint chooses writer when
+  `SMC_ROLE=writer-service`/env) — document; no data baked in image.
+  - Writer must be able to run end-to-end from an empty `smc-db/` when first
+    triggered (upload all tiles/catalog/data), and on later triggers refresh
+    tiles/data idempotently (overwrite + generation/catalog last, don't delete
+    unrelated objects). RNF source included in source archive/prep.
+  - Live weather/temperature/transit data: writer uploads refreshed
+    snapshots/tiles to DB on update; reader serves from DB. Handle live
+    freshness practically (e.g., writer background live worker while alive or
+    reader-triggered refresh signals) while keeping reader data reads from
+    GCS; document approach. Existing live transit/weather/temperature tests
+    must still pass locally.
+- **Deployment/CI/docs**: update Dockerfile/workflow as needed (image shared;
+  writer/reader roles; source data archive); README architecture/API/deploy
+  docs (2 services, tile levels, GCS DB, trigger, both min-instances 0);
+  CONTRACT this addendum; NOTICE/credits. Pack/upload canonical source/archive
+  to bucket (do not commit data). Create/update Cloud Run reader
+  (`situationmonitorcanada`) and writer (`situationmonitorcanada-writer`) both
+  `--min-instances=0 --max-instances=1 --no-cpu-throttling --cpu-boost`;
+  reader env writer URL/secret/bucket; writer env bucket/source/secret/API keys
+  via existing secret refs; deploy via digest. Verify live: reader cold start
+  instant `/api/status` + frontend shell, GCS tile requests, reader startup
+  triggers writer (writer logs status/updated catalog), all layers render
+  from tiles, RNF roads/labels, census DB/auto-deepest/rotation/transit/
+  weather/temp/elections work, latency/GCS caching, both min-instances 0,
+  regression suites + fresh browser QA. Note Cloud Run can't guarantee
+  background writer lifetime with min 0; ensure trigger/update path works
+  from cold reader and document status.

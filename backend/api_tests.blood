@@ -283,7 +283,7 @@ test "pick election parameter defaults to 2025 and rejects unknown ids" {
 }
 
 test "server loads pick indices for both elections" {
-    provide { std.sys.SystemFs } {
+    provide { std.sys.SystemFs, std.sys.Env.Fixed(std.sys.EnvMap.empty()) } {
         let srv = Server.load("../frontend/dist")
         // Same downtown Toronto point resolves in each election's boundaries.
         assert srv.pick_2025.pick(886138.0, -2442240.0) == .Some(35112)
@@ -330,9 +330,9 @@ test "generated road labels document has count and valid anchors" {
 }
 
 test "status sources carry group, map, label and kind fields" {
-    provide { std.sys.SystemFs, std.sys.Clock.Live } {
+    provide { std.sys.SystemFs, std.sys.Env.Fixed(std.sys.EnvMap.empty()), http.Client.Stub(http.ClientStubConfig.empty()), std.sys.Clock.Live } {
         let srv = Server.load("../frontend/dist")
-        let resp = handle_status(srv)
+        let resp = handle_status(mut srv)
         let doc = std.bytes.to_str(resp.body) ?? ""
         let root = std.json.Cursor.new(std.bytes.of_str(doc))
         let ok_opt = root.opt_bool("ok")?
@@ -686,7 +686,7 @@ fn cc_write_file(path: str, bytes: [u8]) needs { std.sys.Fs } fails { std.sys.Io
 }
 
 test "census 2026 endpoints: lazy load, pick, feature rings, features, borders, meta, errors" {
-    provide { std.sys.SystemFs, std.sys.Clock.Live } {
+    provide { std.sys.SystemFs, std.sys.Env.Fixed(std.sys.EnvMap.empty()), http.Client.Stub(http.ClientStubConfig.empty()), std.sys.Clock.Live } {
         let base = "data/transit/tmp/test-census-2026"
         tr_fs_remove_tree(base)
         std.sys.Fs.make_dir_all("${base}/cd")?
@@ -841,7 +841,7 @@ test "census 2026 endpoints: lazy load, pick, feature rings, features, borders, 
 
 
 test "census 2026 tiled level routes: lazy load, manifest, borders, features, pick, feature, tiled-full 404s" {
-    provide { std.sys.SystemFs, std.sys.Clock.Live } {
+    provide { std.sys.SystemFs, std.sys.Env.Fixed(std.sys.EnvMap.empty()), http.Client.Stub(http.ClientStubConfig.empty()), std.sys.Clock.Live } {
         let base = "data/transit/tmp/test-census-tiles-2026"
         tr_fs_remove_tree(base)
         std.sys.Fs.make_dir_all("${base}/db/tiles/3_4")?
@@ -955,5 +955,63 @@ test "census 2026 tiled level routes: lazy load, manifest, borders, features, pi
         assert (srv.handle("GET", "/api/census/2026/pick?level=db&x=5&y=5", "")).status == 404
         assert (srv.handle("GET", "/api/census/2026/feature/db/0", "")).status == 404
         tr_fs_remove_tree(base)
+    }
+}
+
+
+test "tile API paths: strict layer/level/tile validation" {
+    assert match_api("/api/tiles/catalog") is .TilesCatalog
+    if match_api("/api/tiles/base/land-fill/country/0_0") is .Tile { layer, level, tile } {
+        assert layer == "base/land-fill" && level == "country" && tile == "0_0"
+    } else {
+        assert false
+    }
+    if match_api("/api/tiles/elections/2025/ridings-fill/region/r3_2") is .Tile { layer, level, tile } {
+        assert layer == "elections/2025/ridings-fill" && level == "region" && tile == "r3_2"
+    } else {
+        assert false
+    }
+    if match_api("/api/tiles/census/2026/db/borders/city/c129_21") is .Tile { layer, level, tile } {
+        assert layer == "census/2026/db/borders" && level == "city" && tile == "c129_21"
+    } else {
+        assert false
+    }
+    if match_api("/api/tiles/base/road-labels/country/0_0") is .Tile { layer, level, tile } {
+        assert layer == "base/road-labels" && level == "country" && tile == "0_0"
+    } else {
+        assert false
+    }
+    assert match_api("/api/tiles/") is .Unknown
+    assert match_api("/api/tiles/catalog/extra") is .Unknown
+    assert match_api("/api/tiles/base/land-fill/planet/0_0") is .Unknown
+    assert match_api("/api/tiles/base/land-fill/Country/0_0") is .Unknown
+    assert match_api("/api/tiles/base/land-fill/country/1_0") is .Unknown
+    assert match_api("/api/tiles/base/land-fill/region/r4_0") is .Unknown
+    assert match_api("/api/tiles/base/land-fill/region/r0_4") is .Unknown
+    assert match_api("/api/tiles/base/land-fill/region/0_0") is .Unknown
+    assert match_api("/api/tiles/base/land-fill/city/c_1") is .Unknown
+    assert match_api("/api/tiles/base/land-fill/city/c1_") is .Unknown
+    assert match_api("/api/tiles/base/land-fill/city/0_0") is .Unknown
+    assert match_api("/api/tiles/base/land-fill/country/0_0/extra") is .Unknown
+    assert match_api("/api/tiles/base//country/0_0") is .Unknown
+    assert match_api("/api/tiles/../etc/country/0_0") is .Unknown
+    assert match_api("/api/tiles/base/land.fill/country/0_0") is .Unknown
+    assert match_api("/api/tiles") is .Unknown
+    assert match_api("/api/tilesX") is .Unknown
+}
+
+test "reader writer trigger helper self-test (mock writer endpoint)" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess } {
+        let cmd = std.sys.command("node")
+        std.sys.arg(mut cmd, "scripts/reader_start_trigger.mjs")
+        std.sys.arg(mut cmd, "--self-test")
+        std.sys.timeout(mut cmd, 30_000_000_000)
+        let out = std.sys.Process.run_status(cmd)?
+        let ok = match out.status {
+            .Code { code } => code == 0,
+            _ => false,
+        }
+        assert ok
+        assert out.stdout.contains("self-test ok")
     }
 }

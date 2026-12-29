@@ -4,6 +4,13 @@
 set -eu
 cd "$(dirname "$0")"
 
+role="${SMC_SERVICE_ROLE:-${SMC_ROLE:-reader}}"
+case "$role" in
+    writer|writer-service|writer_service)
+        exec node backend/scripts/writer_server.mjs "$@"
+        ;;
+esac
+
 if [ ! -f frontend/dist/index.html ]; then
     echo ">> building frontend"
     (cd frontend && npm install && npm run build)
@@ -16,8 +23,22 @@ echo ">> compressing static assets"
 (cd backend && node scripts/compress_assets.mjs)
 
 cd backend
-# Background worker roles (pure artifact server + separate fetch/refresh workers).
-if [ "${SMC_ROLE:-}" = "" ]; then
+if [ -n "${SMC_WRITER_URL:-}" ]; then
+    node scripts/reader_start_trigger.mjs --watch-file data/transit/tmp/writer-refresh.request &
+fi
+
+# Legacy local-disk mode starts the fetch/refresh worker supervisors. GCS/SMC_DB_DIR
+# modes skip them (writer publishes live snapshots; reader reads from the DB).
+db_mode=0
+if [ -n "${SMC_DB_DIR:-}" ] || [ -n "${SMC_GCS_BASE_URL:-}" ]; then
+    db_mode=1
+fi
+case "${SMC_GCS_ENABLED:-}" in
+    ""|0|false|off|no) ;;
+    *) db_mode=1 ;;
+esac
+
+if [ "$db_mode" = "0" ] && [ "${SMC_ROLE:-}" = "" ]; then
     mkdir -p data/transit/tmp
     # Clean stale worker/supervisor/fetcher processes from a previous run.
     for f in supervisor-transit.pid supervisor-refresh.pid worker-transit.pid worker-refresh.pid prefetch.pid; do

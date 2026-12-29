@@ -37,6 +37,7 @@
     featureDisplayName,
     ringsBbox
   } from './lib/census.js'
+  import { TileManager, tileLayerSpec } from './lib/tiles.js'
   import {
     isRailish,
     modeColour,
@@ -118,11 +119,32 @@
   let labelsFailed = $state(false)
   let labelsReady = $state(false)
   let landSolidPromise = null
-  let landSolidBufferRef = null
   let riversPromise = null
   let roadsPromise = null
   let labelsPromise = null
   let deferredStarted = false
+  // Unified tiled data plane (Addenda 30–31): one catalog + tile manager
+  // shared by the base map, elections, weather, temperature and census
+  // boundaries. `tileStatus` mirrors the manager's aggregate status for a
+  // subtle loading/error indicator; `tileCaps` is the set of layer names the
+  // catalog advertises.
+  let tileMan = null
+  let tileCatalogReady = $state(false)
+  let tileCatalogError = $state('')
+  let tileCaps = $state({})
+  let tileStatus = $state({
+    ready: false,
+    catalogError: '',
+    generatedAt: null,
+    active: 0,
+    loading: 0,
+    failed: 0,
+    loaded: 0,
+    error: '',
+    layers: {}
+  })
+  let tileSyncTimer = null
+  let tileSyncLastRun = 0
   // Highway label anchors sorted by road length desc (plain, non-reactive).
   let roadLabels = []
   let labelCanvasEl = $state(null)
@@ -148,11 +170,9 @@
   let loadedEid = $state(null)
   let electionLoading = $state(false)
   let electionError = $state('')
-  const geoCache = new Map() // eid -> { fill, borders } (filled progressively)
   const metaPromises = new Map() // eid -> Promise<meta>
-  const fillPromises = new Map() // eid -> Promise<ArrayBuffer>
-  const borderPromises = new Map() // eid -> Promise<ArrayBuffer>
   let electionSeq = 0
+  let electionTileEid = null // eid whose riding tile layers are active
 
   let selectedEd = $state(null)
   let detail = $state(null)
@@ -203,13 +223,14 @@
   let tempHover = $state(null) // station shown in the tooltip
   let tempHoverPos = $state({ x: 0, y: 0 })
   let tempSeq = 0
-  let tempFillBuffer = null // full-res fill cache
-  let tempLowBuffer = null // coarse fill cache
-  let tempFillUrl = ''
-  let tempLowUrl = ''
-  let tempAppliedKind = '' // 'low' | 'full' currently uploaded (for this load)
+  // Temperature tile layers (coarse fill-low then full fill, tiled like all
+  // other streamed geometry; cached server-side and in the tile manager LRU).
+  const TEMP_LOW_TILE = 'temperature/fill-low'
+  const TEMP_FULL_TILE = 'temperature/fill'
+  let tempLowLoaded = false
+  let tempFullLoaded = false
+  let tempAppliedKind = '' // 'low' | 'full' currently available (for field notices)
   let tempAppliedSeq = -1
-  let tempMapRef = null // renderer that currently holds the temperature VBO
   let tempRefreshInflight = null // shared ?refresh=1 pipeline promise (SWR + explicit)
 
   // --- live transit state (Addendum 13; lazy on layer enable, zoom-staged)
@@ -250,8 +271,8 @@
   let censusBordersLevel = $state(null)
   let censusBordersLoading = $state(false)
   let censusBordersError = $state('')
-  const censusBorderCache = new Map() // level -> ArrayBuffer
-  const censusBorderPromises = new Map() // level -> Promise<ArrayBuffer>
+  let censusBordersSeq = 0
+  let censusTileLayerActive = null // non-DB census border tile layer current name
   let censusFeatures = $state(null)
   let censusFeaturesLevel = $state(null)
   let censusFeaturesLoading = $state(false)
@@ -346,11 +367,21 @@
   const mapRotated = $derived(Math.min(mapRotationDeg, 360 - mapRotationDeg) > 0.4)
   // Lazy layers are "available" until a fetch actually fails (disabled n/a);
   // baseLoading marks in-flight fetches so toggles show a loading state.
+  // Tiled layers are only available when the catalog advertises them.
   const baseAvailability = $derived({
     lakes: baseReady,
-    rivers: riversReady || !riversFailed,
-    roads: roadsReady || !roadsFailed,
-    labels: labelsReady || !labelsFailed
+    rivers:
+      tileCatalogReady &&
+      !!tileCaps['base/rivers'] &&
+      (riversReady || !riversFailed),
+    roads:
+      tileCatalogReady &&
+      !!tileCaps['base/roads'] &&
+      (roadsReady || !roadsFailed),
+    labels:
+      tileCatalogReady &&
+      !!tileCaps['base/road-labels'] &&
+      (labelsReady || !labelsFailed)
   })
   const baseLoading = $derived({
     lakes: landSolidLoading || (baseLayers.lakes === false && !landSolidReady && !landSolidFailed),
@@ -365,6 +396,35 @@
     rivers: baseLayers.rivers && riversReady,
     roads: baseLayers.roads && roadsReady,
     labels: baseLayers.labels && labelsReady && baseLayers.roads && roadsReady
+  })
+  const baseTileStatus = $derived.by(() => {
+    const st = tileStatus
+    if (!st?.ready) return null
+    let loading = 0
+    let failed = 0
+    let loaded = 0
+    let wanted = 0
+    let error = ''
+    const names = [
+      'base/land-fill',
+      'base/land-fill-solid',
+      'base/coastline',
+      'base/lake-shores',
+      'base/province-borders',
+      'base/rivers',
+      'base/roads',
+      'base/road-labels'
+    ]
+    for (const n of names) {
+      const l = st.layers?.[n]
+      if (!l) continue
+      loading += l.loading || 0
+      failed += l.failed || 0
+      loaded += l.loaded || 0
+      wanted += l.wanted || 0
+      if (l.error && !error) error = l.error
+    }
+    return { loading, failed, loaded, wanted, error }
   })
   // Rings for the top overlay outlines (map space). The hovered-poll rings are
   // plain state (null when no poll is hovered) and are offset by hoverCenter.
@@ -640,6 +700,203 @@
     }, 6000)
   }
 
+  // --------------------------------------------------- tiled data plane
+
+  function ensureLandMask() {
+    if (!landMask) landMask = new LandMaskRenderer()
+    return landMask
+  }
+
+  let tileTargetObj = null
+  function tileTargetAdapter() {
+    if (tileTargetObj) return tileTargetObj
+    tileTargetObj = {
+      setTileBuffer(group, key, buf, kind, mode) {
+        if (!map) throw new Error('map is not ready')
+        map.setTileBuffer(group, key, buf, kind, mode)
+        if (group === 'landFill' || group === 'landSolid') {
+          try {
+            ensureLandMask().setTileBuffer(group === 'landFill' ? 'fill' : 'solid', key, buf)
+          } catch {
+            // outline clipping mask is optional
+          }
+        }
+      },
+      removeTileBuffer(group, key) {
+        map?.removeTileBuffer(group, key)
+        if (group === 'landFill' || group === 'landSolid') {
+          try {
+            landMask?.removeTileBuffer(group === 'landFill' ? 'fill' : 'solid', key)
+          } catch {
+            // ignore
+          }
+        }
+      },
+      clearTileBuffers(group) {
+        map?.clearTileBuffers(group)
+        if (group === 'landFill' || group === 'landSolid') {
+          try {
+            landMask?.clearTileBuffers(group === 'landFill' ? 'fill' : 'solid')
+          } catch {
+            // ignore
+          }
+        }
+      }
+    }
+    return tileTargetObj
+  }
+
+  function handleTileCatalog(cat) {
+    tileCatalogReady = true
+    tileCatalogError = ''
+    const caps = {}
+    for (const name of Object.keys(cat?.layers ?? {})) caps[name] = true
+    tileCaps = caps
+  }
+
+  function handleTileStatus(st) {
+    tileStatus = st
+    if (st?.catalogError) tileCatalogError = st.catalogError
+    if (st?.ready) tileCatalogReady = true
+    // Mirror the active non-DB census tile layer status into the census
+    // panel's loading/error fields (DB tiled levels keep their own flow).
+    if (hasCensusLayer && !censusTiled && censusTileLayerActive) {
+      const ls = st?.layers?.[censusTileLayerActive]
+      if (ls) {
+        if (ls.missing) {
+          censusBordersLoading = false
+          censusBordersError = ls.error || 'tile layer unavailable'
+        } else {
+          censusBordersLoading = ls.loading > 0
+          if (ls.failed > 0) {
+            censusBordersError =
+              ls.error || `${ls.failed} ${ls.failed === 1 ? 'tile' : 'tiles'} failed`
+          } else if (ls.loading === 0 && ls.settled) {
+            censusBordersError = ''
+            censusBordersLevel = censusLevel
+          }
+        }
+      }
+    }
+  }
+
+  function handleTileLabels(layerName, labels) {
+    if (layerName !== 'base/road-labels') return
+    const raw = Array.isArray(labels) ? labels : []
+    const seen = new Set()
+    const next = []
+    for (const l of raw) {
+      if (!l || typeof l.text !== 'string' || !l.text.trim()) continue
+      const x = Number(l.x)
+      const y = Number(l.y)
+      const angle = Number(l.angle)
+      if (!Number.isFinite(x) || !Number.isFinite(y) || !Number.isFinite(angle)) continue
+      const text = l.text.trim().toUpperCase()
+      const length = Number(l.length) || 0
+      const dedupe = `${text}|${x.toFixed(1)}|${y.toFixed(1)}|${angle.toFixed(2)}`
+      if (seen.has(dedupe)) continue
+      seen.add(dedupe)
+      next.push({ text, x, y, angle, length })
+    }
+    next.sort((a, b) => b.length - a.length)
+    roadLabels = next
+    labelWidths.clear()
+    drawOverlay()
+  }
+
+  function ensureTileManager() {
+    if (tileMan) return tileMan
+    tileMan = new TileManager({
+      getTarget: () => (map && mapUp ? tileTargetAdapter() : null),
+      onLabels: handleTileLabels,
+      onStatus: handleTileStatus,
+      onCatalog: handleTileCatalog
+    })
+    return tileMan
+  }
+
+  async function ensureTileCatalog({ force = false } = {}) {
+    const man = ensureTileManager()
+    try {
+      const cat = await man.ensureCatalog({ force })
+      tileCatalogReady = true
+      tileCatalogError = ''
+      return cat
+    } catch (err) {
+      tileCatalogError = errorText(err)
+      throw err
+    }
+  }
+
+  function setTileActive(name, active) {
+    const spec = tileLayerSpec(name)
+    if (!spec) return false
+    ensureTileManager().setLayerActive(name, active, spec)
+    return true
+  }
+
+  function syncTilesNow() {
+    if (!tileMan || !map || !mapUp) return
+    const W = map.W
+    const H = map.H
+    const view = map.view
+    if (!(W > 0) || !(H > 0) || !(view?.scale > 0)) return
+    tileMan.sync(view, W, H)
+  }
+
+  function scheduleTiles() {
+    if (!tileMan || !mapUp || !map) return
+    if (tileSyncTimer) return
+    const now = typeof performance !== 'undefined' ? performance.now() : Date.now()
+    const delay = Math.max(0, 110 - (now - tileSyncLastRun))
+    tileSyncTimer = setTimeout(() => {
+      tileSyncTimer = null
+      tileSyncLastRun = typeof performance !== 'undefined' ? performance.now() : Date.now()
+      syncTilesNow()
+    }, delay)
+  }
+
+  function deactivateTileLayer(name) {
+    const spec = tileLayerSpec(name)
+    if (tileMan && spec) tileMan.setLayerActive(name, false, spec)
+    if (name === 'base/road-labels') {
+      labelsPromise = null
+      labelsLoading = false
+      labelsReady = false
+      labelsFailed = false
+      roadLabels = []
+      labelWidths.clear()
+      drawOverlay()
+    } else if (name === 'base/rivers') {
+      riversPromise = null
+      riversReady = false
+    } else if (name === 'base/roads') {
+      roadsPromise = null
+      roadsReady = false
+    } else if (name === 'base/land-fill-solid') {
+      landSolidPromise = null
+      landSolidReady = false
+    }
+  }
+
+  function retryBaseTiles() {
+    if (!tileMan) return
+    for (const name of [
+      'base/land-fill',
+      'base/land-fill-solid',
+      'base/coastline',
+      'base/lake-shores',
+      'base/province-borders',
+      'base/rivers',
+      'base/roads',
+      'base/road-labels'
+    ]) {
+      if (tileMan.isLayerActive(name)) tileMan.retryLayer(name)
+    }
+    syncTilesNow()
+    drawOverlay()
+  }
+
   // -------------------------------------------------------------- base prefs
 
   function readBasePrefs() {
@@ -677,156 +934,163 @@
     drawOverlay()
   }
 
-  // ---- lazy base layer fetchers (first use / persisted ON after first paint) ----
+  // ---- lazy base tile layers (first use / persisted ON after first paint) ----
+  // At boot only land-fill + coastline/lake-shores/province-borders are
+  // active; land-fill-solid, rivers, roads and road labels stay inactive
+  // until toggled on (or a persisted preference schedules them after the
+  // first paint). Road labels only load while ROADS and ROAD LABELS are both on.
 
-  /** land/fill-solid — needed the first time LAKES is switched off. */
+  /** base/land-fill-solid — needed the first time LAKES is switched off. */
   function ensureLandSolid() {
-    if (landSolidReady || landSolidPromise) return landSolidPromise
+    if (landSolidPromise) return landSolidPromise
+    if (landSolidReady && tileMan?.isLayerActive('base/land-fill-solid')) {
+      return Promise.resolve(true)
+    }
     landSolidLoading = true
     landSolidFailed = false
-    const fallback = () => {
-      landSolidPromise = null
-      landSolidLoading = false
-      landSolidFailed = true
-      // Keep the lakes-on base drawn and revert the preference.
-      if (baseLayers.lakes === false) {
-        baseLayers = { ...baseLayers, lakes: true }
-        persistBasePrefs()
-      }
-      applyBaseLayers()
-    }
-    landSolidPromise = api
-      .landFillSolid()
-      .then((buf) => {
-        landSolidPromise = null
-        landSolidLoading = false
-        if (!mapUp || !map) return
-        try {
-          map.setLandSolid(buf)
-          landMask?.setLandSolid(buf)
-          landSolidBufferRef = buf
-          landSolidReady = true
-          landSolidFailed = false
-          applyBaseLayers()
-        } catch {
-          fallback()
+    landSolidPromise = (async () => {
+      try {
+        await ensureTileCatalog()
+        if (!mapUp || !map) throw new Error('map not ready')
+        setTileActive('base/land-fill-solid', true)
+        syncTilesNow()
+        const res = await tileMan.waitForLayer('base/land-fill-solid')
+        if (!mapUp || !map) return false
+        if (!res.ok) throw new Error(res.error || 'solid land tiles unavailable')
+        landSolidReady = true
+        landSolidFailed = false
+        applyBaseLayers()
+        return true
+      } catch {
+        landSolidFailed = true
+        // Keep the lakes-on base drawn and revert the preference.
+        if (baseLayers.lakes === false) {
+          baseLayers = { ...baseLayers, lakes: true }
+          persistBasePrefs()
         }
-      })
-      .catch(fallback)
+        applyBaseLayers()
+        return false
+      } finally {
+        landSolidLoading = false
+        landSolidPromise = null
+      }
+    })()
     return landSolidPromise
   }
 
-  /** Major rivers layer (lazy; fetched on first RIVERS-on). */
+  /** Major rivers tile layer (lazy; loaded on first RIVERS-on). */
   function ensureRivers() {
-    if (riversReady || riversPromise) return riversPromise
+    if (riversPromise) return riversPromise
+    if (riversReady && tileMan?.isLayerActive('base/rivers')) return Promise.resolve(true)
     riversLoading = true
     riversFailed = false
-    riversPromise = api
-      .rivers()
-      .then((buf) => {
-        riversPromise = null
-        riversLoading = false
-        if (!mapUp || !map) return
-        try {
-          map.setRiversGeometry(buf)
-          riversReady = true
-          riversFailed = false
-        } catch {
-          riversFailed = true
-        }
+    riversPromise = (async () => {
+      try {
+        await ensureTileCatalog()
+        if (!mapUp || !map) throw new Error('map not ready')
+        setTileActive('base/rivers', true)
+        syncTilesNow()
+        const res = await tileMan.waitForLayer('base/rivers')
+        if (!res.ok) throw new Error(res.error || 'river tiles unavailable')
+        riversReady = true
+        riversFailed = false
         applyBaseLayers()
-      })
-      .catch(() => {
-        riversPromise = null
-        riversLoading = false
+        return true
+      } catch {
         riversFailed = true
+        riversReady = false
         applyBaseLayers()
-      })
+        return false
+      } finally {
+        riversLoading = false
+        riversPromise = null
+      }
+    })()
     return riversPromise
   }
 
-  function ingestRoadLabels(labelsDoc) {
-    if (labelsDoc && Array.isArray(labelsDoc.labels)) {
-      roadLabels = labelsDoc.labels
-        .filter(
-          (l) =>
-            l &&
-            typeof l.text === 'string' &&
-            l.text.trim() &&
-            Number.isFinite(l.x) &&
-            Number.isFinite(l.y) &&
-            Number.isFinite(l.angle)
-        )
-        .map((l) => ({
-          text: l.text.trim().toUpperCase(),
-          x: l.x,
-          y: l.y,
-          angle: l.angle,
-          length: Number(l.length) || 0
-        }))
-        .sort((a, b) => b.length - a.length)
-      labelsReady = roadLabels.length > 0
-      labelWidths.clear()
-    } else {
-      roadLabels = []
-      labelsReady = false
-    }
-  }
-
-  /** Highway label anchors (lazy; fetched together with ROADS). */
+  /** 2026 RNF road-label tile layer (lazy; only while ROADS + LABELS on). */
   function ensureRoadLabels() {
-    if (labelsReady || labelsPromise) return labelsPromise
+    if (labelsPromise) return labelsPromise
+    if (labelsReady && tileMan?.isLayerActive('base/road-labels')) {
+      return Promise.resolve(true)
+    }
     labelsLoading = true
     labelsFailed = false
-    labelsPromise = api
-      .roadLabels()
-      .then((doc) => {
-        labelsPromise = null
+    labelsPromise = (async () => {
+      try {
+        await ensureTileCatalog()
+        if (!mapUp || !map) throw new Error('map not ready')
+        if (!baseLayers.roads || !baseLayers.labels) throw new Error('labels inactive')
+        if (!tileMan.hasCatalogLayer('base/road-labels')) {
+          throw new Error('road labels tile layer unavailable')
+        }
+        setTileActive('base/road-labels', true)
+        syncTilesNow()
+        const res = await tileMan.waitForLayer('base/road-labels')
+        if (
+          !baseLayers.roads ||
+          !baseLayers.labels ||
+          !tileMan.isLayerActive('base/road-labels')
+        ) {
+          return false
+        }
+        if (!res.ok) throw new Error(res.error || 'road label tiles unavailable')
+        labelsReady = true
+        labelsFailed = false
         labelsLoading = false
-        ingestRoadLabels(doc)
-        labelsFailed = !labelsReady
         drawOverlay()
-      })
-      .catch(() => {
-        labelsPromise = null
-        labelsLoading = false
-        labelsFailed = true
-        roadLabels = []
+        return true
+      } catch {
+        const stillOn =
+          baseLayers.roads && baseLayers.labels && tileMan?.isLayerActive('base/road-labels')
         labelsReady = false
+        labelsFailed = !!stillOn
+        labelsLoading = false
+        if (!stillOn) {
+          roadLabels = []
+          labelWidths.clear()
+        }
         drawOverlay()
-      })
+        return false
+      } finally {
+        labelsPromise = null
+      }
+    })()
     return labelsPromise
   }
 
-  /** Highways & major roads layer (lazy; fetched on first ROADS-on, together
-   *  with the road-label anchors). */
+  /** 2026 RNF streets & highways tile layer (lazy; loaded on first ROADS-on,
+   *  together with the road-label tiles when ROAD LABELS is on). */
   function ensureRoads() {
-    if (roadsReady) return roadsPromise
-    ensureRoadLabels()
     if (roadsPromise) return roadsPromise
+    if (roadsReady && tileMan?.isLayerActive('base/roads')) return Promise.resolve(true)
     roadsLoading = true
     roadsFailed = false
-    roadsPromise = api
-      .roads()
-      .then((buf) => {
-        roadsPromise = null
-        roadsLoading = false
-        if (!mapUp || !map) return
-        try {
-          map.setRoadsGeometry(buf)
-          roadsReady = true
-          roadsFailed = false
-        } catch {
-          roadsFailed = true
-        }
+    const labelsP = baseLayers.labels ? ensureRoadLabels() : null
+    if (labelsP) labelsP.catch(() => {})
+    roadsPromise = (async () => {
+      try {
+        await ensureTileCatalog()
+        if (!mapUp || !map) throw new Error('map not ready')
+        setTileActive('base/roads', true)
+        syncTilesNow()
+        const res = await tileMan.waitForLayer('base/roads')
+        if (!res.ok) throw new Error(res.error || 'road tiles unavailable')
+        roadsReady = true
+        roadsFailed = false
         applyBaseLayers()
-      })
-      .catch(() => {
-        roadsPromise = null
-        roadsLoading = false
+        return true
+      } catch {
         roadsFailed = true
+        roadsReady = false
         applyBaseLayers()
-      })
+        return false
+      } finally {
+        roadsLoading = false
+        roadsPromise = null
+      }
+    })()
     return roadsPromise
   }
 
@@ -841,8 +1105,9 @@
   }
 
   /** Toggle LAKES / RIVERS / ROADS / ROAD LABELS. Persists the preference and
-   *  marks the map dirty (no refit). Lazy layers start fetching on first use
-   *  and show a loading state on the toggle; unavailable layers ignore
+   *  marks the map dirty (no refit). Lazy tile layers start fetching on first
+   *  use and show a loading state on the toggle; inactive layers are
+   *  deactivated so they stop requesting tiles; unavailable layers ignore
    *  clicks. */
   function toggleBaseLayer(name) {
     if (name !== 'lakes' && name !== 'rivers' && name !== 'roads' && name !== 'labels') return
@@ -857,17 +1122,28 @@
       } else {
         baseLayers = { ...baseLayers, lakes: true }
         persistBasePrefs()
+        deactivateTileLayer('base/land-fill-solid')
         applyBaseLayers()
       }
       return
     }
     if (baseAvailability[name] !== true) return
-    if (name === 'labels' && !labelsReady) return
     const next = !baseLayers[name]
     baseLayers = { ...baseLayers, [name]: next }
     persistBasePrefs()
-    if (name === 'rivers' && next && !riversReady) ensureRivers()
-    if (name === 'roads' && next && !roadsReady) ensureRoads()
+    if (name === 'rivers') {
+      if (next) ensureRivers()
+      else deactivateTileLayer('base/rivers')
+    } else if (name === 'roads') {
+      if (next) ensureRoads()
+      else {
+        deactivateTileLayer('base/roads')
+        deactivateTileLayer('base/road-labels')
+      }
+    } else if (name === 'labels') {
+      if (next) ensureRoadLabels()
+      else deactivateTileLayer('base/road-labels')
+    }
     applyBaseLayers()
   }
 
@@ -1901,6 +2177,13 @@
   }
 
   function resetCensusLevelData(level) {
+    censusBordersSeq++
+    if (censusTileLayerActive) {
+      const spec = tileLayerSpec(censusTileLayerActive)
+      if (tileMan && spec) tileMan.setLayerActive(censusTileLayerActive, false, spec)
+      map?.clearTileBuffers('censusBorder')
+      censusTileLayerActive = null
+    }
     censusBordersLevel = null
     censusBordersLoading = false
     censusBordersError = ''
@@ -2276,63 +2559,56 @@
     return censusLevelsList().find((l) => l && l.id === level) ?? null
   }
 
-  function censusBorderUrl(level) {
-    const lv = censusLevelEntry(level)
-    return lv?.borders_url || lv?.border_url || null
-  }
-
   function censusFeaturesUrl(level) {
     const lv = censusLevelEntry(level)
     return lv?.features_url || null
   }
 
-  function uploadCensusBorders(level, buf) {
-    if (!map || !mapUp || !hasCensusLayer || censusLevel !== level) return
-    try {
-      map.setCensusBorders(buf)
-      censusBordersLevel = level
-      censusBordersLoading = false
-      censusBordersError = ''
-    } catch (err) {
-      censusBordersLoading = false
-      censusBordersError = errorText(err)
-    }
+  function censusBorderTileLayer(level) {
+    return `census/2026/${level}/borders`
   }
 
-  function loadCensusBorders(level) {
+  /** Load a non-DB census boundary level from the unified tile plane
+   *  (`census/2026/<level>/borders`). The active layer is replaced/cleared on
+   *  level switch; visible tiles reload on pan/zoom/rotation through the tile
+   *  manager, and fetched tiles are cached per level in its bounded LRU. */
+  async function loadCensusBorders(level) {
     if (!hasCensusLayer || !level) return
-    const cached = censusBorderCache.get(level)
-    if (cached) {
-      uploadCensusBorders(level, cached)
-      return
-    }
+    const seq = ++censusBordersSeq
+    const layerName = censusBorderTileLayer(level)
     if (censusLevel === level) {
       censusBordersLoading = true
       censusBordersError = ''
     }
-    let p = censusBorderPromises.get(level)
-    if (!p) {
-      p = api.censusBorders(level, censusBorderUrl(level) || undefined).then((buf) => {
-        censusBorderCache.set(level, buf)
-        return buf
-      })
-      censusBorderPromises.set(level, p)
-      p.then(
-        () => censusBorderPromises.delete(level),
-        () => censusBorderPromises.delete(level)
-      )
-    }
-    p.then(
-      (buf) => {
-        if (censusLevel !== level || !hasCensusLayer) return
-        uploadCensusBorders(level, buf)
-      },
-      (err) => {
-        if (censusLevel !== level || !hasCensusLayer) return
-        censusBordersLoading = false
-        censusBordersError = errorText(err)
+    try {
+      await ensureTileCatalog()
+      if (seq !== censusBordersSeq || !hasCensusLayer || censusLevel !== level) return
+      const man = ensureTileManager()
+      if (censusTileLayerActive && censusTileLayerActive !== layerName) {
+        const oldSpec = tileLayerSpec(censusTileLayerActive)
+        if (oldSpec) man.setLayerActive(censusTileLayerActive, false, oldSpec)
+        map?.clearTileBuffers('censusBorder')
       }
-    )
+      map?.clearCensusBorders()
+      setTileActive(layerName, true)
+      censusTileLayerActive = layerName
+      if (tileStatus.layers?.[layerName]?.failed > 0) man.retryLayer(layerName)
+      syncTilesNow()
+      const res = await man.waitForLayer(layerName)
+      if (seq !== censusBordersSeq || !hasCensusLayer || censusLevel !== level || censusTiled) return
+      if (res.ok) {
+        censusBordersLevel = level
+        censusBordersLoading = false
+        censusBordersError = ''
+      } else {
+        censusBordersLoading = false
+        censusBordersError = res.error || 'tiles unavailable'
+      }
+    } catch (err) {
+      if (seq !== censusBordersSeq || censusLevel !== level) return
+      censusBordersLoading = false
+      censusBordersError = errorText(err)
+    }
   }
 
   function normalizeCensusFeatures(doc) {
@@ -2443,9 +2719,10 @@
   }
 
   function retryCensusBorders() {
-    if (!hasCensusLayer) return
-    censusBorderPromises.delete(censusLevel)
+    if (!hasCensusLayer || censusTiled) return
     censusBordersError = ''
+    const layerName = censusTileLayerActive || censusBorderTileLayer(censusLevel)
+    if (tileMan) tileMan.retryLayer(layerName)
     loadCensusBorders(censusLevel)
   }
 
@@ -2913,6 +3190,7 @@
             syncTransitView()
             syncCityWaterView()
             scheduleCensusTiles()
+            scheduleTiles()
             drawOverlay()
           },
           onError: (message) => {
@@ -2947,28 +3225,28 @@
       applyLayerModes()
       // Shared origin-relative LCC extent (also the basis for zoom clamps).
       map.setExtent(MAP_EXTENT)
+      // Fit the initial country view before selecting tile levels so boot
+      // requests country tiles only.
+      map.fitExtent(currentInsets())
 
-      // Critical boot fetches start immediately, all in parallel: the land
-      // fill the map paints with, the active data map (meta + geometry), and
-      // the remaining core base layers (coastline, lake shores, province
-      // borders) which stream in progressively as they arrive. land/fill-solid,
-      // rivers, roads and road labels are NOT fetched at boot.
-      const landFillPromise = api.landFill()
-      const applyLater = (promise, setter) => {
-        promise
-          .then((buf) => {
-            if (!mapUp || !map) return
-            try {
-              setter(buf)
-            } catch {
-              // an optional core base layer failure never blocks the map
-            }
-          })
-          .catch(() => {})
+      // The tile catalog is fetched once at boot; land-fill + coastline/lake
+      // shores/province borders are the always-on base tile layers. Elections,
+      // weather, temperature, transit, census, land-fill-solid, rivers, roads
+      // and road labels load only when enabled (or after first paint for
+      // persisted base toggles).
+      await ensureTileCatalog()
+      const man = ensureTileManager()
+      const bootBase = [
+        'base/land-fill',
+        'base/coastline',
+        'base/lake-shores',
+        'base/province-borders'
+      ]
+      for (const name of bootBase) {
+        setTileActive(name, true)
+        if (tileStatus.layers?.[name]?.failed > 0) man.retryLayer(name)
       }
-      applyLater(api.coastline(), (b) => map.setCoastline(b))
-      applyLater(api.lakeShores(), (b) => map.setLakeShores(b))
-      applyLater(api.provinceBorders(), (b) => map.setProvinceBorders(b))
+      syncTilesNow()
 
       if (hasElectionLayer) loadActiveElection()
       if (hasTempLayer) loadTemperature()
@@ -2976,17 +3254,12 @@
       if (hasTransitLayer) loadTransitCities()
       if (hasCensusLayer) startCensusLayer()
 
-      // Paint as soon as the land fill is in (ridings fill / temperature grid
-      // / weather geometry are applied by their own loaders as soon as ready).
-      const landFill = await landFillPromise
-      map.setLandFill(landFill)
-      // Upload the raw land mask for outline clipping (the solid mask is
-      // uploaded lazily when LAKES is first switched off).
-      try {
-        if (!landMask) landMask = new LandMaskRenderer()
-        landMask.setLandGeometry(landFill, landSolidBufferRef)
-      } catch {
-        // keep landMask; render() returns null and outlines draw unclipped
+      // Paint as soon as the visible land-fill tiles are in (the remaining
+      // core base layers stream in progressively; their failures never block
+      // the map).
+      const landRes = await man.waitForLayer('base/land-fill', { timeoutMs: 20000 })
+      if (!landRes.ok && (landRes.loaded || 0) === 0) {
+        throw new Error(landRes.error || 'land fill tiles unavailable')
       }
       baseReady = true
       applyBaseLayers()
@@ -3055,134 +3328,140 @@
 
   // --------------------------------------------------------------- elections
 
-  /** Upload a cached election's geometry and make its meta active. */
-  function applyElection(eid) {
-    const geo = geoCache.get(eid)
-    if (!geo || !geo.fill || !metas[eid] || !mapUp) return false
-    loadedEid = eid
-    electionLoading = false
-    electionError = ''
-    map.setRidingFill(geo.fill)
-    if (geo.borders) map.setRidingBorders(geo.borders)
-    scheduleDeferredPrefetches()
-    return true
+  function electionTileNames(eid) {
+    return {
+      fill: `elections/${eid}/ridings-fill`,
+      borders: `elections/${eid}/ridings-borders`
+    }
   }
 
-  /** Load an election progressively: meta -> ridings fill (paints as soon as
-   *  meta + fill + land are in) -> ridings borders when they arrive. Meta,
-   *  fill and border buffers are cached per election and in-flight promises
-   *  are shared, so switching maps never double-fetches. */
+  function deactivateElectionTiles(eid = electionTileEid) {
+    if (eid && tileMan) {
+      const { fill, borders } = electionTileNames(eid)
+      const sf = tileLayerSpec(fill)
+      const sb = tileLayerSpec(borders)
+      if (sf) tileMan.setLayerActive(fill, false, sf)
+      if (sb) tileMan.setLayerActive(borders, false, sb)
+    }
+    if (!eid || electionTileEid === eid) electionTileEid = null
+    map?.clearRidingGeometry()
+  }
+
+  /** Load an election: meta document (panel/pick/detail) in parallel with the
+   *  ridings fill/borders tile layers. The map paints when meta + the
+   *  initially visible fill tiles are in; borders stream in progressively.
+   *  Switching elections deactivates and clears the previous election's
+   *  tile buffers. */
   async function loadActiveElection() {
     const eid = activeEid
     if (!eid) return
     const seq = ++electionSeq
-    const cachedGeo = geoCache.get(eid)
-    const hadMeta = !!metas[eid]
-    const hadFill = !!(cachedGeo && cachedGeo.fill)
-    if (hadMeta && hadFill && cachedGeo.borders) {
-      applyElection(eid)
-      maybeResolveDeepLink()
-      return
-    }
-    if (!(hadMeta && hadFill)) electionLoading = true
     electionError = ''
+    if (electionTileEid && electionTileEid !== eid) {
+      deactivateElectionTiles(electionTileEid)
+    }
     if (loadedEid !== eid) {
       loadedEid = null
       map?.clearRidingGeometry()
       drawOverlay()
     }
+    electionLoading = true
+    const { fill: fillLayer, borders: bordersLayer } = electionTileNames(eid)
 
-    // 1. meta document (needed for the geometry URLs; cached / shared promise)
-    let mdoc = metas[eid] ?? null
-    if (!mdoc) {
-      try {
-        let mp = metaPromises.get(eid)
-        if (!mp) {
-          mp = api.electionMeta(eid)
-          metaPromises.set(eid, mp)
-        }
-        mdoc = await mp
+    let mp = metaPromises.get(eid)
+    if (!mp) {
+      mp = api.electionMeta(eid)
+      metaPromises.set(eid, mp)
+    }
+    const metaP = mp.then(
+      (doc) => {
         metaPromises.delete(eid)
-      } catch (err) {
+        return doc
+      },
+      (err) => {
         metaPromises.delete(eid)
-        if (seq !== electionSeq || activeEid !== eid) return
-        electionLoading = false
-        electionError = errorText(err)
-        maybeResolveDeepLink()
-        scheduleDeferredPrefetches()
-        return
+        throw err
       }
+    )
+
+    let fillWait = null
+    let bordersWait = null
+    try {
+      await ensureTileCatalog()
+      if (seq !== electionSeq || activeEid !== eid) return
+      if (electionTileEid && electionTileEid !== eid) {
+        deactivateElectionTiles(electionTileEid)
+      }
+      setTileActive(fillLayer, true)
+      setTileActive(bordersLayer, true)
+      electionTileEid = eid
+      if (tileStatus.layers?.[fillLayer]?.failed > 0) tileMan.retryLayer(fillLayer)
+      if (tileStatus.layers?.[bordersLayer]?.failed > 0) tileMan.retryLayer(bordersLayer)
+      syncTilesNow()
+      fillWait = tileMan.waitForLayer(fillLayer)
+      bordersWait = tileMan.waitForLayer(bordersLayer)
+    } catch (err) {
+      if (seq !== electionSeq || activeEid !== eid) return
+      electionLoading = false
+      electionError = errorText(err)
+      maybeResolveDeepLink()
+      scheduleDeferredPrefetches()
+      return
+    }
+
+    let mdoc = null
+    try {
+      mdoc = await metaP
+      if (seq !== electionSeq || activeEid !== eid) return
       metas = { ...metas, [eid]: mdoc }
+    } catch (err) {
+      if (seq !== electionSeq || activeEid !== eid) return
+      deactivateElectionTiles(eid)
+      electionLoading = false
+      electionError = errorText(err)
+      maybeResolveDeepLink()
+      scheduleDeferredPrefetches()
+      return
     }
+
+    const fillRes = await fillWait
     if (seq !== electionSeq || activeEid !== eid) return
-
-    const geo = geoCache.get(eid) ?? { fill: null, borders: null }
-    geoCache.set(eid, geo)
-
-    // 2. ridings fill + borders both start as soon as the meta is in; the
-    //    fill paints the map, the borders are applied progressively.
-    let fillPromise = null
-    if (!geo.fill) {
-      fillPromise = fillPromises.get(eid) ?? null
-      if (!fillPromise) {
-        fillPromise = api.ridingFill(eid, mdoc.geometry?.ridings_fill)
-        fillPromises.set(eid, fillPromise)
-      }
+    if (!fillRes.ok) {
+      deactivateElectionTiles(eid)
+      electionLoading = false
+      electionError = `ridings fill — ${fillRes.error || 'tiles unavailable'}`
+      maybeResolveDeepLink()
+      scheduleDeferredPrefetches()
+      return
     }
-    if (!geo.borders) {
-      let bp = borderPromises.get(eid)
-      if (!bp) {
-        bp = api.ridingBorders(eid, mdoc.geometry?.ridings_borders)
-        borderPromises.set(eid, bp)
-      }
-      bp.then((borders) => {
-        borderPromises.delete(eid)
-        geo.borders = borders
-        if (activeEid === eid && loadedEid === eid && mapUp && map) {
-          map.setRidingBorders(borders)
-        }
-      }).catch((err) => {
-        borderPromises.delete(eid)
-        if (activeEid === eid && loadedEid === eid) {
-          electionError = errorText(err)
-        }
-      })
-    }
-    if (fillPromise) {
-      try {
-        geo.fill = await fillPromise
-        fillPromises.delete(eid)
-      } catch (err) {
-        fillPromises.delete(eid)
-        if (seq !== electionSeq || activeEid !== eid) return
-        electionLoading = false
-        electionError = errorText(err)
-        maybeResolveDeepLink()
-        scheduleDeferredPrefetches()
-        return
-      }
-    }
-    if (seq !== electionSeq || activeEid !== eid) return
 
-    // 3. Paint: land fill + ridings fill + meta are all in.
+    // Land fill + ridings fill tiles + meta are all in.
     loadedEid = eid
     electionLoading = false
     electionError = ''
-    map.setRidingFill(geo.fill)
-    if (geo.borders) map.setRidingBorders(geo.borders)
     maybeResolveDeepLink()
     scheduleDeferredPrefetches()
+
+    bordersWait
+      ?.then((bres) => {
+        if (seq !== electionSeq || activeEid !== eid || loadedEid !== eid) return
+        if (!bres.ok) {
+          electionError = `ridings borders — ${bres.error || 'tiles unavailable'}`
+        }
+      })
+      .catch(() => {})
   }
 
   function retryElection() {
     const eid = activeEid
     if (!eid) return
-    // Failed fetches removed their promise entries already; clear any error
-    // and retry only what is still missing.
     metaPromises.delete(eid)
-    fillPromises.delete(eid)
-    borderPromises.delete(eid)
     electionError = ''
+    if (tileMan) {
+      const { fill, borders } = electionTileNames(eid)
+      if (tileMan.isLayerActive(fill)) tileMan.retryLayer(fill)
+      if (tileMan.isLayerActive(borders)) tileMan.retryLayer(borders)
+    }
     loadActiveElection()
   }
 
@@ -3346,7 +3625,7 @@
         hadSelection = selectedEd != null || detail != null || pollsDrawn
         if (hadSelection) dropRidingState()
         loadedEid = null
-        map?.clearRidingGeometry()
+        deactivateElectionTiles()
         electionLoading = false
         electionError = ''
         electionSeq++
@@ -3354,16 +3633,9 @@
       next.push(id)
       enabledLayers = next
       applyLayerModes()
-      const eid = eidOfMap(id)
-      const cachedGeo = geoCache.get(eid)
-      if (metas[eid] && cachedGeo?.fill && cachedGeo?.borders) {
-        loadedEid = null
-        applyElection(eid)
-      } else {
-        loadedEid = null
-        electionError = ''
-        loadActiveElection()
-      }
+      loadedEid = null
+      electionError = ''
+      loadActiveElection()
       if (hadSelection) {
         target = { kind: 'extent', bbox: null }
         fitTarget('extent', null)
@@ -3374,6 +3646,7 @@
       applyLayerModes()
       if (kind === 'weather') {
         if (!alertsDoc && !weatherLoading && !weatherRefreshing) loadWeather({ initial: true })
+        else if (alertsDoc) reactivateWeatherTiles()
       } else if (kind === 'temperature') {
         loadTemperature()
       } else if (kind === 'transit') {
@@ -3402,13 +3675,16 @@
       loadedEid = null
       electionLoading = false
       electionError = ''
-      map?.clearRidingGeometry()
+      deactivateElectionTiles()
     } else if (kind === 'weather') {
       hadSelection = alertId != null
       weatherSeq++
       weatherLoading = false
       weatherRefreshing = false
       weatherPreparing = false
+      ensureTileManager()
+      setTileActive('weather/fill', false)
+      setTileActive('weather/borders', false)
       dropAlertState()
     } else if (kind === 'temperature') {
       hadSelection = tempSelectedId != null
@@ -3417,7 +3693,14 @@
       tempRefreshing = false
       tempPreparing = false
       tempRefreshError = ''
+      tempFieldLoading = false
       tempStationsLoading = false
+      // Stop requesting tiles while disabled; keep flags so re-enabling
+      // reactivates the cached fields without refetching the summary.
+      if (tileMan) {
+        tileMan.setLayerActive(TEMP_LOW_TILE, false, tileLayerSpec(TEMP_LOW_TILE))
+        tileMan.setLayerActive(TEMP_FULL_TILE, false, tileLayerSpec(TEMP_FULL_TILE))
+      }
       // Keep the session cache reusable: if stations from an earlier load are
       // still held, re-enabling must render them without refetching.
       tempStationsDone = !!tempDoc && Array.isArray(tempStations)
@@ -3428,9 +3711,15 @@
     } else if (kind === 'census') {
       hadSelection = censusSel != null
       censusStartSeq++
+      censusBordersSeq++
       dropCensusState()
       clearCensusHover()
-      censusBorderPromises.clear()
+      if (censusTileLayerActive) {
+        const spec = tileLayerSpec(censusTileLayerActive)
+        if (tileMan && spec) tileMan.setLayerActive(censusTileLayerActive, false, spec)
+        censusTileLayerActive = null
+      }
+      map?.clearTileBuffers('censusBorder')
       censusFeaturesPromises.clear()
       censusFeaturePromises.clear()
       censusBordersLevel = null
@@ -3935,33 +4224,95 @@
     maybeResolveDeepLink()
   }
 
-  function startWeatherGeometry(seq) {
-    return Promise.all([
-      withLoadingRetry(() => api.weatherFillMeta(), {
-        retry503: true,
-        cancelled: () => seq !== weatherSeq
-      }),
-      withLoadingRetry(() => api.weatherBordersMeta(), {
-        retry503: true,
-        cancelled: () => seq !== weatherSeq
-      })
-    ]).then(
-      ([fill, borders]) => ({ ok: true, fill: fill.data, borders: borders.data }),
-      (err) => ({ ok: false, err })
-    )
+  const WEATHER_TILE_LAYERS = ['weather/fill', 'weather/borders']
+
+  async function waitWeatherGeometry(seq, names = WEATHER_TILE_LAYERS) {
+    const results = await Promise.all(names.map((n) => tileMan.waitForLayer(n)))
+    if (seq !== weatherSeq) {
+      return { ok: false, cancelled: true, err: cancelError() }
+    }
+    const bad = results.find((r) => !r.ok)
+    if (bad) {
+      const err = new Error(bad.error || 'weather tiles unavailable')
+      if (bad.cancelled) err.cancelled = true
+      return { ok: false, err }
+    }
+    return { ok: true }
+  }
+
+  async function startWeatherGeometry(seq) {
+    try {
+      await ensureTileCatalog()
+      if (seq !== weatherSeq || !hasWeatherLayer) {
+        return { ok: false, cancelled: true, err: cancelError() }
+      }
+      setTileActive('weather/fill', true)
+      setTileActive('weather/borders', true)
+      if (tileStatus.layers?.['weather/fill']?.failed > 0) tileMan.retryLayer('weather/fill')
+      if (tileStatus.layers?.['weather/borders']?.failed > 0) tileMan.retryLayer('weather/borders')
+      syncTilesNow()
+      return await waitWeatherGeometry(seq)
+    } catch (err) {
+      return { ok: false, err }
+    }
+  }
+
+  /** Explicit refresh: reload the catalog (cache-busted), bump the weather
+   *  tile layer cache-busting versions, clear JS/browser-cached tiles and
+   *  refetch the visible tiles. */
+  async function refreshWeatherGeometry(seq) {
+    try {
+      const man = ensureTileManager()
+      try {
+        await man.ensureCatalog({ force: true })
+      } catch (err) {
+        if (!man.catalog) return { ok: false, err }
+      }
+      if (seq !== weatherSeq || !hasWeatherLayer) {
+        return { ok: false, cancelled: true, err: cancelError() }
+      }
+      if (!man.isLayerActive('weather/fill')) setTileActive('weather/fill', true)
+      if (!man.isLayerActive('weather/borders')) setTileActive('weather/borders', true)
+      man.refreshLayers(WEATHER_TILE_LAYERS)
+      syncTilesNow()
+      return await waitWeatherGeometry(seq)
+    } catch (err) {
+      return { ok: false, err }
+    }
+  }
+
+  /** Re-enable the weather tile layers after the layer was disabled (the
+   *  alerts summary document is already cached). */
+  async function reactivateWeatherTiles() {
+    if (!hasWeatherLayer) return
+    try {
+      await ensureTileCatalog()
+      if (!hasWeatherLayer) return
+      weatherError = ''
+      setTileActive('weather/fill', true)
+      setTileActive('weather/borders', true)
+      if (tileStatus.layers?.['weather/fill']?.failed > 0) tileMan.retryLayer('weather/fill')
+      if (tileStatus.layers?.['weather/borders']?.failed > 0) tileMan.retryLayer('weather/borders')
+      syncTilesNow()
+      applyLayerModes()
+    } catch (err) {
+      weatherError = `weather geometry — ${errorText(err)}`
+    }
   }
 
   async function applyWeatherGeometry(geo, seq) {
     if (seq !== weatherSeq) return
     if (!geo.ok) {
-      if (!geo.err?.cancelled) weatherError = `weather geometry — ${errorText(geo.err)}`
+      if (!geo.err?.cancelled && !geo.cancelled) {
+        weatherError = `weather geometry — ${errorText(geo.err)}`
+      }
       return
     }
     try {
       await initMap()
       if (seq !== weatherSeq) return
       if (mapUp) {
-        map.setWeatherGeometry(geo.fill, geo.borders)
+        weatherError = ''
         applyLayerModes()
       }
     } catch {
@@ -3973,6 +4324,29 @@
   async function loadWeather({ refresh = false, initial = false } = {}) {
     if (refresh) {
       if (!alertsDoc) return loadWeather({ initial: true })
+      // A failed weather geometry can be retried directly against its tile
+      // layers (auto retry already ran once; this is the manual retry path).
+      if (
+        weatherError &&
+        /^weather geometry/i.test(weatherError) &&
+        !weatherRefreshing
+      ) {
+        const seq = ++weatherSeq
+        weatherRefreshing = true
+        weatherError = ''
+        if (tileMan) {
+          for (const name of WEATHER_TILE_LAYERS) {
+            if (tileMan.isLayerActive(name)) tileMan.retryLayer(name)
+          }
+        }
+        const geo = await startWeatherGeometry(seq)
+        if (seq !== weatherSeq) return
+        await applyWeatherGeometry(geo, seq)
+        if (seq !== weatherSeq) return
+        weatherRefreshing = false
+        loadStatus()
+        return
+      }
       return runWeatherRefresh()
     }
     if (weatherLoading || weatherRefreshing) return
@@ -4085,7 +4459,7 @@
     }
     weatherGeneration = freshMeta.generation || weatherGeneration
     applyWeatherDoc(freshMeta.doc)
-    const geoPromise = startWeatherGeometry(seq)
+    const geoPromise = refreshWeatherGeometry(seq)
     const geo = await geoPromise
     if (seq !== weatherSeq) return
     await applyWeatherGeometry(geo, seq)
@@ -4198,32 +4572,48 @@
     syncUrl()
   }
 
-  /** Swap the uploaded temperature grid (coarse low-res first, then full-res)
-   *  using the same stencil path; a newer load sequence wins. */
-  async function tempUpload(kind, buffer, seq) {
+  /** Load one temperature tile layer (coarse fill-low or full fill) and wait
+   *  for its visible tiles to settle; a newer temp sequence cancels. */
+  async function loadTempTileLayer(kind, seq) {
+    if (!hasTempLayer || seq !== tempSeq) return { ok: false, cancelled: true }
     try {
-      await initMap()
-      if (seq !== tempSeq) return
-      if (!mapUp || !map) return
-      if (kind === 'low' && tempAppliedKind === 'full' && tempAppliedSeq === seq) return
-      if (
-        kind === 'full' &&
-        tempAppliedKind === 'full' &&
-        tempAppliedSeq === seq &&
-        tempMapRef === map &&
-        tempFillBuffer === buffer
-      ) {
-        applyLayerModes()
-        return
+      await ensureTileCatalog()
+      if (!hasTempLayer || seq !== tempSeq) return { ok: false, cancelled: true }
+      if (!mapUp) await initMap()
+      if (seq !== tempSeq) return { ok: false, cancelled: true }
+      const name = kind === 'low' ? TEMP_LOW_TILE : TEMP_FULL_TILE
+      setTileActive(name, true)
+      syncTilesNow()
+      const res = await tileMan.waitForLayer(name)
+      if (seq !== tempSeq) return { ok: false, cancelled: true }
+      if (!res.ok) {
+        const err = new Error(
+          res.error ||
+            `${kind === 'low' ? 'coarse' : 'detailed'} temperature tiles unavailable`
+        )
+        if (res.cancelled) err.cancelled = true
+        return { ok: false, err, cancelled: !!res.cancelled }
       }
-      map.setTemperatureGeometry(buffer)
-      tempAppliedKind = kind
-      tempAppliedSeq = seq
-      tempMapRef = map
-      applyLayerModes()
-    } catch {
-      // Map boot failure is reported in the map banner; the panel keeps working.
+      return { ok: true }
+    } catch (err) {
+      return { ok: false, err, cancelled: !!err?.cancelled }
     }
+  }
+
+  function tempApplyLoaded(kind, seq) {
+    if (seq !== tempSeq) return
+    if (kind === 'low') {
+      tempLowLoaded = true
+      if (tempAppliedKind !== 'full' || tempAppliedSeq !== seq) {
+        tempAppliedKind = 'low'
+        tempAppliedSeq = seq
+      }
+    } else {
+      tempFullLoaded = true
+      tempAppliedKind = 'full'
+      tempAppliedSeq = seq
+    }
+    if (hasTempLayer) applyLayerModes()
   }
 
   function tempFieldFailureNotice(err) {
@@ -4261,9 +4651,10 @@
   }
 
   /** Initial staged load (lazy on first enable / deep link): summary + coarse
-   *  fill in parallel → stations → full fill. Each stage renders as it lands.
-   *  Cold caches (503 cache unavailable) auto-retry ~1 s with a preparing line
-   *  for up to ~55 s before showing the existing error/retry. */
+   *  tile layer in parallel → stations → full-res tile layer. Each stage
+   *  renders as it lands. Cold caches (503 cache unavailable) auto-retry ~1 s
+   *  with a preparing line for up to ~55 s before showing the existing
+   *  error/retry. */
   async function loadTemperature({ refresh = false } = {}) {
     if (refresh) {
       if (!tempDoc) {
@@ -4276,15 +4667,14 @@
     }
     if (tempLoading || tempRefreshing) return
     if (tempDoc && tempStationsDone && tempStations !== null) {
-      // Cached session: make sure the renderer holds a field and repaint.
-      if (mapUp && map && tempMapRef !== map) {
-        const kind = tempAppliedKind || (tempFillBuffer ? 'full' : tempLowBuffer ? 'low' : '')
-        if (kind === 'full') await tempUpload('full', tempFillBuffer, tempSeq)
-        else if (kind === 'low') await tempUpload('low', tempLowBuffer, tempSeq)
-      } else if (mapUp) {
+      // Cached session: reactivate the already-loaded tile layers and repaint.
+      if (hasTempLayer && mapUp && map) {
+        if (tempLowLoaded) setTileActive(TEMP_LOW_TILE, true)
+        if (tempFullLoaded) setTileActive(TEMP_FULL_TILE, true)
+        syncTilesNow()
         applyLayerModes()
+        if (!tempLowLoaded && !tempFullLoaded) retryTempField()
       }
-      if (!tempFillBuffer && !tempLowBuffer) retryTempField()
       return
     }
     if (tempStationsDone && tempStationsError) {
@@ -4302,14 +4692,8 @@
     tempStationsLoading = true
     tempStationsDone = false
 
-    // Stage 1: cheap summary + coarse 45×45 fill in parallel.
-    const lowP = withLoadingRetry(
-      () => api.temperatureFillLowMeta('/api/temperature/geometry/fill-low'),
-      { retry503: true, cancelled: () => seq !== tempSeq }
-    ).then(
-      (res) => ({ ok: true, buffer: res.data }),
-      (err) => ({ ok: false, err })
-    )
+    // Stage 1: cheap summary + coarse fill-low tile layer in parallel.
+    const lowP = loadTempTileLayer('low', seq)
     let summaryMeta
     try {
       summaryMeta = await withLoadingRetry(() => api.temperatureMeta(false), {
@@ -4325,6 +4709,10 @@
       tempError = `temperature — ${errorText(err)}`
       tempLoading = false
       tempStationsLoading = false
+      if (tileMan) {
+        tileMan.setLayerActive(TEMP_LOW_TILE, false, tileLayerSpec(TEMP_LOW_TILE))
+      }
+      tempLowLoaded = false
       maybeResolveDeepLink()
       return
     }
@@ -4343,15 +4731,18 @@
 
     const lowRes = await lowP
     if (seq !== tempSeq) return
-    if (!legacy && lowRes.ok) {
-      tempLowBuffer = lowRes.buffer
-      tempLowUrl = summary.fill_low_url || '/api/temperature/geometry/fill-low'
-      await tempUpload('low', lowRes.buffer, seq)
-    } else if (!legacy && !lowRes.ok && tempAppliedSeq !== seq && !lowRes.err?.cancelled) {
+    if (legacy) {
+      if (tileMan?.isLayerActive(TEMP_LOW_TILE)) {
+        tileMan.setLayerActive(TEMP_LOW_TILE, false, tileLayerSpec(TEMP_LOW_TILE))
+      }
+      tempLowLoaded = false
+    } else if (lowRes.ok) {
+      tempApplyLoaded('low', seq)
+    } else if (!lowRes.cancelled) {
       tempFieldLoading = true
     }
 
-    // Stage 2 & 3: stations + full-res fill in parallel.
+    // Stage 2 & 3: stations + full-res fill tiles in parallel.
     const stationsP = legacy
       ? null
       : withLoadingRetry(
@@ -4361,13 +4752,7 @@
           (res) => ({ ok: true, doc: res.doc }),
           (err) => ({ ok: false, err })
         )
-    const fullP = withLoadingRetry(
-      () => api.temperatureFillMeta(summary.fill_url || '/api/temperature/geometry/fill'),
-      { retry503: true, cancelled: () => seq !== tempSeq }
-    ).then(
-      (res) => ({ ok: true, buffer: res.data }),
-      (err) => ({ ok: false, err })
-    )
+    const fullP = loadTempTileLayer('full', seq)
     if (stationsP) {
       stationsP.then((res) => {
         if (seq !== tempSeq) return
@@ -4378,12 +4763,10 @@
     const fullRes = await fullP
     if (seq !== tempSeq) return
     if (fullRes.ok) {
-      tempFillBuffer = fullRes.buffer
-      tempFillUrl = summary.fill_url || '/api/temperature/geometry/fill'
       tempFieldNotice = ''
       tempFieldLoading = false
-      await tempUpload('full', fullRes.buffer, seq)
-    } else if (!fullRes.err?.cancelled) {
+      tempApplyLoaded('full', seq)
+    } else if (!fullRes.cancelled) {
       tempFieldLoading = false
       tempFieldFailureNotice(fullRes.err)
     }
@@ -4520,29 +4903,55 @@
     drawOverlay()
     const legacy = Array.isArray(summary.stations) && !summary.stations_url
     const stationsURL = summary.stations_url || '/api/temperature/stations'
-    const lowURL = summary.fill_low_url || '/api/temperature/geometry/fill-low'
-    const fullURL = summary.fill_url || '/api/temperature/geometry/fill'
-    if (legacy) {
-      applyTempStations(summary, summary, seq)
-      try {
-        const fullRes = await withLoadingRetry(() => api.temperatureFillMeta(fullURL), {
-          retry503: true,
-          cancelled: () => seq !== tempSeq
-        })
+    const man = ensureTileManager()
+    // Pick up any updated catalog, then invalidate both temperature tile
+    // layers (bump their cache-busting version + clear JS/browser cache).
+    try {
+      await man.ensureCatalog({ force: true })
+    } catch (err) {
+      if (!man.catalog) {
         if (!live()) {
           cleanup()
           return
         }
-        tempFillBuffer = fullRes.data
-        tempFillUrl = fullURL
-        tempFieldNotice = ''
-        await tempUpload('full', fullRes.data, seq)
-      } catch (err) {
-        if (!live() || err?.cancelled) {
-          cleanup()
-          return
-        }
+        tempFieldLoading = false
         tempFieldFailureNotice(err)
+        cleanup()
+        return
+      }
+    }
+    if (!live()) {
+      cleanup()
+      return
+    }
+    if (legacy) {
+      man.setLayerActive(TEMP_LOW_TILE, false, tileLayerSpec(TEMP_LOW_TILE))
+      man.setLayerActive(TEMP_FULL_TILE, true, tileLayerSpec(TEMP_FULL_TILE))
+      man.refreshLayers([TEMP_FULL_TILE])
+    } else {
+      man.setLayerActive(TEMP_FULL_TILE, false, tileLayerSpec(TEMP_FULL_TILE))
+      man.setLayerActive(TEMP_LOW_TILE, true, tileLayerSpec(TEMP_LOW_TILE))
+      man.refreshLayers([TEMP_LOW_TILE, TEMP_FULL_TILE])
+    }
+    tempLowLoaded = false
+    tempFullLoaded = false
+    tempAppliedKind = ''
+    tempAppliedSeq = seq
+    syncTilesNow()
+    if (legacy) {
+      applyTempStations(summary, summary, seq)
+      const fullRes = await loadTempTileLayer('full', seq)
+      if (!live()) {
+        cleanup()
+        return
+      }
+      if (fullRes.ok) {
+        tempFieldNotice = ''
+        tempFieldLoading = false
+        tempApplyLoaded('full', seq)
+      } else if (!fullRes.cancelled) {
+        tempFieldLoading = false
+        tempFieldFailureNotice(fullRes.err)
       }
     } else {
       const stationsP = withLoadingRetry(() => api.temperatureStationsMeta(stationsURL), {
@@ -4552,32 +4961,13 @@
         (res) => ({ ok: true, doc: res.doc }),
         (err) => ({ ok: false, err })
       )
-      const lowP = withLoadingRetry(() => api.temperatureFillLowMeta(lowURL), {
-        retry503: true,
-        cancelled: () => seq !== tempSeq
-      }).then(
-        (res) => ({ ok: true, buffer: res.data }),
-        (err) => ({ ok: false, err })
-      )
-      const fullP = withLoadingRetry(() => api.temperatureFillMeta(fullURL), {
-        retry503: true,
-        cancelled: () => seq !== tempSeq
-      }).then(
-        (res) => ({ ok: true, buffer: res.data }),
-        (err) => ({ ok: false, err })
-      )
-      const lr = await lowP
+      const lr = await loadTempTileLayer('low', seq)
       if (!live()) {
         cleanup()
         return
       }
-      if (lr.ok) {
-        tempLowBuffer = lr.buffer
-        tempLowUrl = lowURL
-        await tempUpload('low', lr.buffer, seq)
-      } else if (!lr.err?.cancelled) {
-        tempFieldLoading = true
-      }
+      if (lr.ok) tempApplyLoaded('low', seq)
+      else if (!lr.cancelled) tempFieldLoading = true
       const sr = await stationsP
       if (!live()) {
         cleanup()
@@ -4585,18 +4975,16 @@
       }
       if (sr.ok) applyTempStations(sr.doc, summary, seq)
       else if (!sr.err?.cancelled) tempStationsFailure(sr.err, seq)
-      const fr = await fullP
+      const fr = await loadTempTileLayer('full', seq)
       if (!live()) {
         cleanup()
         return
       }
       if (fr.ok) {
-        tempFillBuffer = fr.buffer
-        tempFillUrl = fullURL
         tempFieldNotice = ''
         tempFieldLoading = false
-        await tempUpload('full', fr.buffer, seq)
-      } else if (!fr.err?.cancelled) {
+        tempApplyLoaded('full', seq)
+      } else if (!fr.cancelled) {
         tempFieldLoading = false
         tempFieldFailureNotice(fr.err)
       }
@@ -4632,39 +5020,27 @@
   async function retryTempField() {
     if (!hasTempLayer || !tempDoc || tempFieldLoading) return
     const baseSeq = tempSeq
-    const doc = tempDoc
-    const hadField = tempAppliedSeq === baseSeq
+    const hadField = tempLowLoaded || tempFullLoaded
     tempFieldNotice = ''
     tempFieldLoading = !hadField
+    const man = ensureTileManager()
     if (!hadField) {
-      try {
-        const lowRes = await withLoadingRetry(
-          () => api.temperatureFillLowMeta(doc.fill_low_url || '/api/temperature/geometry/fill-low'),
-          { retry503: true, cancelled: () => baseSeq !== tempSeq }
-        )
-        if (baseSeq !== tempSeq) return
-        tempLowBuffer = lowRes.data
-        tempLowUrl = doc.fill_low_url || '/api/temperature/geometry/fill-low'
-        await tempUpload('low', tempLowBuffer, baseSeq)
-      } catch (err) {
-        if (baseSeq !== tempSeq || err?.cancelled) return
-      }
-    }
-    try {
-      const fullRes = await withLoadingRetry(
-        () => api.temperatureFillMeta(doc.fill_url || '/api/temperature/geometry/fill'),
-        { retry503: true, cancelled: () => baseSeq !== tempSeq }
-      )
+      man.retryLayer(TEMP_LOW_TILE)
+      const lowRes = await loadTempTileLayer('low', baseSeq)
       if (baseSeq !== tempSeq) return
-      tempFillBuffer = fullRes.data
-      tempFillUrl = doc.fill_url || '/api/temperature/geometry/fill'
+      if (lowRes.ok) tempApplyLoaded('low', baseSeq)
+    }
+    if (baseSeq !== tempSeq || !hasTempLayer) return
+    man.retryLayer(TEMP_FULL_TILE)
+    const fullRes = await loadTempTileLayer('full', baseSeq)
+    if (baseSeq !== tempSeq) return
+    if (fullRes.ok) {
       tempFieldNotice = ''
       tempFieldLoading = false
-      await tempUpload('full', fullRes.data, baseSeq)
-    } catch (err) {
-      if (baseSeq !== tempSeq || err?.cancelled) return
+      tempApplyLoaded('full', baseSeq)
+    } else if (!fullRes.cancelled) {
       tempFieldLoading = false
-      tempFieldFailureNotice(err)
+      tempFieldFailureNotice(fullRes.err)
     }
   }
 
@@ -6026,6 +6402,8 @@
     censusHoverTimer = null
     if (censusTileTimer) clearTimeout(censusTileTimer)
     censusTileTimer = null
+    if (tileSyncTimer) clearTimeout(tileSyncTimer)
+    tileSyncTimer = null
     if (noticeTimer) clearTimeout(noticeTimer)
     if (transitTimer) clearInterval(transitTimer)
     transitTimer = null
@@ -6037,6 +6415,9 @@
     clippedCtx = null
     landMask?.destroy()
     landMask = null
+    tileTargetObj = null
+    tileMan?.destroy()
+    tileMan = null
     map?.destroy()
     map = null
   })
@@ -6268,6 +6649,8 @@
           layers={effectiveBaseLayers}
           availability={baseAvailability}
           sourceUrl={baseSourceUrl}
+          tileStatus={baseTileStatus}
+          onretrytiles={retryBaseTiles}
           width={leftW}
           oncollapse={toggleLeft}
         />
@@ -6284,12 +6667,14 @@
         {baseLoading}
         {statusLoading}
         {statusError}
+        tileStatus={baseTileStatus}
         onbaselayer={toggleBaseLayer}
         width={rightW}
         oncollapse={toggleRight}
         onselectmap={handleToggleLayer}
         onresetview={resetView}
         onrefreshstatus={loadStatus}
+        onretrytiles={retryBaseTiles}
       />
     </div>
 

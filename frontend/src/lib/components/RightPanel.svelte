@@ -8,12 +8,14 @@
     baseLoading = { lakes: false, rivers: false, roads: false, labels: false },
     statusLoading,
     statusError,
+    tileStatus = null,
     width = 380,
     oncollapse,
     onselectmap,
     onbaselayer,
     onresetview,
-    onrefreshstatus
+    onrefreshstatus,
+    onretrytiles
   } = $props()
 
   // Map click priority hint: transit marker / station dot / election riding /
@@ -145,6 +147,14 @@
           </button>
         {/each}
       </div>
+      {#if tileStatus && (tileStatus.loading > 0 || tileStatus.failed > 0)}
+        <p class="tile-status" role="status" data-tile-loading={tileStatus.loading} data-tile-failed={tileStatus.failed}>
+          {#if tileStatus.loading > 0}map tiles · loading {tileStatus.loading}{/if}{#if tileStatus.loading > 0 && tileStatus.failed > 0} · {/if}{#if tileStatus.failed > 0}{tileStatus.failed} failed{/if}
+          {#if tileStatus.failed > 0 && onretrytiles}
+            <button class="tile-retry" type="button" onclick={onretrytiles}>↻ retry</button>
+          {/if}
+        </p>
+      {/if}
     </section>
 
     <section class="block">
@@ -436,6 +446,38 @@
 
   .base-toggles.four {
     grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+
+  .tile-status {
+    margin: 0.5rem 0 0;
+    font-size: 0.6rem;
+    letter-spacing: 0.06em;
+    line-height: 1.4;
+    text-transform: uppercase;
+    color: var(--dim);
+    display: flex;
+    align-items: center;
+    gap: 0.4rem;
+    flex-wrap: wrap;
+  }
+
+  .tile-retry {
+    font: inherit;
+    font-size: 0.58rem;
+    letter-spacing: 0.08em;
+    text-transform: uppercase;
+    color: var(--accent);
+    background: transparent;
+    border: 1px solid var(--accent-dim);
+    padding: 0.06rem 0.32rem;
+    cursor: pointer;
+  }
+
+  .tile-retry:hover,
+  .tile-retry:focus-visible {
+    border-color: var(--accent);
+    background: var(--panel-hi);
+    outline: none;
   }
 
   .base-toggle {

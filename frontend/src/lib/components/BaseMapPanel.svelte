@@ -5,6 +5,8 @@
     layers = { lakes: true, rivers: false, roads: false, labels: true },
     availability = { lakes: true, rivers: false, roads: false, labels: false },
     sourceUrl = null,
+    tileStatus = null,
+    onretrytiles,
     width = 360,
     oncollapse
   } = $props()
@@ -54,7 +56,7 @@
       label: 'Roads',
       color: '#8c8c84',
       state: !availability.roads ? 'n/a' : layers.roads ? 'on' : 'off',
-      detail: 'Statistics Canada NRN highways and major roads'
+      detail: 'Statistics Canada 2026 Road Network File (RNF) streets and highways'
     },
     // Road labels only apply while ROADS is on.
     ...(layers.roads
@@ -64,7 +66,7 @@
             label: 'Road labels',
             color: '#3f4642',
             state: !availability.labels ? 'n/a' : layers.labels ? 'on' : 'off',
-            detail: 'Highway and major-road names drawn along the roads'
+            detail: '2026 RNF road names drawn along the roads'
           }
         ]
       : [])
@@ -117,14 +119,22 @@
         Lakes, rivers, roads and road labels (when roads are on) can be toggled under
         <span class="mono">SYSTEM → BASE MAP</span>.
       </p>
+      {#if tileStatus && (tileStatus.loading > 0 || tileStatus.failed > 0)}
+        <p class="tile-status" role="status">
+          {#if tileStatus.loading > 0}loading map tiles{/if}{#if tileStatus.loading > 0 && tileStatus.failed > 0} · {/if}{#if tileStatus.failed > 0}{tileStatus.failed} tile{tileStatus.failed === 1 ? '' : 's'} failed{/if}
+          {#if tileStatus.failed > 0 && onretrytiles}
+            <button class="tile-retry" type="button" onclick={onretrytiles}>↻ retry</button>
+          {/if}
+        </p>
+      {/if}
     </section>
 
     <footer class="source">
       <div class="micro">source</div>
       <p>
         Natural Resources Canada Atlas of Canada 1:1M (Landmass, Waterbodies, Islands,
-        BoundaryLines; Rivers) · Statistics Canada National Road Network (roads &amp; highway
-        labels), Open Government Licence – Canada.
+        BoundaryLines; Rivers) · Statistics Canada 2026 Road Network File (RNF roads &amp;
+        road labels), Open Government Licence – Canada.
         <a
           href={href}
           target="_blank"
@@ -323,6 +333,36 @@
     line-height: 1.5;
     color: var(--dim);
     overflow-wrap: anywhere;
+  }
+
+  .tile-status {
+    margin: 0.45rem 0 0;
+    font-size: 0.62rem;
+    letter-spacing: 0.05em;
+    color: var(--dim);
+    display: flex;
+    align-items: center;
+    gap: 0.4rem;
+    flex-wrap: wrap;
+  }
+
+  .tile-retry {
+    font: inherit;
+    font-size: 0.6rem;
+    letter-spacing: 0.08em;
+    text-transform: uppercase;
+    color: var(--accent);
+    background: transparent;
+    border: 1px solid var(--accent-dim);
+    padding: 0.08rem 0.34rem;
+    cursor: pointer;
+  }
+
+  .tile-retry:hover,
+  .tile-retry:focus-visible {
+    border-color: var(--accent);
+    background: var(--panel-hi);
+    outline: none;
   }
 
   .source {

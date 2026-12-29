@@ -99,12 +99,20 @@ export const api = {
   pollBorders: (eid, ed, url) =>
     getBinary(apiPath(url, `/api/elections/${enc(eid)}/polls/${enc(ed)}/borders`)),
 
-  // Government of Canada base map (static, NRCan Atlas of Canada 1:1M): land
-  // fill with lake holes cut out
-  // (kind 7), solid land fill with lakes included (kind 7), ocean coastline
-  // (kind 8), lake/Great Lakes shores (kind 8), province/territory borders
-  // (kind 9), major rivers (kind 10, lines), highways & major roads (kind 11,
-  // lines). All are relative same-origin /api/ paths.
+  // Tiled data plane (Addenda 30–31): `/api/tiles/catalog` once at boot and
+  // `/api/tiles/<layer>/<level>/<tile>` tile buffers/JSON for all streamed
+  // map layers. The catalog is small and fetched no-store; tile requests use
+  // the browser cache (refresh appends a version query to bust it).
+  tilesCatalog: ({ bust = null } = {}) => {
+    const q = bust != null ? `?t=${enc(String(bust))}` : ''
+    return getJSONMeta(`/api/tiles/catalog${q}`, 'no-store')
+  },
+  tileBinary: (url) => getBinary(apiPath(url, '/api/tiles/missing'), 'default'),
+  tileJSON: (url) => getJSON(apiPath(url, '/api/tiles/missing'), 'default'),
+
+  // Legacy whole-country geometry endpoints (kept for compatibility with old
+  // callers/tests; the app streams the matching tiles instead and never calls
+  // these at runtime).
   landFill: (url) => getBinary(apiPath(url, '/api/base/geometry/land/fill')),
   landFillSolid: (url) => getBinary(apiPath(url, '/api/base/geometry/land/fill-solid')),
   coastline: (url) => getBinary(apiPath(url, '/api/base/geometry/coastline')),

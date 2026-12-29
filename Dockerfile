@@ -6,26 +6,25 @@
 #   backend-build Ubuntu 24.04 + Blood compiler (prebuilt release) -> ./situation-monitor
 #   runtime       Ubuntu 24.04 + Node (for worker scripts) + binary + dist; no data baked in
 #
-# Prepared data (elections, base map, city hydrography, caches, API keys) is NOT in
-# the image or the repo. On container start the entrypoint launches the data
-# bootstrap in the background, in parallel with the web server and workers:
-# with SMC_DATA_URL set (https/http/gs archive, optional SMC_DATA_SHA256) it
-# downloads/extracts prepared data into /app/backend/data while the server is
-# already listening (cold requests get loading/unavailable until it lands); or
-# mount a prepared backend/data directory at /app/backend/data.
+# Prepared data is NOT baked into the image or the repo. The same image runs
+# both Cloud Run services (Addendum 31):
+#   * reader (default, SMC_SERVICE_ROLE=reader): Blood server + frontend dist;
+#     answers immediately, never downloads the data archive, and reads tiles /
+#     API artifacts / live snapshots from the GCS DB (smc-db/ prefix) or a
+#     local SMC_DB_DIR / mounted legacy backend/data for local dev.
+#   * writer (SMC_SERVICE_ROLE=writer): Node writer_server.mjs; triggered by the
+#     reader's startup signal (POST /internal/update with X-SMC-Writer-Secret),
+#     builds all tiles + RNF streams via build_tiles.mjs and uploads them with
+#     derived artifacts, live snapshots and the catalog (last) to the GCS DB.
 #
+# Local legacy run (mounted data dir, original worker supervisors):
 #   docker run -p 8787:8787 -v "$PWD/backend/data:/app/backend/data" \
 #     ghcr.io/sanjaycal/situationmonitorcanada:latest
+# Writer role (cloud): SMC_SERVICE_ROLE=writer, SMC_WRITER_SECRET,
+#   SMC_GCS_BUCKET, SMC_SOURCE_URL (default smc-data.tar.gz), live API keys.
 
 ARG BLOOD_VERSION=0.0.25
 ARG NODE_IMAGE=node:24-bookworm-slim
-# Default runtime data archive URL/checksum baked into the image environment
-# (the entrypoint pulls it in the background at startup, in parallel with the
-# server). They can be overridden at `docker run` / Cloud Run time; the image
-# itself never contains data. Set via --build-arg or the workflow repository
-# variables SMC_DATA_URL / SMC_DATA_SHA256.
-ARG SMC_DATA_URL=""
-ARG SMC_DATA_SHA256=""
 
 # --------------------------------------------------------------------- frontend
 FROM ${NODE_IMAGE} AS frontend
@@ -71,28 +70,23 @@ RUN blood pkg fetch && blood build -o situation-monitor
 
 # ----------------------------------------------------------------------- runtime
 FROM ubuntu:24.04 AS runtime
-ARG SMC_DATA_URL=""
-ARG SMC_DATA_SHA256=""
 ENV DEBIAN_FRONTEND=noninteractive
 RUN apt-get update \
     && apt-get install -y --no-install-recommends \
         ca-certificates libstdc++6 tzdata tar gzip \
     && rm -rf /var/lib/apt/lists/*
 
-# Node.js runtime for the background worker helper scripts (fetchers, prefetcher,
-# static-GTFS extractor, cache compression). Copied from the official Node image.
+# Node.js runtime for the writer service + transit/compression helpers (and the
+# Blood live workers spawned by the writer). Copied from the official Node image.
 COPY --from=frontend /usr/local/bin/node /usr/local/bin/node
 RUN node --version
 
 WORKDIR /app
 COPY --from=backend-build /src/backend/situation-monitor /app/backend/situation-monitor
-COPY backend/scripts/transit_prefetch.mjs \
-     backend/scripts/transit_fetch.mjs \
-     backend/scripts/transit_static.mjs \
-     backend/scripts/compress_files.mjs \
-     backend/scripts/compress_assets.mjs \
-     backend/scripts/docker_data_bootstrap.mjs \
-     /app/backend/scripts/
+# All runtime helpers: build_tiles.mjs + tile/ helpers, writer_server/pipeline,
+# reader_start_trigger, transit workers/prefetcher/static extractor, compression.
+# Legacy docker_data_bootstrap.mjs remains in the tree but is not invoked.
+COPY backend/scripts/ /app/backend/scripts/
 COPY --from=frontend /src/frontend/dist /app/frontend/dist
 COPY docker-entrypoint.sh /usr/local/bin/docker-entrypoint.sh
 RUN chmod +x /usr/local/bin/docker-entrypoint.sh /app/backend/situation-monitor \
@@ -102,10 +96,8 @@ WORKDIR /app/backend
 ENV PORT=8787 \
     BIND=0.0.0.0 \
     FRONTEND_DIST=/app/frontend/dist \
-    NODE_ENV=production \
-    SMC_DATA_URL=${SMC_DATA_URL} \
-    SMC_DATA_SHA256=${SMC_DATA_SHA256}
+    NODE_ENV=production
 EXPOSE 8787
 HEALTHCHECK --interval=30s --timeout=5s --start-period=20s --retries=3 \
-    CMD node -e "fetch('http://127.0.0.1:'+(process.env.PORT||8787)+'/api/status').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"
+    CMD node -e "const p=process.env.PORT||8787;const r=String(process.env.SMC_SERVICE_ROLE||'reader');const u=r.includes('writer')?'/healthz':'/api/status';fetch('http://127.0.0.1:'+p+u).then(x=>process.exit(x.ok?0:1)).catch(()=>process.exit(1))"
 ENTRYPOINT ["/usr/local/bin/docker-entrypoint.sh"]
