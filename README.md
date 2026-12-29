@@ -86,7 +86,11 @@ only while ROADS and ROAD LABELS are both on). Pans/zooms/rotations/resizes sche
 throttled tile sync using the same rotation-aware `visibleMapBounds` culling as the
 overlays. Explicit weather/temperature refresh reloads the catalog (`?t=...`, no-store)
 and bumps cache-busting tile query versions (`?v=N`) after clearing the JS cache so
-updated live geometry is fetched. Sparse/empty valid grid tiles return 200 with an empty SMCG
+updated live geometry is fetched. Level changes are stale-while-loading: while the
+new country/region/city tiles load, the previous level's WebGL buffers and road
+labels stay on screen (pinned in the tile cache) and are swapped out atomically
+when every wanted tile for the target level is ready, so zooming never blanks the
+map or double-draws fills. Sparse/empty valid grid tiles return 200 with an empty SMCG
 header (or `{"labels":[]}` for label JSON); unknown/malformed tile requests remain 404. In the deployed reader/writer architecture the tile catalog and tiles are
 served from the GCS tile DB (`smc-db/tiles/v1/...`); locally the same API is served from
 `backend/data/tiled/tiles/v1/`.

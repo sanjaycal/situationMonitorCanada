@@ -378,6 +378,10 @@ export class TileManager {
         kind: null,
         mode: null,
         wanted: new Map(),
+        // Tiles currently drawn (kept visible while a different level loads).
+        displayWanted: new Map(),
+        displayLevel: '',
+        pendingLevel: '',
         uploaded: new Set(),
         failed: new Map(),
         queueKeys: new Set(),
@@ -418,6 +422,9 @@ export class TileManager {
         layer.failed.clear()
         layer.queueKeys.clear()
         layer.wanted.clear()
+        layer.displayWanted = new Map()
+        layer.displayLevel = ''
+        layer.pendingLevel = ''
         layer.status = {
           level: '',
           wanted: 0,
@@ -450,6 +457,9 @@ export class TileManager {
     layer.uploaded.clear()
     layer.active = false
     layer.wanted.clear()
+    layer.displayWanted = new Map()
+    layer.displayLevel = ''
+    layer.pendingLevel = ''
     layer.failed.clear()
     layer.queueKeys.clear()
     this.queue = this.queue.filter((j) => j.layerName !== layer.name)
@@ -560,6 +570,9 @@ export class TileManager {
         }
       }
       layer.uploaded.clear()
+      layer.displayWanted = new Map()
+      layer.displayLevel = ''
+      layer.pendingLevel = ''
       layer.failed.clear()
       layer.queueKeys.clear()
       this.queue = this.queue.filter((j) => j.layerName !== layer.name)
@@ -585,6 +598,7 @@ export class TileManager {
     }
 
     const result = computeLayerTiles(meta, this.catalog, view, W, H)
+    const nextLevel = result.level || ''
     const wanted = new Map()
     for (const tile of result.tiles) {
       const url = this._tileUrl(layer, meta, tile.level, tile.id)
@@ -592,18 +606,39 @@ export class TileManager {
       wanted.set(tile.key, { ...tile, url, cacheKey })
     }
 
-    // Unload out-of-view WebGL buffers immediately (JS cache stays bounded).
+    // Stale-while-loading level switch: keep the currently displayed level's
+    // buffers/labels on screen while a different level loads. New geometry is
+    // uploaded only when every wanted tile for the target level is ready, and
+    // the swap happens synchronously (old removed + new added before a frame)
+    // so fills never double-draw or blank.
+    if (!nextLevel) {
+      layer.pendingLevel = ''
+      layer.displayLevel = ''
+      layer.displayWanted = new Map()
+    } else if (layer.displayLevel && nextLevel !== layer.displayLevel) {
+      layer.pendingLevel = nextLevel
+    } else {
+      layer.pendingLevel = ''
+      layer.displayLevel = nextLevel
+      layer.displayWanted = wanted
+    }
+    const keepDisplayed = !!layer.pendingLevel
+
+    // Unload out-of-view WebGL buffers immediately (except while the old
+    // higher-level tiles are being kept as the loading fallback).
     const target = this.getTarget()
-    for (const key of [...layer.uploaded]) {
-      if (!wanted.has(key)) {
-        if (target) {
-          try {
-            target.removeTileBuffer(spec.group, key)
-          } catch {
-            // ignore
+    if (!keepDisplayed) {
+      for (const key of [...layer.uploaded]) {
+        if (!wanted.has(key)) {
+          if (target) {
+            try {
+              target.removeTileBuffer(spec.group, key)
+            } catch {
+              // ignore
+            }
           }
+          layer.uploaded.delete(key)
         }
-        layer.uploaded.delete(key)
       }
     }
     for (const key of [...layer.failed.keys()]) {
@@ -625,7 +660,7 @@ export class TileManager {
         // Touch LRU order.
         this.cache.delete(tile.cacheKey)
         this.cache.set(tile.cacheKey, cached)
-        if (cached.kind === 'empty' || layer.ext === 'json') continue
+        if (cached.kind === 'empty' || layer.ext === 'json' || keepDisplayed) continue
         if (!layer.uploaded.has(key)) {
           const ok = this._upload(layer, key, cached.data)
           if (!ok) {
@@ -669,8 +704,70 @@ export class TileManager {
       this.queue.push(...toQueue)
       this.queue.sort((a, b) => a.priority - b.priority || a.dist - b.dist)
     }
-    layer.status = { ...layer.status, level: result.level || '', missing: false }
+    layer.status = { ...layer.status, level: nextLevel, missing: false }
+    this._maybeSwapDisplayed(layer)
     this._recomputeLayerStatus(layer)
+  }
+
+  /** Every tile wanted for the pending target level has data (or is legitimately
+   *  empty) and can be swapped in without gaps. */
+  _wantedTilesReady(layer) {
+    if (!layer.wanted.size) return false
+    for (const [key, tile] of layer.wanted) {
+      if (layer.uploaded.has(key)) continue
+      const cached = this.cache.get(tile.cacheKey)
+      if (!cached) return false
+      if (cached.kind === 'empty') continue
+      if (layer.ext === 'json') {
+        if (cached.kind !== 'json') return false
+        continue
+      }
+      if (cached.kind !== 'bin' || !cached.data) return false
+    }
+    return true
+  }
+
+  /** Complete a deferred level switch atomically once all target tiles are
+   *  loaded: upload the new geometry, drop the old fallback buffers, then
+   *  publish the new labels. On failure roll back and keep showing the old
+   *  level. */
+  _maybeSwapDisplayed(layer) {
+    if (!layer.active || !layer.pendingLevel) return false
+    if (layer.pendingLevel !== (layer.status?.level || '')) return false
+    if (!this._wantedTilesReady(layer)) return false
+    const target = this.getTarget()
+    const group = layer.spec?.group
+    if (!target || !group) return false
+    const wanted = layer.wanted
+    const added = []
+    if (layer.ext !== 'json') {
+      for (const [key, tile] of wanted) {
+        if (layer.uploaded.has(key)) continue
+        const cached = this.cache.get(tile.cacheKey)
+        if (!cached || cached.kind === 'empty') continue
+        if (cached.kind !== 'bin') continue
+        const ok = this._upload(layer, key, cached.data)
+        if (!ok) {
+          for (const nk of added) this._removeUpload(layer, nk)
+          return false
+        }
+        added.push(key)
+      }
+    }
+    for (const key of [...layer.uploaded]) {
+      if (wanted.has(key)) continue
+      try {
+        target.removeTileBuffer(group, key)
+      } catch {
+        // ignore
+      }
+      layer.uploaded.delete(key)
+    }
+    layer.displayWanted = new Map(wanted)
+    layer.displayLevel = layer.pendingLevel
+    layer.pendingLevel = ''
+    this._emitLabels(layer)
+    return true
   }
 
   _markTileLoaded(layer, key) {
@@ -715,7 +812,7 @@ export class TileManager {
       layer.ext === 'json'
     if (!isLabels) return
     const labels = []
-    for (const tile of layer.wanted.values()) {
+    for (const tile of layer.displayWanted.values()) {
       const entry = this.cache.get(tile.cacheKey)
       if (!entry || entry.kind !== 'json') continue
       const arr = Array.isArray(entry.data?.labels) ? entry.data.labels : []
@@ -876,7 +973,7 @@ export class TileManager {
       layer.failed.delete(job.tileKey)
       this._cachePut(layer, job, job.ext === 'json' ? 'json' : 'bin', data)
       if (layer.active && layer.version === job.layerVersion && layer.wanted.has(job.tileKey)) {
-        if (job.ext !== 'json' && !layer.uploaded.has(job.tileKey)) {
+        if (job.ext !== 'json' && !layer.pendingLevel && !layer.uploaded.has(job.tileKey)) {
           const ok = this._upload(layer, job.tileKey, data)
           if (!ok) {
             layer.failed.set(job.tileKey, {
@@ -888,6 +985,7 @@ export class TileManager {
           }
         }
       }
+      this._maybeSwapDisplayed(layer)
       this._recomputeLayerStatus(layer)
     } catch (err) {
       if (this._destroyed) return
@@ -897,6 +995,7 @@ export class TileManager {
         // as loaded so the layer settles without retrying forever.
         layer.failed.delete(job.tileKey)
         this._cachePut(layer, job, 'empty', null)
+        this._maybeSwapDisplayed(layer)
         this._recomputeLayerStatus(layer)
         return
       }
@@ -958,7 +1057,8 @@ export class TileManager {
           layer &&
           layer.active &&
           layer.version === entry.version &&
-          layer.wanted.has(entry.tileKey)
+          (layer.wanted.has(entry.tileKey) ||
+            (layer.displayWanted && layer.displayWanted.has(entry.tileKey)))
         if (!pinned) {
           evictKey = key
           break
@@ -1006,6 +1106,9 @@ export class TileManager {
         for (const key of [...layer.uploaded]) this._removeUpload(layer, key)
         layer.uploaded.clear()
         layer.wanted.clear()
+        layer.displayWanted = new Map()
+        layer.displayLevel = ''
+        layer.pendingLevel = ''
         layer.status = {
           level: '',
           wanted: 0,

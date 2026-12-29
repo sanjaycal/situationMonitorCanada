@@ -2711,3 +2711,29 @@ it has; catalog carries grid definitions so frontend/backend compute tiles.
   regression suites + fresh browser QA. Note Cloud Run can't guarantee
   background writer lifetime with min 0; ensure trigger/update path works
   from cold reader and document status.
+
+## Addendum 32: Keep higher-level tiles visible while lower-level tiles load
+
+User: "can we keep showing the higher level tiles while we are loading the lower ones?"
+
+- `TileManager` level switches use a stale-while-loading fallback: when the
+  target level (country → region → city, or back) differs from the currently
+  displayed level, the old level's WebGL tile buffers and JSON road labels stay
+  on screen while the new level's visible tiles load. New geometry tiles are
+  not uploaded into the shared layer group until every wanted tile for the
+  target level is ready (cached or fetched), then the swap happens
+  synchronously: new buffers upload, old buffers are removed before the next
+  animation frame, labels are republished, and a failed upload rolls back to
+  keep the old level. No frames mix/double-draw fills or blank the layer.
+- Cache LRU pins both wanted (incoming) and displayed/fallback tiles so old
+  level data cannot be evicted mid-load. Same-level pan/loads still upload
+  progressively and unload out-of-view buffers as before. If the target level
+  fails/times out, the previous level remains visible with the existing error/
+  retry UI; retrying swaps once all tiles arrive. Layer deactivate/refresh/
+  version-bump resets fallback state. Status still reports loading for the
+  target level until it swaps/settles.
+- Verified with CDP Fetch interception (country→region request blocked): old
+  country land fill/ridings pixels remain non-background and old country road
+  labels stay placed while region tile requests are held; releasing all region
+  tiles swaps to region geometry + labels with no console/JS/network errors.
+  Live Cloud Run QA confirms fallback swap on the deployed reader.
