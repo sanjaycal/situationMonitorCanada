@@ -402,7 +402,7 @@ test "status sources carry group, map, label and kind fields" {
         // base map source metadata is official Government of Canada / provincial; no legacy wording
         assert base_provider == "Natural Resources Canada · Statistics Canada · provincial hydrography"
         assert base_url == "https://open.canada.ca/data/en/dataset/6a8e6c9f-72a7-4bae-8613-40d39c8a1520"
-        assert base_detail == "NRCan Atlas of Canada 1:1M land/lakes/coasts/borders · NRCan 1:1M rivers · StatCan NRN roads · provincial city hydrography (OHN/BC FWA/AB Base/GRHQ)"
+        assert base_detail == "NRCan Atlas of Canada 1:1M land/lakes/coasts/borders · NRCan 1:1M rivers · StatCan 2026 RNF roads · provincial city hydrography (OHN/BC FWA/AB Base/GRHQ)"
         let bad_ne_1 = "Natural"
         let bad_ne_2 = " Earth"
         let bad_ne_3 = "natural"

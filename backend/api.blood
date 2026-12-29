@@ -814,7 +814,7 @@ fn handle_status(mut srv: Server) -> Response needs { std.sys.Clock, std.sys.Fs,
     w.field_str("url", "https://open.canada.ca/data/en/dataset/6a8e6c9f-72a7-4bae-8613-40d39c8a1520")
     w.field_bool("ready", base_ready)
     w.field_null("updated")
-    w.field_str("detail", "NRCan Atlas of Canada 1:1M land/lakes/coasts/borders · NRCan 1:1M rivers · StatCan NRN roads · provincial city hydrography (OHN/BC FWA/AB Base/GRHQ)")
+    w.field_str("detail", "NRCan Atlas of Canada 1:1M land/lakes/coasts/borders · NRCan 1:1M rivers · StatCan 2026 RNF roads · provincial city hydrography (OHN/BC FWA/AB Base/GRHQ)")
     w.end_object()
     w.end_array()
     let now_epoch = current_epoch()
