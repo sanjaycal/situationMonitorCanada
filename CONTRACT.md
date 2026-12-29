@@ -2381,3 +2381,76 @@ runtime data archive like other derived data.
   pick + selected outline topmost; feature card; search; combos; URL deep
   link; no data requests at boot; payload/timing; mobile usable; credits;
   regression suites. QA pass.
+
+## Addendum 28: all released 2026 Census boundary levels (DA + DB)
+
+User: "I also want the subdivisions and whatnot, I want to see all the data
+that has been released so far." The Nov 18, 2026 boundary release covers 10
+levels; Addendum 27 included 8 (pr, car, er, fed, cd, ccs, csd, ada) and
+omitted DA (59,604) and DB (508,248 because too large for single buffers. Add
+both so every released boundary level is viewable:
+- **DA (Dissemination areas)**: standard full level if practical — data agent
+  may include it as a normal `<level>/` (`borders.bin`/`pick.bin`/`features.json`)
+  with a looser border budget (target br ≤ ~4 MB) and verified urban pick
+  probes; if pick gaps/size make that impractical, DA may use the tiled scheme
+  below instead (state which). Must be selectable/searchable as a normal level
+  if full.
+- **DB (Dissemination blocks, 508,248 features)**: **tiled level** under
+  `backend/data/derived/census/2026/db/`:
+  - `manifest.json`: `{level:"db", tiled:true, grid:{tile_m:int, ...}, tile_count,
+    feature_count:508248, tiles:[{id, bbox:[minx,miny,maxx,maxy], features:n,
+    border_bytes, border_br_bytes, features_bytes, pick_bytes}], source…}`.
+    Fixed map-space square grid (tile_m chosen e.g. 20–40 km so typical urban
+    tile borders br ≤ ~300 KB; every feature assigned to **every tile its bbox
+    intersects**, geometry not clipped — duplicates harmless same colour;
+    invariant: any point inside a feature lies in a tile containing it).
+  - `tiles/<tileId>/` (`<tileId>` = safe `x_y` grid indices):
+    `borders.bin` SMCG kind 17 lines for tile features, `pick.bin` SMCP local
+    index 0..n-1, `features.json` local feature attrs (uid=DBUID, dguid,
+    `name:"DB <uid>"`, name_fr, province, land_area_m2; DB has no names), all
+    with `.br/.gz` siblings. Every DB feature kept (may drop tiny extra
+    islands/holes; tune simplification tolerance, e.g., 10–30 m, while keeping
+    points/size manageable; target total DB derived compressed growth modest;
+    validate pick coverage across cities/rural and all 508,248 features present
+    in ≥1 tile).
+  - `index.json`: add `da` and `db` entries (db has `tiled:true`; groups:
+    Statistical; counts/types; omit removed from `omitted_levels`; update
+    README/credits/status detail to list all 10 levels; no DA/DB omission text
+    except notes if DA tiled).
+- Backend pure-artifact routes (+ tests, ≤10 ms):
+  - `GET /api/census/2026/tiles/<level>` → tile manifest JSON (precompressed
+    siblings; 404 unknown/non-tiled).
+  - `GET /api/census/2026/tile/<level>/<tile_id>/borders` → SMCG kind 17 tile
+    buffer (br/gz; 404 bad tile).
+  - `GET /api/census/2026/tile/<level>/<tile_id>/pick?x=&y=` → tile pick using
+    localized tile `pick.bin` (lazy-load/cache tile pick+features in server;
+    return `{level,tile,index,feature | null}`); same 400/404 rules.
+  - `GET /api/census/2026/tile/<level>/<tile_id>/feature/<index>` → attrs +
+    rings for topmost outline; `GET .../features` optional.
+  - Strict tile id validation; unknown/non-tiled level 404; lazy data arrival
+    after startup works.
+- Frontend: level chips now show all 10 released levels (statistical group
+  includes Dissemination areas and Dissemination blocks). Full levels use
+  existing path. For tiled level(s) (DB, and DA if tiled):
+  - fetch tile manifest; only when viewport width ≤ threshold (e.g., ~80–120 km)
+    fetch/display visible tiles (bbox intersect + small margin; cap tiles per
+    view/parallelism; show hint "Zoom in to see dissemination blocks" when too
+    wide; loading indicator). WebGL census layer supports multiple tile
+    buffers (upload per loaded tile in `censusBorder`; cache session; clear on
+    level switch/disable). Pan/zoom loads new visible tiles.
+  - hover/click: determine tile containing map point, call tile pick endpoint
+    (throttled); tooltip; click selects block → topmost outline via tile
+    feature rings endpoint + card fields (DB names `DB <uid>`); Esc/empty clears;
+    click priority unchanged; zoom/pan selection clears if out of view? keep if
+    still loaded.
+  - DB tiled level: no global search/deep-link selection initially (disable
+    search with note "Search available for larger boundary levels — click a
+    block on the map"; `census=<uid>` ignored/dropped for tiled level) unless
+    backend provides a search/index cheaply; URL still keeps
+    `census_level=db`.
+  - Credits/static fallback/README: all 10 levels + tiled-loading note.
+- Verify/QA: counts (DA 59,604; DB 508,248), tile manifest/data sizes & br,
+  every feature covered once per intersecting tile, pick probes across
+  cities/rural/holes, tiles load as zoom/pan, no requests at boot/wide zoom,
+  buffer draw alignment & deep zoom, selection outline, phone, credits,
+  regressions, data archive/Cloud Run deployment updated afterward.

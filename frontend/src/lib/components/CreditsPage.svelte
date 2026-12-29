@@ -7,7 +7,8 @@
     CENSUS_FALLBACK_LEVELS,
     CENSUS_LICENCE,
     CENSUS_LICENCE_URL,
-    CENSUS_OPEN_DATA_URL
+    CENSUS_OPEN_DATA_URL,
+    censusLevelName
   } from '../census.js'
 
   // Editorial copy per /api/status source id (licence, what we use, extra
@@ -163,7 +164,7 @@
       name: '2026 Census boundary files',
       provider: 'Statistics Canada',
       url: 'https://www12.statcan.gc.ca/census-recensement/2026/geo/sip-pis/boundary-limites/index2026-eng.cfm?year=26',
-      detail: 'Provinces, regions, FED, CD, CCS, CSD, ADA · 2026 Census Boundary Files',
+      detail: 'Provinces, regions, FED, CD, CCS, CSD, ADA, DA, DB · 2026 Census Boundary Files',
       updated: '2026-11-18',
       ready: true
     },
@@ -521,7 +522,7 @@
     const licenceUrl = safeHref(src.licence_url) || CENSUS_LICENCE_URL
     const licence = src.licence || CENSUS_LICENCE
     const levels = Array.isArray(m?.levels) && m.levels.length ? m.levels : CENSUS_FALLBACK_LEVELS
-    const levelNames = levels.map((l) => l?.name || l?.id).filter(Boolean)
+    const levelNames = levels.map((l) => (l ? censusLevelName(l.id, levels) : '')).filter(Boolean)
     const count = levels.length
     const links = []
     if (openData && openData !== dataset) {
@@ -540,9 +541,9 @@
       },
       {
         licence,
-        what: `Statistics Canada — 2026 Census Boundary Files (Generalized cartographic boundary files): ${levelNames.join(', ')}. Official 2026 Census geography published as Esri REST services on geo.statcan.gc.ca, prepared offline in the Elections Canada Lambert Conformal Conic map space and rendered as an indigo WebGL boundary overlay with map pick, hover/click details, feature outline and per-level search.`,
+        what: `Statistics Canada — 2026 Census Boundary Files (Generalized cartographic boundary files): ${levelNames.join(', ')}. Official 2026 Census geography published as Esri REST services on geo.statcan.gc.ca, prepared offline in the Elections Canada Lambert Conformal Conic map space and rendered as an indigo WebGL boundary overlay with map pick, hover/click details, feature outline and per-level search. Tiled levels (dissemination blocks, or dissemination areas when tiled) load visible map tiles on demand only when zoomed in (viewport width ≤ ~90 km); full levels are searchable.`,
         links,
-        notes: `Statistics Canada, 2026 Census Boundary Files — ${licence}. Levels included: ${levelNames.join(', ')} (${count}). Data is not stored in this repository; prepared files live with the backend and are served same-origin from /api/census/2026/... (manifest, per-level kind-17 border lines, pick index, feature attributes/rings and feature list). The browser never calls geo.statcan.gc.ca directly.`
+        notes: `Statistics Canada, 2026 Census Boundary Files — ${licence}. Levels included: ${levelNames.join(', ')} (${count}). Data is not stored in this repository; prepared files live with the backend and are served same-origin from /api/census/2026/... (manifest, per-level kind-17 border lines, pick index, feature attributes/rings and feature list; tiled levels add /tiles/<level> plus per-tile borders, pick and feature endpoints). Dissemination blocks are tiled and only fetched for the visible viewport at deep zoom; the browser never calls geo.statcan.gc.ca directly.`
       }
     )
   }

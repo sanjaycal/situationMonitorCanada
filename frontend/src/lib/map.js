@@ -101,6 +101,8 @@ export class ElectionMap {
     // `cityWaterVisible` the subset currently intersecting the viewport.
     this.cityWaterLoaded = new Set()
     this.cityWaterVisible = new Set()
+    // Tiled census boundary buffers (Addenda 28): tileKey -> layer `ct:<key>`.
+    this.censusTileKeys = new Set()
 
     this.view = { cx: 0, cy: 0, scale: 1e-4 }
     this.W = 0
@@ -535,9 +537,40 @@ export class ElectionMap {
     this._setRaw('censusBorder', buffer, 'LINES')
   }
 
-  /** Remove the census boundary lines (layer disabled / level switching). */
+  /** Remove the standard (single-buffer) census boundary lines (layer
+   *  disabled / level switching). */
   clearCensusBorders() {
     if (this._dropRaw('censusBorder')) this.markDirty()
+  }
+
+  /** Upload one tiled census level buffer (SMCG kind 17 LINES) under a tile
+   *  key; multiple tile buffers are drawn together in the censusBorder step. */
+  setCensusTileBuffer(tileKey, buffer) {
+    const key = String(tileKey ?? '')
+    if (!key) throw new Error('census tile buffer needs a tile key')
+    this._expect(buffer, 17)
+    this._setRaw(`ct:${key}`, buffer, 'LINES')
+    this.censusTileKeys.add(key)
+  }
+
+  /** Remove a single tiled census buffer (cache eviction / tile cleanup). */
+  removeCensusTileBuffer(tileKey) {
+    const key = String(tileKey ?? '')
+    if (!key || !this.censusTileKeys.has(key)) return
+    this.censusTileKeys.delete(key)
+    if (this._dropRaw(`ct:${key}`)) this.markDirty()
+    else this.markDirty()
+  }
+
+  /** Remove every tiled census buffer (level switch / tile hide / disable). */
+  clearCensusTiles() {
+    if (!this.censusTileKeys.size) return
+    let changed = false
+    for (const key of [...this.censusTileKeys]) {
+      if (this._dropRaw(`ct:${key}`)) changed = true
+    }
+    this.censusTileKeys.clear()
+    if (changed) this.markDirty()
   }
 
   /** Upload the current-temperature Voronoi-style nearest-station blended
@@ -1147,8 +1180,13 @@ export class ElectionMap {
 
     // 7c. 2026 Census boundary lines (kind 17, pre-coloured indigo): above
     //     the land/election/city-water layers, below the translucent weather
-    //     layer. One level is uploaded at a time.
-    if (this.activeLayers.census) this._draw('censusBorder', 0, 0, 0)
+    //     layer. Standard levels use one censusBorder buffer; tiled levels
+    //     (dissemination blocks, or DA when tiled) draw all uploaded tile
+    //     buffers together in the same step.
+    if (this.activeLayers.census) {
+      this._draw('censusBorder', 0, 0, 0)
+      for (const key of this.censusTileKeys) this._draw(`ct:${key}`, 0, 0, 0)
+    }
 
     // 8. Weather layer (topmost data layer, translucent): weather fill ->
     //    weather borders (never clipped; sits on top of everything else).

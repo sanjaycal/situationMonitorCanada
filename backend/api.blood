@@ -46,6 +46,11 @@ pub enum ApiRoute {
     CensusFeatures { level: str }
     CensusPick
     CensusFeature { level: str, index: str }
+    CensusTiles { level: str }
+    CensusTileBorders { level: str, tile: str }
+    CensusTileFeatures { level: str, tile: str }
+    CensusTilePick { level: str, tile: str }
+    CensusTileFeature { level: str, tile: str, index: str }
     Pick
     Unknown
 }
@@ -89,7 +94,22 @@ fn census_level_known(level: str) -> bool {
     }
     level == "pr" || level == "car" || level == "er" || level == "fed" ||
         level == "cd" || level == "ccs" || level == "csd" || level == "ada" ||
-        level == "da"
+        level == "da" || level == "db"
+}
+
+/// Strict tile id: `<digits>_<digits>` (e.g. `3_4`), safe path segment.
+fn census_tile_id_ok(tile: str) -> bool {
+    let parts = tile.split("_")
+    if parts.len() != 2 { return false }
+    for i in 0..2 {
+        let p = parts[i]
+        if p.is_empty() || p.len() > 9 { return false }
+        for j in 0..p.len() {
+            let c = p.byte(j)
+            if c < '0' || c > '9' { return false }
+        }
+    }
+    true
 }
 
 fn all_digits(s: str) -> bool {
@@ -312,6 +332,22 @@ pub fn match_api(path: str) -> ApiRoute {
         if parts.len() == 3 && parts[0] == "feature" && census_slug_ok(parts[1]) && !parts[2].is_empty() {
             return .CensusFeature { level: parts[1].clone(), index: parts[2].clone() }
         }
+        if parts.len() == 2 && parts[0] == "tiles" && census_slug_ok(parts[1]) {
+            return .CensusTiles { level: parts[1].clone() }
+        }
+        if parts.len() >= 4 && parts[0] == "tile" && census_slug_ok(parts[1]) && census_tile_id_ok(parts[2]) {
+            let level = parts[1].clone()
+            let tile = parts[2].clone()
+            if parts.len() == 4 {
+                if parts[3] == "borders" { return .CensusTileBorders { level, tile } }
+                if parts[3] == "features" { return .CensusTileFeatures { level, tile } }
+                if parts[3] == "pick" { return .CensusTilePick { level, tile } }
+            }
+            if parts.len() == 5 && parts[3] == "feature" && !parts[4].is_empty() {
+                return .CensusTileFeature { level, tile, index: parts[4].clone() }
+            }
+            return .Unknown
+        }
         return .Unknown
     }
     if path == "/api/pick" {
@@ -339,6 +375,16 @@ pub struct CensusLevelCache {
     pub features: Vec<CensusFeature>
 }
 
+pub struct CensusTileCache {
+    pub level: str
+    pub tile: str
+    pub loaded: bool
+    pub pick: PickIndex
+    pub features: Vec<CensusFeature>
+}
+
+pub const CENSUS_TILE_CACHE_CAP: u64 = 128
+
 pub struct Server {
     pub pick_2025: PickIndex,
     pub pick_2021: PickIndex,
@@ -346,6 +392,7 @@ pub struct Server {
     pub temperature: TemperatureCache,
     pub transit: TransitState,
     pub census: Vec<CensusLevelCache>,
+    pub census_tiles: Vec<CensusTileCache>,
     pub census_base: str,
     pub dist: str
 }
@@ -372,7 +419,7 @@ pub fn Server.load(dist: str) -> Server needs { std.sys.Fs } {
     let weather = load_cache_from_disk()
     let temperature = TemperatureCache.empty()
     let transit = transit_state_with_keys("", "", "")
-    Server { pick_2025, pick_2021, weather, temperature, transit, census: [], census_base: "data/derived/census/2026".clone(), dist: dist.clone() }
+    Server { pick_2025, pick_2021, weather, temperature, transit, census: [], census_tiles: [], census_base: "data/derived/census/2026".clone(), dist: dist.clone() }
 }
 
 // ------------------------------------------------------------ JSON helpers
@@ -676,7 +723,7 @@ fn handle_status(srv: Server) -> Response needs { std.sys.Clock, std.sys.Fs } {
     w.field_str("url", "https://www12.statcan.gc.ca/census-recensement/2026/geo/sip-pis/boundary-limites/index2026-eng.cfm?year=26")
     w.field_bool("ready", census_ready)
     w.field_str("updated", "2026-11-18")
-    w.field_str("detail", "Provinces, regions, FED, CD, CCS, CSD, ADA · 2026 Census Boundary Files")
+    w.field_str("detail", "Provinces, regions, FED, CD, CCS, CSD, ADA, DA, DB · 2026 Census Boundary Files")
     w.end_object()
     w.begin_object()
     w.field_str("id", "base-map")
@@ -1026,16 +1073,24 @@ fn parse_census_features(data: [u8]) -> Option<Vec<CensusFeature>> {
     parsed
 }
 
-fn census_load_level(base: str, level: str) -> Option<(PickIndex, Vec<CensusFeature>)> needs { std.sys.Fs } {
-    let pick_opt = read_file_opt("${base}/${level}/pick.bin")
+fn census_load_pick_features(pick_path: str, feat_path: str) -> Option<(PickIndex, Vec<CensusFeature>)> needs { std.sys.Fs } {
+    let pick_opt = read_file_opt(pick_path)
     if pick_opt is .None { return .None }
     let parsed_pick = PickIndex.parse(pick_opt ?? [])
     if parsed_pick is .None { return .None }
-    let feat_opt = read_file_opt("${base}/${level}/features.json")
+    let feat_opt = read_file_opt(feat_path)
     if feat_opt is .None { return .None }
     let parsed_feats = parse_census_features(feat_opt ?? [])
     if parsed_feats is .None { return .None }
     .Some((parsed_pick ?? PickIndex.empty(), parsed_feats ?? []))
+}
+
+fn census_load_level(base: str, level: str) -> Option<(PickIndex, Vec<CensusFeature>)> needs { std.sys.Fs } {
+    census_load_pick_features("${base}/${level}/pick.bin", "${base}/${level}/features.json")
+}
+
+fn census_level_tiled(base: str, level: str) -> bool needs { std.sys.Fs } {
+    path_exists("${base}/${level}/manifest.json")
 }
 
 fn census_cache_find(srv: Server, level: str) -> Option<u64> {
@@ -1068,6 +1123,43 @@ pub fn census_ensure_loaded_at(mut srv: Server, level: str, base: str) -> bool n
 fn census_ensure_loaded(mut srv: Server, level: str) -> bool needs { std.sys.Fs } {
     let base = srv.census_base.clone()
     census_ensure_loaded_at(mut srv, level, base)
+}
+
+fn census_tile_cache_find(srv: Server, level: str, tile: str) -> Option<u64> {
+    for i in 0..srv.census_tiles.len() {
+        if srv.census_tiles[i].level == level && srv.census_tiles[i].tile == tile {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+pub fn census_ensure_tile_loaded_at(mut srv: Server, level: str, tile: str, base: str) -> bool needs { std.sys.Fs } {
+    let found_opt = census_tile_cache_find(srv, level, tile)
+    if found_opt is .None {
+        if srv.census_tiles.len() >= CENSUS_TILE_CACHE_CAP {
+            let _ = try { srv.census_tiles.remove(0)?; true } catch { std.NotFound { .. } => false }
+        }
+        srv.census_tiles.push(CensusTileCache { level: level.clone(), tile: tile.clone(), loaded: false, pick: PickIndex.empty(), features: [] })
+    }
+    let idx = census_tile_cache_find(srv, level, tile) ?? 0
+    if !srv.census_tiles[idx].loaded {
+        let loaded_opt = census_load_pick_features(
+            "${base}/${level}/tiles/${tile}/pick.bin",
+            "${base}/${level}/tiles/${tile}/features.json"
+        )
+        if loaded_opt is .Some(pair) {
+            srv.census_tiles[idx].pick = pair.0
+            srv.census_tiles[idx].features = pair.1
+            srv.census_tiles[idx].loaded = true
+        }
+    }
+    srv.census_tiles[idx].loaded
+}
+
+fn census_ensure_tile_loaded(mut srv: Server, level: str, tile: str) -> bool needs { std.sys.Fs } {
+    let base = srv.census_base.clone()
+    census_ensure_tile_loaded_at(mut srv, level, tile, base)
 }
 
 fn write_census_feature(mut w: std.json.Writer, f: CensusFeature) {
@@ -1110,6 +1202,9 @@ fn handle_census_borders(base: str, level: str, want: u8) -> Response needs { st
     if !census_level_known(level) {
         return json_error(404, "unknown census level")
     }
+    if census_level_tiled(base, level) {
+        return json_error(404, "census level is tiled")
+    }
     let found = serve_disk_path("${base}/${level}/borders.bin", "application/octet-stream", true, want, CACHE_API_DATA)
     if found is .Some(resp) {
         resp
@@ -1121,6 +1216,9 @@ fn handle_census_borders(base: str, level: str, want: u8) -> Response needs { st
 fn handle_census_features(base: str, level: str, want: u8) -> Response needs { std.sys.Fs } {
     if !census_level_known(level) {
         return json_error(404, "unknown census level")
+    }
+    if census_level_tiled(base, level) {
+        return json_error(404, "census level is tiled")
     }
     let found = serve_disk_path("${base}/${level}/features.json", "application/json; charset=utf-8", true, want, CACHE_API_DATA)
     if found is .Some(resp) {
@@ -1173,6 +1271,9 @@ fn handle_census_pick(mut srv: Server, query: str) -> Response needs { std.sys.F
     }
     let x = x_val ?? 0.0
     let y = y_val ?? 0.0
+    if census_level_tiled(srv.census_base.clone(), level) {
+        return json_error(404, "census level is tiled")
+    }
     if !census_ensure_loaded(mut srv, level) {
         return json_error(404, "census data unavailable")
     }
@@ -1215,11 +1316,163 @@ fn handle_census_feature(mut srv: Server, level: str, index_str: str) -> Respons
         return json_error(400, "invalid feature index")
     }
     let idx = parsed_idx ?? 0
+    if census_level_tiled(srv.census_base.clone(), level) {
+        return json_error(404, "census level is tiled")
+    }
     if !census_ensure_loaded(mut srv, level) {
         return json_error(404, "census data unavailable")
     }
     let slot = census_cache_find(srv, level) ?? 0
     census_feature_response(level, idx, srv.census[slot].pick, srv.census[slot].features)
+}
+
+fn handle_census_tiles(base: str, level: str, want: u8) -> Response needs { std.sys.Fs } {
+    if !census_level_known(level) {
+        return json_error(404, "unknown census level")
+    }
+    let found = serve_disk_path("${base}/${level}/manifest.json", "application/json; charset=utf-8", true, want, CACHE_API_DATA)
+    if found is .Some(resp) {
+        resp
+    } else {
+        json_error(404, "census tiles unavailable")
+    }
+}
+
+fn handle_census_tile_borders(base: str, level: str, tile: str, want: u8) -> Response needs { std.sys.Fs } {
+    if !census_level_known(level) {
+        return json_error(404, "unknown census level")
+    }
+    if !census_tile_id_ok(tile) {
+        return json_error(404, "unknown census tile")
+    }
+    if !census_level_tiled(base, level) {
+        return json_error(404, "unknown census tile")
+    }
+    let found = serve_disk_path("${base}/${level}/tiles/${tile}/borders.bin", "application/octet-stream", true, want, CACHE_API_DATA)
+    if found is .Some(resp) {
+        resp
+    } else {
+        json_error(404, "census tile data unavailable")
+    }
+}
+
+fn handle_census_tile_features(base: str, level: str, tile: str, want: u8) -> Response needs { std.sys.Fs } {
+    if !census_level_known(level) {
+        return json_error(404, "unknown census level")
+    }
+    if !census_tile_id_ok(tile) {
+        return json_error(404, "unknown census tile")
+    }
+    if !census_level_tiled(base, level) {
+        return json_error(404, "unknown census tile")
+    }
+    let found = serve_disk_path("${base}/${level}/tiles/${tile}/features.json", "application/json; charset=utf-8", true, want, CACHE_API_DATA)
+    if found is .Some(resp) {
+        resp
+    } else {
+        json_error(404, "census tile data unavailable")
+    }
+}
+
+fn census_tile_pick_response(level: str, tile: str, pick: PickIndex, features: Vec<CensusFeature>, x: f64, y: f64) -> Response {
+    let picked = pick.pick(x, y)
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("level", level)
+    w.field_str("tile", tile)
+    if picked is .Some(ed) {
+        let idx = ed.to_u64()
+        w.field_u64("index", idx)
+        w.key("feature")
+        if idx < features.len() {
+            write_census_feature(mut w, features[idx])
+        } else {
+            w.null()
+        }
+    } else {
+        w.field_null("index")
+        w.field_null("feature")
+    }
+    w.end_object()
+    Response.json_text(200, w.finish())
+}
+
+fn handle_census_tile_pick(mut srv: Server, level: str, tile: str, query: str) -> Response needs { std.sys.Fs } {
+    if !census_level_known(level) {
+        return json_error(404, "unknown census level")
+    }
+    if !census_tile_id_ok(tile) {
+        return json_error(404, "unknown census tile")
+    }
+    if !census_level_tiled(srv.census_base.clone(), level) {
+        return json_error(404, "unknown census tile")
+    }
+    let x_opt = query_param(query, "x")
+    let y_opt = query_param(query, "y")
+    if x_opt is .None || y_opt is .None {
+        return json_error(400, "x and y are required")
+    }
+    let x_val: Option<f64> = if x_opt is .Some(sv) { parse_finite_f64(sv) } else { .None }
+    let y_val: Option<f64> = if y_opt is .Some(sv) { parse_finite_f64(sv) } else { .None }
+    if x_val is .None || y_val is .None {
+        return json_error(400, "x and y must be finite numbers")
+    }
+    let x = x_val ?? 0.0
+    let y = y_val ?? 0.0
+    if !census_ensure_tile_loaded(mut srv, level, tile) {
+        return json_error(404, "census tile data unavailable")
+    }
+    let slot = census_tile_cache_find(srv, level, tile) ?? 0
+    census_tile_pick_response(level, tile, srv.census_tiles[slot].pick, srv.census_tiles[slot].features, x, y)
+}
+
+fn census_tile_feature_response(level: str, tile: str, idx: u64, pick: PickIndex, features: Vec<CensusFeature>) -> Response {
+    let rings_opt = pick.feature_rings(idx)
+    if rings_opt is .None || idx >= features.len() {
+        return json_error(404, "census feature not found")
+    }
+    let rings = rings_opt ?? []
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("level", level)
+    w.field_str("tile", tile)
+    w.field_u64("index", idx)
+    w.key("feature")
+    write_census_feature(mut w, features[idx])
+    w.key("rings")
+    write_census_rings(mut w, rings)
+    w.end_object()
+    Response.json_text(200, w.finish())
+}
+
+fn handle_census_tile_feature(mut srv: Server, level: str, tile: str, index_str: str) -> Response needs { std.sys.Fs } {
+    if !census_level_known(level) {
+        return json_error(404, "unknown census level")
+    }
+    if !census_tile_id_ok(tile) {
+        return json_error(404, "unknown census tile")
+    }
+    if !census_level_tiled(srv.census_base.clone(), level) {
+        return json_error(404, "unknown census tile")
+    }
+    if !all_digits(index_str) {
+        return json_error(400, "invalid feature index")
+    }
+    let parsed_idx: Option<u64> = try {
+        .Some(std.num.parse_u64(index_str.trim())?)
+    } catch {
+        std.Malformed { .. } => .None,
+        std.Overflow {} => .None
+    }
+    if parsed_idx is .None {
+        return json_error(400, "invalid feature index")
+    }
+    let idx = parsed_idx ?? 0
+    if !census_ensure_tile_loaded(mut srv, level, tile) {
+        return json_error(404, "census tile data unavailable")
+    }
+    let slot = census_tile_cache_find(srv, level, tile) ?? 0
+    census_tile_feature_response(level, tile, idx, srv.census_tiles[slot].pick, srv.census_tiles[slot].features)
 }
 
 // ------------------------------------------------------------ /api/pick
@@ -1373,6 +1626,11 @@ fn handle_api_inner(mut srv: Server, path: str, query: str, accept: str) -> Resp
         .CensusFeatures { level } => handle_census_features(srv.census_base.clone(), level, want),
         .CensusPick => gzip_dynamic(handle_census_pick(mut srv, query), gz),
         .CensusFeature { level, index } => gzip_dynamic(handle_census_feature(mut srv, level, index), gz),
+        .CensusTiles { level } => handle_census_tiles(srv.census_base.clone(), level, want),
+        .CensusTileBorders { level, tile } => handle_census_tile_borders(srv.census_base.clone(), level, tile, want),
+        .CensusTileFeatures { level, tile } => handle_census_tile_features(srv.census_base.clone(), level, tile, want),
+        .CensusTilePick { level, tile } => gzip_dynamic(handle_census_tile_pick(mut srv, level, tile, query), gz),
+        .CensusTileFeature { level, tile, index } => gzip_dynamic(handle_census_tile_feature(mut srv, level, tile, index), gz),
         .Pick => gzip_dynamic(handle_pick(srv, query), gz),
         .Unknown => json_error(404, "not found"),
     }

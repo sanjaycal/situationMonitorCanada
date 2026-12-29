@@ -27,6 +27,14 @@
     featuresError = '',
     selected = null,
     detail = null,
+    tiled = false,
+    tileManifestLoading = false,
+    tileManifestError = '',
+    tileZoomTooWide = false,
+    tileWantedCount = 0,
+    tileLoadingCount = 0,
+    tileErrorCount = 0,
+    tileErrorText = '',
     width = 360,
     oncollapse,
     onlevel,
@@ -35,6 +43,8 @@
     onretrymeta,
     onretryborders,
     onretryfeatures,
+    onretrytilemanifest,
+    onretrytiles,
     onretrydetail
   } = $props()
 
@@ -57,7 +67,11 @@
   const licence = $derived(source.licence || CENSUS_LICENCE)
 
   const selDetail = $derived(
-    selected && detail && detail.level === selected.level && detail.index === selected.index
+    selected &&
+    detail &&
+    detail.level === selected.level &&
+    detail.index === selected.index &&
+    (detail.tile ?? null) === (selected.tile ?? null)
       ? detail
       : null
   )
@@ -161,6 +175,15 @@
         {/if}
       </div>
     {/if}
+    {#if tileManifestError}
+      <div class="werror tile-manifest-err" role="status">
+        <span class="werror-k" aria-hidden="true">!</span>
+        <span class="werror-t">tile manifest — {tileManifestError}</span>
+        {#if onretrytilemanifest}
+          <button class="inline-retry" type="button" onclick={onretrytilemanifest}>↻ retry</button>
+        {/if}
+      </div>
+    {/if}
     {#if bordersError}
       <div class="fieldnote warn border-err" role="status">
         <span class="fmsg">boundaries — {bordersError}</span>
@@ -216,15 +239,46 @@
 
       <section class="block credit-block">
         <p class="census-credit">
-          Statistics Canada, 2026 Census Boundary Files · generalized cartographic boundary files · {licence}.
+          Statistics Canada, 2026 Census Boundary Files · generalized cartographic boundary files · {licence}{#if tiled} · tiled zoom loading{/if}.
           <a href={datasetHref} target="_blank" rel="noopener noreferrer" aria-label="Statistics Canada 2026 Census boundary files (opens in a new tab)">dataset ↗</a>
           <a href={openDataHref} target="_blank" rel="noopener noreferrer" aria-label="Open Government open data (opens in a new tab)">open data ↗</a>
           <a href={licenceHref} target="_blank" rel="noopener noreferrer" aria-label="Open Government Licence – Canada (opens in a new tab)">licence ↗</a>
         </p>
       </section>
 
+      {#if tiled}
+        {#if tileManifestLoading}
+          <div class="pstate tile-loading" role="status">loading tile manifest…</div>
+        {:else if tileManifestError}
+          <div class="pstate err tile-manifest-state" role="status">tile manifest unavailable — retry above</div>
+        {:else if tileZoomTooWide}
+          <div class="tile-hint" role="status">Zoom in to see {levelName.toLowerCase()}</div>
+          <p class="search-hint">
+            {levelName} load as map tiles only when zoomed in (viewport width ≤ ~90 km); pan and zoom to
+            load the visible map tiles.
+          </p>
+        {:else}
+          {#if tileLoadingCount > 0}
+            <div class="fieldnote tile-loading" role="status">
+              <span class="fmsg">loading {tileLoadingCount} of {Math.max(tileWantedCount, tileLoadingCount)} {levelName.toLowerCase()} tiles…</span>
+            </div>
+          {/if}
+          {#if tileErrorCount > 0}
+            <div class="fieldnote warn tile-err" role="status">
+              <span class="fmsg">tiles — {tileErrorText}</span>
+              {#if onretrytiles}
+                <button class="inline-retry" type="button" onclick={onretrytiles}>↻ retry</button>
+              {/if}
+            </div>
+          {/if}
+          {#if tileWantedCount > 0 && tileLoadingCount === 0 && tileErrorCount === 0}
+            <div class="tile-status micro" role="status">{formatNumber(tileWantedCount)} map tiles in view</div>
+          {/if}
+        {/if}
+      {/if}
+
       {#if selected}
-        <section class="census-feature-card" data-level={selected.level} data-index={selected.index} aria-label="Selected census boundary">
+        <section class="census-feature-card" data-level={selected.level} data-index={selected.index} data-tile={selected.tile ?? ''} aria-label="Selected census boundary">
           <div class="dhead">
             <div class="dtitle">
               <div class="micro">selected boundary</div>
@@ -254,6 +308,28 @@
         </section>
       {/if}
 
+      {#if tiled}
+        <section class="block search-block tiled-search">
+          <div class="kicker">
+            <span class="micro">search {levelName}</span><span class="rule" aria-hidden="true"></span>
+            <span class="idx">{formatNumber(shownTotal ?? 0)}</span>
+          </div>
+          <label class="search-wrap">
+            <span class="sr-only">Search {levelName}</span>
+            <input
+              class="census-search"
+              type="search"
+              autocomplete="off"
+              spellcheck="false"
+              placeholder={`Search unavailable for ${levelName.toLowerCase()}`}
+              disabled
+            />
+          </label>
+          <p class="search-hint tiled-search-note">
+            Search available for larger boundary levels — click a block on the map.
+          </p>
+        </section>
+      {:else}
       <section class="block search-block">
         <div class="kicker">
           <span class="micro">search {levelName}</span><span class="rule" aria-hidden="true"></span>
@@ -310,6 +386,7 @@
           </p>
         {/if}
       </section>
+      {/if}
     {/if}
   </div>
 </aside>
@@ -807,6 +884,31 @@
     font-size: 0.62rem;
     line-height: 1.55;
     color: var(--dim);
+  }
+
+  .tile-hint {
+    padding: 0.45rem 0.55rem;
+    border: 1px solid var(--accent-dim);
+    background: var(--panel-hi);
+    font-size: 0.68rem;
+    line-height: 1.4;
+    letter-spacing: 0.04em;
+    color: var(--accent);
+  }
+
+  .tile-status {
+    font-size: 0.56rem;
+    letter-spacing: 0.06em;
+    text-transform: uppercase;
+    color: var(--dim);
+  }
+
+  .tile-manifest-err .werror-t {
+    flex: 1 1 auto;
+  }
+
+  .census-search:disabled {
+    opacity: 0.7;
   }
 
   .mono {

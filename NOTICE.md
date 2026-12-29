@@ -17,8 +17,9 @@ and the in-app `/credits` page for the full, current list and links):
 - **Natural Resources Canada** — Atlas of Canada National Scale Data 1:1,000,000
   (Landmass, Waterbodies, Islands, BoundaryLines, Rivers): Open Government Licence – Canada.
 - **Statistics Canada** — National Road Network (NRN), and the 2026 Census Boundary
-  Files (Generalized cartographic boundary files; credit “Statistics Canada, 2026 Census
-  Boundary Files”): Open Government Licence – Canada.
+  Files (Generalized cartographic boundary files, all 10 released boundary levels
+  including dissemination areas and tiled dissemination blocks; credit “Statistics
+  Canada, 2026 Census Boundary Files”): Open Government Licence – Canada.
 - **Environment and Climate Change Canada** — MSC GeoMet weather alerts and SWOB
   real-time surface observations: Open Government Licence – Canada.
 - **Provincial temperature networks** — MELCCFP Réseau de surveillance du climat du

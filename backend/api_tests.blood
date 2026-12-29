@@ -86,6 +86,29 @@ test "API paths route to their handlers" {
     assert match_api("/api/census/2026/feature/cd/1/extra") is .Unknown
     assert match_api("/api/census/2026/feature/CD/1") is .Unknown
     assert match_api("/api/census/2026/feature/../cd/1") is .Unknown
+    if match_api("/api/census/2026/tiles/db") is .CensusTiles { level } { assert level == "db" } else { assert false }
+    if match_api("/api/census/2026/tiles/da") is .CensusTiles { level } { assert level == "da" } else { assert false }
+    if match_api("/api/census/2026/tile/db/3_4/borders") is .CensusTileBorders { level, tile } { assert level == "db" && tile == "3_4" } else { assert false }
+    if match_api("/api/census/2026/tile/db/3_4/features") is .CensusTileFeatures { level, tile } { assert level == "db" && tile == "3_4" } else { assert false }
+    if match_api("/api/census/2026/tile/db/3_4/pick") is .CensusTilePick { level, tile } { assert level == "db" && tile == "3_4" } else { assert false }
+    if match_api("/api/census/2026/tile/db/3_4/feature/12") is .CensusTileFeature { level, tile, index } { assert level == "db" && tile == "3_4" && index == "12" } else { assert false }
+    assert match_api("/api/census/2026/tiles") is .Unknown
+    assert match_api("/api/census/2026/tiles/db/extra") is .Unknown
+    assert match_api("/api/census/2026/tiles/DB") is .Unknown
+    assert match_api("/api/census/2026/tiles/../db") is .Unknown
+    assert match_api("/api/census/2026/tile/db") is .Unknown
+    assert match_api("/api/census/2026/tile/db/3_4") is .Unknown
+    assert match_api("/api/census/2026/tile/db/3_4/bogus") is .Unknown
+    assert match_api("/api/census/2026/tile/db/3_4/borders/extra") is .Unknown
+    assert match_api("/api/census/2026/tile/db/3_4_5/borders") is .Unknown
+    assert match_api("/api/census/2026/tile/db/a_b/borders") is .Unknown
+    assert match_api("/api/census/2026/tile/db/3-4/borders") is .Unknown
+    assert match_api("/api/census/2026/tile/db/../borders") is .Unknown
+    assert match_api("/api/census/2026/tile/db/_3/borders") is .Unknown
+    assert match_api("/api/census/2026/tile/db/3_/borders") is .Unknown
+    assert match_api("/api/census/2026/tile/DB/3_4/borders") is .Unknown
+    assert match_api("/api/census/2026/tile/db/3_4/feature") is .Unknown
+    assert match_api("/api/census/2026/tile/db/3_4/feature/0/extra") is .Unknown
     assert match_api("/api/census/2026/") is .Unknown
     assert match_api("/api/census/2025/meta") is .Unknown
     assert match_api("/api/census/2026") is .Unknown
@@ -372,7 +395,7 @@ test "status sources carry group, map, label and kind fields" {
         assert census_provider == "Statistics Canada"
         assert census_url == "https://www12.statcan.gc.ca/census-recensement/2026/geo/sip-pis/boundary-limites/index2026-eng.cfm?year=26"
         assert census_updated == "2026-11-18"
-        assert census_detail == "Provinces, regions, FED, CD, CCS, CSD, ADA · 2026 Census Boundary Files"
+        assert census_detail == "Provinces, regions, FED, CD, CCS, CSD, ADA, DA, DB · 2026 Census Boundary Files"
         assert census_ready_present
         let expected_census_ready = path_exists("data/derived/census/2026/index.json")
         assert census_ready == expected_census_ready
@@ -812,6 +835,125 @@ test "census 2026 endpoints: lazy load, pick, feature rings, features, borders, 
         assert (srv.handle("GET", "/api/census/2026/feature/CD/0", "")).status == 404
         assert (srv.handle("GET", "/api/census/2026/feature/cd/0/extra", "")).status == 404
         assert (srv.handle("GET", "/api/census/2026/feature/../cd/1", "")).status == 404
+        tr_fs_remove_tree(base)
+    }
+}
+
+
+test "census 2026 tiled level routes: lazy load, manifest, borders, features, pick, feature, tiled-full 404s" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live } {
+        let base = "data/transit/tmp/test-census-tiles-2026"
+        tr_fs_remove_tree(base)
+        std.sys.Fs.make_dir_all("${base}/db/tiles/3_4")?
+        let srv = Server.load("../frontend/dist")
+        srv.census_base = base.clone()
+        // Before tile data arrives: all tile routes 404; non-tiled level has no manifest.
+        assert (srv.handle("GET", "/api/census/2026/tiles/db", "")).status == 404
+        assert (srv.handle("GET", "/api/census/2026/tile/db/3_4/borders", "")).status == 404
+        assert (srv.handle("GET", "/api/census/2026/tile/db/3_4/features", "")).status == 404
+        assert (srv.handle("GET", "/api/census/2026/tile/db/3_4/pick?x=5&y=5", "")).status == 404
+        assert (srv.handle("GET", "/api/census/2026/tile/db/3_4/feature/0", "")).status == 404
+        // Write synthetic tiled DB fixture after Server.load.
+        let manifest = "{\"level\":\"db\",\"tiled\":true,\"grid\":{\"tile_m\":30000,\"origin\":[0,0]},\"tile_count\":1,\"feature_count\":1,\"tiles\":[{\"id\":\"3_4\",\"bbox\":[0,0,10,10],\"features\":1,\"border_bytes\":64,\"border_br_bytes\":0,\"features_bytes\":200,\"pick_bytes\":64}]}"
+        cc_write_file("${base}/db/manifest.json", std.bytes.of_str(manifest))?
+        let gz_manifest = std.compress.gzip.compress(std.bytes.of_str(manifest))
+        cc_write_file("${base}/db/manifest.json.gz", gz_manifest)?
+        let pick_bytes = std.bytes.Bytes.with_capacity(160)
+        pick_bytes.push_bytes(b"SMCP")
+        pick_bytes.push_byte(1)
+        pick_bytes.push_byte(0)
+        pick_bytes.push_u16_le(0)
+        pick_bytes.push_u32_le(1)
+        pick_bytes.push_u32_le(0)
+        cc_push_feature(mut pick_bytes, 0, 0.0, 0.0, 10.0, 10.0, false)
+        cc_write_file("${base}/db/tiles/3_4/pick.bin", std.bytes.Bytes.into_vec(move pick_bytes))?
+        let feats = "{\"level\":\"db\",\"tile\":\"3_4\",\"features\":[{\"uid\":\"DB001\",\"dguid\":\"2026D0001\",\"name\":\"DB DB001\",\"name_fr\":\"DB DB001\",\"province\":\"ON\",\"land_area_m2\":1000.0}]}"
+        cc_write_file("${base}/db/tiles/3_4/features.json", std.bytes.of_str(feats))?
+        let borders = std.bytes.Bytes.with_capacity(64)
+        borders.push_bytes(b"SMCG")
+        borders.push_byte(1)
+        borders.push_byte(17)
+        borders.push_u16_le(0)
+        borders.push_u32_le(2)
+        borders.push_u32_le(0)
+        borders.push_u32_le(std.f32.to_bits(0.0))
+        borders.push_u32_le(std.f32.to_bits(0.0))
+        borders.push_byte(55)
+        borders.push_byte(65)
+        borders.push_byte(120)
+        borders.push_byte(210)
+        borders.push_u32_le(std.f32.to_bits(10.0))
+        borders.push_u32_le(std.f32.to_bits(10.0))
+        borders.push_byte(55)
+        borders.push_byte(65)
+        borders.push_byte(120)
+        borders.push_byte(210)
+        cc_write_file("${base}/db/tiles/3_4/borders.bin", std.bytes.Bytes.into_vec(move borders))?
+        // Tiles manifest (identity + gzip sibling + cache headers)
+        let tm = srv.handle("GET", "/api/census/2026/tiles/db", "")
+        assert tm.status == 200 && tm.cache_control == CACHE_API_DATA
+        let tmt = std.bytes.to_str(tm.body) ?? ""
+        assert tmt.contains("\"tiled\":true") && tmt.contains("3_4")
+        let tmgz = srv.handle("GET", "/api/census/2026/tiles/db", "gzip")
+        assert tmgz.status == 200 && tmgz.content_encoding == "gzip"
+        let tmdec = std.compress.gzip.decompress(tmgz.body, 10000)?
+        assert (std.bytes.to_str(tmdec) ?? "") == tmt
+        // Tile borders SMCG kind 17 and tile features JSON
+        let tb = srv.handle("GET", "/api/census/2026/tile/db/3_4/borders", "")
+        assert tb.status == 200 && tb.cache_control == CACHE_API_DATA
+        let tbhdr = parse_smcg_header(tb.body) ?? SmcgHeader { version: 0, kind: 0, count: 0 }
+        assert tbhdr.version == 1 && tbhdr.kind == 17 && tbhdr.count == 2
+        let tf = srv.handle("GET", "/api/census/2026/tile/db/3_4/features", "")
+        assert tf.status == 200 && tf.cache_control == CACHE_API_DATA
+        assert (std.bytes.to_str(tf.body) ?? "").contains("DB001")
+        // Tile pick inside/outside + attrs
+        let tp = srv.handle("GET", "/api/census/2026/tile/db/3_4/pick?x=5&y=5", "")
+        assert tp.status == 200
+        let tpo = std.json.Cursor.new(tp.body)
+        assert str_or(tpo, "level")? == "db" && str_or(tpo, "tile")? == "3_4" && u64_or(tpo, "index")? == 0
+        let tpf = tpo.field("feature")?
+        assert str_or(tpf, "uid")? == "DB001" && str_or(tpf, "dguid")? == "2026D0001"
+        assert str_or(tpf, "name")? == "DB DB001" && str_or(tpf, "province")? == "ON"
+        let tpn = srv.handle("GET", "/api/census/2026/tile/db/3_4/pick?x=50&y=50", "")
+        assert tpn.status == 200
+        let tpno = std.json.Cursor.new(tpn.body)
+        assert str_or(tpno, "level")? == "db" && str_or(tpno, "tile")? == "3_4"
+        assert tpno.opt_u64("index")? is .None
+        // Tile feature rings + errors
+        let tfr = srv.handle("GET", "/api/census/2026/tile/db/3_4/feature/0", "")
+        assert tfr.status == 200
+        let tfro = std.json.Cursor.new(tfr.body)
+        assert str_or(tfro, "level")? == "db" && str_or(tfro, "tile")? == "3_4" && u64_or(tfro, "index")? == 0
+        assert str_or(tfro.field("feature")?, "uid")? == "DB001"
+        let trings = tfro.field("rings")?
+        let rn = trings.next_elem()?
+        if rn is .Some(r0) {
+            assert (r0.index(0)?.index(0)?).as_f64()? == 0.0
+            assert (r0.index(0)?.index(1)?).as_f64()? == 0.0
+        } else { assert false }
+        assert (srv.handle("GET", "/api/census/2026/tile/db/3_4/feature/abc", "")).status == 400
+        assert (srv.handle("GET", "/api/census/2026/tile/db/3_4/feature/-1", "")).status == 400
+        assert (srv.handle("GET", "/api/census/2026/tile/db/3_4/feature/9", "")).status == 404
+        // Pick params + unknown tile/level/traversal/case
+        assert (srv.handle("GET", "/api/census/2026/tile/db/3_4/pick?x=5", "")).status == 400
+        assert (srv.handle("GET", "/api/census/2026/tile/db/3_4/pick?x=abc&y=5", "")).status == 400
+        assert (srv.handle("GET", "/api/census/2026/tile/db/0_0/pick?x=1&y=1", "")).status == 404
+        assert (srv.handle("GET", "/api/census/2026/tile/db/0_0/borders", "")).status == 404
+        assert (srv.handle("GET", "/api/census/2026/tile/db/0_0/features", "")).status == 404
+        assert (srv.handle("GET", "/api/census/2026/tile/zz/3_4/borders", "")).status == 404
+        assert (srv.handle("GET", "/api/census/2026/tile/DB/3_4/borders", "")).status == 404
+        assert (srv.handle("GET", "/api/census/2026/tile/db/3_4_5/borders", "")).status == 404
+        assert (srv.handle("GET", "/api/census/2026/tile/db/../borders", "")).status == 404
+        assert (srv.handle("GET", "/api/census/2026/tiles/DB", "")).status == 404
+        assert (srv.handle("GET", "/api/census/2026/tiles/zz", "")).status == 404
+        assert (srv.handle("GET", "/api/census/2026/tiles/db/extra", "")).status == 404
+        // Non-tiled level has no tile manifest/tile data; tiled db has 404 on standard full endpoints
+        assert (srv.handle("GET", "/api/census/2026/tiles/cd", "")).status == 404
+        assert (srv.handle("GET", "/api/census/2026/tile/cd/3_4/borders", "")).status == 404
+        assert (srv.handle("GET", "/api/census/2026/geometry/db/borders", "")).status == 404
+        assert (srv.handle("GET", "/api/census/2026/features/db", "")).status == 404
+        assert (srv.handle("GET", "/api/census/2026/pick?level=db&x=5&y=5", "")).status == 404
+        assert (srv.handle("GET", "/api/census/2026/feature/db/0", "")).status == 404
         tr_fs_remove_tree(base)
     }
 }

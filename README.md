@@ -34,18 +34,25 @@ Canada land base (enable one map or several at once, or none for just the map) (
   zoom-activated: zoom into a city and its network loads progressively (vehicles + alerts
   first, then stops + route lines at street zoom). Click a stop for live arrivals, a
   vehicle for its route/next stop, an alert for full text and a highlighted map footprint.
-- **2026 Census boundaries** — official Statistics Canada 2026 Census Boundary Files
-  (Generalized cartographic boundary files, Open Government Licence – Canada) rendered as
-  an indigo WebGL line overlay: provinces and territories, census divisions (default),
-  census subdivisions, economic regions, census agricultural regions, census consolidated
-  subdivisions, aggregate dissemination areas and federal electoral districts (2023
-  representation order); dissemination areas only when the manifest includes them
-  (dissemination blocks are omitted). The left panel offers grouped level chips, a
-  debounced feature search (name, UID, DGUID, type or province), a selected-feature card
-  (name, type, UID, DGUID, province, land area km²) and loading/error/retry states. Hover
-  a boundary for a tooltip; click to select it with a topmost outline; deep links use
-  `census_level` and `census` (UID). Combines with elections, weather, temperature and
-  transit; credits list dataset/level details.
+- **2026 Census boundaries** — all 10 released 2026 Census Boundary Files levels from
+  Statistics Canada (Generalized cartographic boundary files, Open Government Licence –
+  Canada) rendered as an indigo WebGL line overlay: provinces and territories, census
+  divisions (default), census subdivisions, economic regions, census agricultural regions,
+  census consolidated subdivisions, aggregate dissemination areas, dissemination areas,
+  dissemination blocks and federal electoral districts (2023 representation order).
+  Dissemination areas are a full standard level in the 2026 release (59,604 features;
+  borders ~3.15 MB br and feature list ~431 KB br, loaded with a spinner). Dissemination
+  blocks (508,248 features) are tiled on a 30 km map-space grid (11,904 non-empty tiles;
+  manifest ~5 MB raw / ~208 KB br) and the panel only loads visible map tiles when zoomed
+  in (viewport width ≤ ~90 km, up to 24 tiles per view, 4 parallel fetches, bounded
+  session tile cache of 48 tiles / 40 MB); wider views show a “Zoom in to see
+  dissemination blocks” hint and a disabled search note. If a manifest marks another
+  level tiled (e.g. DA) it uses the same tiled path. Full levels have a debounced feature
+  search (name, UID, DGUID, type or province); all levels have a selected-feature card
+  (name, type, UID, DGUID, province, land area km²), tooltip on hover, click selection
+  with a topmost outline, loading/error/retry states and `census_level` URL sync (plus
+  `census=<uid>` deep links for full levels; tiled levels ignore/drop the uid). Combines
+  with elections, weather, temperature and transit; credits list dataset/level details.
 
 The look is the light, square-cornered `Share Tech Mono` dashboard style; election
 geometry/results are rendered with a WebGL2 canvas fed by precomputed buffers (no WebGPU,
@@ -246,7 +253,10 @@ backend/data/
                                       .rivers.bin (+ .br/.gz)
             derived/census/2026/      2026 Census boundary files: index.json manifest + per-level
                                       borders.bin (SMCG kind 17) / pick.bin / features.json
-                                      (+ .br/.gz)
+                                      for full levels; tiled levels (db, and da if tiled) add
+                                      tiles/<tileId>/ borders.bin / pick.bin / features.json
+                                      plus db/manifest.json (grid tile_m + tile bboxes)
+                                      (all + .br/.gz)
             weather/             live alert cache (alerts.json, fill.bin, borders.bin)
             temperature/         live temperature cache (doc.json, fill.bin, fill_low.bin)
             transit/<city>/      static GTFS cache per live city (extracted stops.txt,
@@ -442,6 +452,10 @@ Elections are addressed by year id `<eid>` = `2025` or `2021`.
 | `GET /api/census/2026/features/<level>` | per-level feature attribute list (`features.json`: uid, dguid, name, name_fr, type, province, land_area_m2) used for the left-panel search; attributes only |
 | `GET /api/census/2026/pick?level=&x=&y=` | map-space point → `{ level, index, feature }` or `feature: null` for that level's boundary polygons |
 | `GET /api/census/2026/feature/<level>/<index>` | full selected feature: attributes + map-space `rings` for the topmost outline and fit-to-feature |
+| `GET /api/census/2026/tiles/<level>` | tiled-level manifest (dissemination blocks, or DA when tiled): grid `tile_m`, tile count / feature count and per-tile `{id, bbox, features, border/features/pick bytes}` |
+| `GET /api/census/2026/tile/<level>/<tile_id>/borders` | SMCG kind 17 indigo boundary lines for one tile (precompressed `.br`/`.gz`, cacheable); fetched only for visible tiles at ≤ ~90 km viewport width |
+| `GET /api/census/2026/tile/<level>/<tile_id>/pick?x=&y=` | map-space point → `{ level, tile, index, feature }` or `feature: null` within that tile |
+| `GET /api/census/2026/tile/<level>/<tile_id>/feature/<index>` | tiled selected feature: attributes + map-space `rings` for the topmost outline |
 | `GET /api/pick?x=&y=&election=<eid>` | map-space point → riding `ed` (for that election) and containing alert ids (most severe first) |
 | `GET /` + static paths | built frontend from `frontend/dist` (SPA fallback serves `/credits` etc.) |
 
@@ -564,13 +578,18 @@ NRCan Atlas 1:1M base map are projected into the same space by the backend tooli
   <https://www12.statcan.gc.ca/census-recensement/2026/geo/sip-pis/boundary-limites/index2026-eng.cfm?year=26>
   (open data: <https://open.canada.ca/data/en/dataset/edf21f3a-33c2-4602-9694-d6e1361692a9>).
   Official Esri REST layers on `geo.statcan.gc.ca` (NAD83 Statistics Canada Lambert,
-  EPSG:3347) are projected offline into the shared map space; levels included are
-  provinces/territories, census divisions, census subdivisions, economic regions, census
-  agricultural regions, census consolidated subdivisions, aggregate dissemination areas
-  and federal electoral districts (2023 representation order), plus dissemination areas
-  only when prepared (dissemination blocks are omitted). Boundary lines are simplified and
-  served as indigo SMCG kind-17 buffers from `backend/data/derived/census/2026/`; data is
-  not stored in the repository. Listed on `/credits`.
+  EPSG:3347) are projected offline into the shared map space; all 10 released levels are
+  included: provinces/territories, census divisions, census subdivisions, economic
+  regions, census agricultural regions, census consolidated subdivisions, aggregate
+  dissemination areas, dissemination areas, dissemination blocks and federal electoral
+  districts (2023 representation order). Dissemination areas are a full standard level
+  (`da/` with `borders.bin`, `pick.bin`, `features.json`; 59,604 features). Dissemination
+  blocks are a tiled level (30 km map-space grid, 11,904 non-empty tiles, 508,248
+  features; `db/manifest.json` + `db/tiles/<tileId>/…` in
+  `backend/data/derived/census/2026/db/`) so only visible map tiles are fetched at deep
+  zoom; a manifest can mark any level tiled. Boundary lines are simplified and served as
+  indigo SMCG kind-17 buffers from `backend/data/derived/census/2026/`; data is not stored
+  in the repository. Listed on `/credits`.
 - Official sources are stored/prepared with the backend: derived rivers/roads/labels, city
   water, census boundaries and all election/base layers live in `backend/data/derived/`;
   the running app never fetches Natural Resources Canada, Statistics Canada, Elections

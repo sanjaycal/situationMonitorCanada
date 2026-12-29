@@ -31,6 +31,7 @@
   import CensusTooltip from './lib/components/CensusTooltip.svelte'
   import {
     CENSUS_DEFAULT_LEVEL,
+    censusLevelIsTiled,
     censusLevelName,
     featureDisplayName,
     ringsBbox
@@ -269,6 +270,35 @@
     initialLayerState.census && initialLayerState.layers.includes(CENSUS_ID)
       ? { level: initialLayerState.census_level || null, uid: initialLayerState.census }
       : null
+  // Tiled census levels (DB, or DA when tiled): tile manifest fetched on level
+  // selection; individual tile buffers only when viewport ≤ ~90 km.
+  const CENSUS_TILE_MAX_VIEW_M = 90000
+  const CENSUS_TILE_VIEW_LIMIT = 24
+  const CENSUS_TILE_PARALLEL = 4
+  const CENSUS_TILE_CACHE_MAX = 48
+  const CENSUS_TILE_CACHE_BYTES_MAX = 40 * 1024 * 1024
+  let censusTileCacheBytes = 0
+  let censusTiled = $state(false)
+  let censusTileManifest = $state(null)
+  let censusTileManifestLoading = $state(false)
+  let censusTileManifestError = $state('')
+  let censusTileTooWide = $state(false)
+  let censusTileWantedCount = $state(0)
+  let censusTileLoadingCount = $state(0)
+  let censusTileErrorCount = $state(0)
+  let censusTileErrorText = $state('')
+  const censusTileManifestCache = new Map() // level -> tile manifest doc
+  const censusTileManifestPromises = new Map()
+  const censusTileCache = new Map() // `${level}:${tileId}` -> ArrayBuffer (bounded LRU)
+  const censusTileInflight = new Set() // keys currently fetching
+  const censusTileUploaded = new Set() // keys uploaded to the WebGL map for the active level
+  const censusTileState = new Map() // tileId -> { status: 'loading'|'error', error? } (active level)
+  let censusTileWanted = new Set() // tileIds intersecting the current view (active level)
+  let censusTileWantedKeys = new Set()
+  let censusTileQueue = []
+  const censusTileFetching = new Set() // key-qualified `${level}:${tileId}` currently fetching
+  let censusTileTimer = null
+  let censusTileLastRun = 0
 
   // --- system / data-source status (drives the MAP selector + DATA SOURCES)
   let statusDoc = $state(null)
@@ -1519,6 +1549,7 @@
       censusDetail &&
       censusDetail.level === censusSel.level &&
       censusDetail.index === censusSel.index &&
+      (censusDetail.tile ?? null) === (censusSel.tile ?? null) &&
       Array.isArray(censusDetail.rings) &&
       censusDetail.rings.length
     ) {
@@ -1806,8 +1837,369 @@
     censusFeaturesLevel = null
     censusFeaturesLoading = false
     censusFeaturesError = ''
+    censusTiled = censusLevelIsTiled(level, censusLevelsList())
+    censusTileManifest = null
+    censusTileManifestLoading = false
+    censusTileManifestError = ''
+    censusTileTooWide = false
+    censusTileWantedCount = 0
+    censusTileLoadingCount = 0
+    censusTileErrorCount = 0
+    censusTileErrorText = ''
+    censusTileWanted = new Set()
+    censusTileWantedKeys = new Set()
+    censusTileQueue = []
+    censusTileFetching.clear()
+    censusTileUploaded.clear()
+    censusTileState.clear()
+    if (censusTileTimer) {
+      clearTimeout(censusTileTimer)
+      censusTileTimer = null
+    }
     map?.clearCensusBorders()
+    map?.clearCensusTiles()
     void level
+  }
+
+  // ------------------------------------------------- tiled census levels
+  function censusTileKey(level, tileId) {
+    return `${level}:${tileId}`
+  }
+
+  function uploadCensusTile(level, tileId, buf) {
+    const key = censusTileKey(level, tileId)
+    if (!hasCensusLayer || !censusTiled || !map || !mapUp || censusLevel !== level) return false
+    try {
+      map.setCensusTileBuffer(key, buf)
+      censusTileUploaded.add(key)
+      return true
+    } catch (err) {
+      censusTileState.set(tileId, { status: 'error', error: errorText(err) })
+      return false
+    }
+  }
+
+  function cacheCensusTileBuffer(key, buf) {
+    const prev = censusTileCache.get(key)
+    if (prev) censusTileCacheBytes -= Number(prev.byteLength) || 0
+    censusTileCache.delete(key)
+    censusTileCache.set(key, buf)
+    censusTileCacheBytes += Number(buf?.byteLength) || 0
+    // Bounded LRU: cap by tile count and decoded bytes, preferring to evict
+    // tiles outside the current view; never evict a wanted tile (max 24).
+    const over = () =>
+      censusTileCache.size > CENSUS_TILE_CACHE_MAX ||
+      censusTileCacheBytes > CENSUS_TILE_CACHE_BYTES_MAX
+    while (over()) {
+      let evicted = null
+      for (const k of censusTileCache.keys()) {
+        if (!censusTileWantedKeys.has(k)) {
+          evicted = k
+          break
+        }
+      }
+      if (!evicted) break
+      const old = censusTileCache.get(evicted)
+      censusTileCacheBytes -= Number(old?.byteLength) || 0
+      censusTileCache.delete(evicted)
+      if (censusTileUploaded.has(evicted)) {
+        censusTileUploaded.delete(evicted)
+        map?.removeCensusTileBuffer(evicted)
+      }
+    }
+  }
+
+  function updateCensusTileCounts() {
+    censusTileWantedCount = censusTileWanted.size
+    if (!censusTiled || !censusTileManifest) {
+      censusTileLoadingCount = 0
+      censusTileErrorCount = 0
+      censusTileErrorText = ''
+      return
+    }
+    let loading = 0
+    let err = 0
+    let errMsg = ''
+    for (const id of censusTileWanted) {
+      const key = censusTileKey(censusLevel, id)
+      if (censusTileCache.has(key)) {
+        if (!censusTileUploaded.has(key) && censusTileState.get(id)?.status === 'error') {
+          // upload failed / state flagged by uploadCensusTile
+        } else continue
+      }
+      const st = censusTileState.get(id)
+      if (st?.status === 'error') {
+        err++
+        if (!errMsg) errMsg = st.error || 'tile load failed'
+      } else if (
+        st?.status === 'loading' ||
+        censusTileInflight.has(key) ||
+        censusTileQueue.includes(id) ||
+        censusTileFetching.has(key)
+      ) {
+        loading++
+      }
+    }
+    censusTileLoadingCount = loading
+    censusTileErrorCount = err
+    censusTileErrorText = err ? (err === 1 ? errMsg : `${err} tiles failed — ${errMsg}`) : ''
+  }
+
+  function pumpCensusTileQueue() {
+    if (!hasCensusLayer || !censusTiled || !censusTileManifest || censusTileTooWide) return
+    while (censusTileFetching.size < CENSUS_TILE_PARALLEL && censusTileQueue.length) {
+      const tileId = censusTileQueue.shift()
+      if (!censusTileWanted.has(tileId)) continue
+      const level = censusLevel
+      const key = censusTileKey(level, tileId)
+      if (censusTileCache.has(key) || censusTileInflight.has(key) || censusTileFetching.has(key)) continue
+      startCensusTileFetch(level, tileId)
+    }
+    updateCensusTileCounts()
+  }
+
+  function startCensusTileFetch(level, tileId) {
+    const key = censusTileKey(level, tileId)
+    censusTileInflight.add(key)
+    censusTileFetching.add(key)
+    censusTileState.set(tileId, { status: 'loading' })
+    updateCensusTileCounts()
+    api.censusTileBorders(level, tileId).then(
+      (buf) => {
+        censusTileInflight.delete(key)
+        if (level === censusLevel) censusTileFetching.delete(key)
+        cacheCensusTileBuffer(key, buf)
+        if (hasCensusLayer && censusTiled && censusLevel === level) {
+          if (censusTileWanted.has(tileId)) {
+            const ok = uploadCensusTile(level, tileId, buf)
+            if (ok) censusTileState.delete(tileId)
+          }
+          updateCensusTileCounts()
+          pumpCensusTileQueue()
+        }
+      },
+      (err) => {
+        censusTileInflight.delete(key)
+        if (level === censusLevel) {
+          censusTileFetching.delete(key)
+          if (censusTileWanted.has(tileId)) {
+            censusTileState.set(tileId, { status: 'error', error: errorText(err) })
+          }
+          updateCensusTileCounts()
+          pumpCensusTileQueue()
+        }
+      }
+    )
+  }
+
+  function applyCensusTileManifest(level, doc) {
+    if (!hasCensusLayer || !censusTiled || censusLevel !== level) return
+    censusTileManifest = doc
+    censusTileManifestLoading = false
+    censusTileManifestError = ''
+    censusTileState.clear()
+    censusTileWanted = new Set()
+    censusTileWantedKeys = new Set()
+    censusTileQueue = []
+    if (censusTileUploaded.size) {
+      map?.clearCensusTiles()
+      censusTileUploaded.clear()
+    }
+    if (censusTileTimer) {
+      clearTimeout(censusTileTimer)
+      censusTileTimer = null
+    }
+    syncCensusTilesNow()
+  }
+
+  function loadCensusTileManifest(level) {
+    if (!hasCensusLayer || !level) return
+    const cached = censusTileManifestCache.get(level)
+    if (cached) {
+      applyCensusTileManifest(level, cached)
+      return
+    }
+    if (censusLevel === level) {
+      censusTileManifestLoading = true
+      censusTileManifestError = ''
+    }
+    let p = censusTileManifestPromises.get(level)
+    if (!p) {
+      p = api.censusTiles(level).then((doc) => {
+        if (!doc || !Array.isArray(doc.tiles)) throw new Error('unexpected census tile manifest')
+        censusTileManifestCache.set(level, doc)
+        return doc
+      })
+      censusTileManifestPromises.set(level, p)
+      p.then(
+        () => censusTileManifestPromises.delete(level),
+        () => censusTileManifestPromises.delete(level)
+      )
+    }
+    p.then(
+      (doc) => {
+        if (!hasCensusLayer || !censusTiled || censusLevel !== level) return
+        applyCensusTileManifest(level, doc)
+      },
+      (err) => {
+        if (!hasCensusLayer || !censusTiled || censusLevel !== level) return
+        censusTileManifestLoading = false
+        censusTileManifestError = errorText(err)
+      }
+    )
+  }
+
+  function retryCensusTileManifest() {
+    if (!hasCensusLayer || !censusTiled) return
+    censusTileManifestPromises.delete(censusLevel)
+    censusTileManifestError = ''
+    censusTileManifestLoading = true
+    loadCensusTileManifest(censusLevel)
+  }
+
+  function retryCensusTiles() {
+    if (!hasCensusLayer || !censusTiled) return
+    for (const [id, st] of [...censusTileState]) {
+      if (st.status === 'error') censusTileState.delete(id)
+    }
+    censusTileQueue = []
+    syncCensusTilesNow()
+  }
+
+  function scheduleCensusTiles() {
+    if (!hasCensusLayer || !censusTiled || !censusTileManifest || !mapUp || !map) return
+    if (censusTileTimer) return
+    const now = typeof performance !== 'undefined' ? performance.now() : Date.now()
+    const delay = Math.max(0, 110 - (now - censusTileLastRun))
+    censusTileTimer = setTimeout(() => {
+      censusTileTimer = null
+      syncCensusTilesNow()
+    }, delay)
+  }
+
+  /** Load the tiles intersecting the current viewport (only at ≤ ~90 km
+   *  viewport width; capped at 24 nearest tiles, 4 parallel fetches). Loaded
+   *  tile buffers are cached (bounded LRU) and uploaded into the WebGL
+   *  censusBorder step. */
+  function syncCensusTilesNow() {
+    censusTileLastRun = typeof performance !== 'undefined' ? performance.now() : Date.now()
+    if (!hasCensusLayer || !censusTiled || !map || !mapUp) {
+      updateCensusTileCounts()
+      return
+    }
+    if (!censusTileManifest) {
+      updateCensusTileCounts()
+      return
+    }
+    const view = map.view
+    const W = map.W
+    const H = map.H
+    if (!(W > 0) || !(H > 0) || !(view?.scale > 0)) return
+    const vw = W / view.scale
+    if (vw > CENSUS_TILE_MAX_VIEW_M) {
+      censusTileTooWide = true
+      censusTileWanted = new Set()
+      censusTileWantedKeys = new Set()
+      censusTileQueue = []
+      censusTileFetching.clear()
+      censusTileState.clear()
+      if (censusTileUploaded.size) {
+        map.clearCensusTiles()
+        censusTileUploaded.clear()
+      }
+      updateCensusTileCounts()
+      return
+    }
+    censusTileTooWide = false
+    const tiles = Array.isArray(censusTileManifest.tiles) ? censusTileManifest.tiles : []
+    const halfW = W / 2 / view.scale
+    const halfH = H / 2 / view.scale
+    const tileM = Number(censusTileManifest.grid?.tile_m) || 30000
+    const margin = Math.max(2000, Math.min(tileM, vw * 0.08))
+    const vx0 = view.cx - halfW - margin
+    const vx1 = view.cx + halfW + margin
+    const vy0 = view.cy - halfH - margin
+    const vy1 = view.cy + halfH + margin
+    const cand = []
+    for (const t of tiles) {
+      if (!t || !t.id || !Array.isArray(t.bbox) || t.bbox.length < 4) continue
+      const b = t.bbox
+      if (!(b[0] <= vx1 && b[2] >= vx0 && b[1] <= vy1 && b[3] >= vy0)) continue
+      const dx = (Number(b[0]) + Number(b[2])) / 2 - view.cx
+      const dy = (Number(b[1]) + Number(b[3])) / 2 - view.cy
+      cand.push({ id: String(t.id), d: dx * dx + dy * dy })
+    }
+    cand.sort((a, b) => a.d - b.d)
+    const wantedIds = cand.slice(0, CENSUS_TILE_VIEW_LIMIT).map((x) => x.id)
+    const level = censusLevel
+    const wanted = new Set()
+    const wantedKeys = new Set()
+    for (const id of wantedIds) {
+      wanted.add(id)
+      wantedKeys.add(censusTileKey(level, id))
+    }
+    censusTileWanted = wanted
+    censusTileWantedKeys = wantedKeys
+    // Keep only the visible tile buffers uploaded to WebGL (at most the
+    // per-view cap); tiles leaving the viewport stay in the bounded JS cache
+    // and are re-uploaded from it when they come back.
+    for (const key of [...censusTileUploaded]) {
+      if (!wantedKeys.has(key)) {
+        map.removeCensusTileBuffer(key)
+        censusTileUploaded.delete(key)
+      }
+    }
+    censusTileQueue = censusTileQueue.filter((id) => wanted.has(id))
+    for (const id of [...censusTileState.keys()]) {
+      if (!wanted.has(id) && censusTileState.get(id)?.status !== 'error') censusTileState.delete(id)
+    }
+    for (const id of wantedIds) {
+      const key = censusTileKey(level, id)
+      const cached = censusTileCache.get(key)
+      if (cached) {
+        // refresh LRU order
+        censusTileCache.delete(key)
+        censusTileCache.set(key, cached)
+        if (!censusTileUploaded.has(key)) {
+          const ok = uploadCensusTile(level, id, cached)
+          if (ok) censusTileState.delete(id)
+        } else {
+          censusTileState.delete(id)
+        }
+        continue
+      }
+      if (censusTileUploaded.has(key)) {
+        censusTileState.delete(id)
+        continue
+      }
+      if (censusTileInflight.has(key)) {
+        if (!censusTileState.has(id)) censusTileState.set(id, { status: 'loading' })
+        continue
+      }
+      const st = censusTileState.get(id)
+      if (st?.status === 'error') continue
+      if (!censusTileQueue.includes(id) && !censusTileFetching.has(key)) censusTileQueue.push(id)
+      if (!censusTileState.has(id)) censusTileState.set(id, { status: 'loading' })
+    }
+    updateCensusTileCounts()
+    pumpCensusTileQueue()
+  }
+
+  function censusTileAtPoint(level, wx, wy) {
+    const manifest =
+      (censusLevel === level && censusTileManifest) || censusTileManifestCache.get(level) || null
+    if (!manifest || !Array.isArray(manifest.tiles)) return null
+    let containing = null
+    for (const t of manifest.tiles) {
+      if (!t || !t.id || !Array.isArray(t.bbox) || t.bbox.length < 4) continue
+      const b = t.bbox
+      if (wx >= b[0] && wx <= b[2] && wy >= b[1] && wy <= b[3]) {
+        const id = String(t.id)
+        if (censusTileCache.has(censusTileKey(level, id))) return id
+        if (!containing) containing = id
+      }
+    }
+    return containing
   }
 
   function censusLevelEntry(level) {
@@ -1929,6 +2321,14 @@
   }
 
   function loadCensusLevelData(level) {
+    const tiled = censusLevelIsTiled(level, censusLevelsList())
+    censusTiled = tiled
+    if (tiled) {
+      censusTileTooWide = false
+      censusTileState.clear()
+      loadCensusTileManifest(level)
+      return
+    }
     loadCensusBorders(level)
     loadCensusFeatures(level)
   }
@@ -1957,6 +2357,9 @@
       resetCensusLevelData(level)
     }
     loadCensusLevelData(level)
+    // Tiled levels cannot restore a deep-linked feature uid: keep the level,
+    // drop census=<uid> quietly and canonicalise the URL.
+    if (censusTiled && censusPending) censusPending = null
     maybeResolveCensusPending()
     syncUrl()
   }
@@ -1999,6 +2402,13 @@
    *  is available (uid or DGUID match → feature index). */
   function maybeResolveCensusPending() {
     if (!censusPending || !hasCensusLayer || !censusMeta) return
+    // Tiled levels have no global uid lookup: keep census_level and drop the
+    // deep-linked census uid.
+    if (censusLevelIsTiled(censusLevel, censusLevelsList())) {
+      censusPending = null
+      syncUrl()
+      return
+    }
     // Deep-linked census features fit (and open the panel) only after the
     // boot extent fit, mirroring riding/alert/station deep links.
     if (!mapUp || !baseReady) return
@@ -2029,11 +2439,20 @@
     }
   }
 
-  function applyCensusDetail(level, index, data, { fit = false } = {}) {
-    if (!hasCensusLayer || censusSel?.level !== level || censusSel?.index !== index) return
+  function applyCensusDetail(level, index, data, { fit = false, tile = null } = {}) {
+    const tileId = tile != null ? String(tile) : null
+    if (
+      !hasCensusLayer ||
+      censusSel?.level !== level ||
+      censusSel?.index !== index ||
+      (censusSel?.tile ?? null) !== tileId
+    ) {
+      return
+    }
     const feature = data.feature || censusSel.feature || null
     censusDetail = {
       level,
+      tile: tileId,
       index,
       loading: false,
       error: '',
@@ -2056,25 +2475,28 @@
     drawOverlay()
   }
 
-  async function loadCensusFeatureDetail(level, index, { force = false, fit = false } = {}) {
+  async function loadCensusFeatureDetail(level, index, { force = false, fit = false, tile = null } = {}) {
     if (!hasCensusLayer) return
-    const key = `${level}:${index}`
+    const tileId = tile != null ? String(tile) : null
+    const key = tileId != null ? `${level}:${tileId}:${index}` : `${level}:${index}`
     const seq = ++censusDetailSeq
     const alive = () =>
       seq === censusDetailSeq &&
       hasCensusLayer &&
       censusLevel === level &&
       censusSel?.level === level &&
-      censusSel?.index === index
+      censusSel?.index === index &&
+      (censusSel?.tile ?? null) === tileId
     if (!force) {
       const cached = censusFeatureCache.get(key)
       if (cached) {
-        applyCensusDetail(level, index, cached, { fit })
+        applyCensusDetail(level, index, cached, { fit, tile: tileId })
         return
       }
     }
     censusDetail = {
       level,
+      tile: tileId,
       index,
       loading: true,
       error: '',
@@ -2085,7 +2507,11 @@
     drawOverlay()
     let p = !force ? censusFeaturePromises.get(key) : null
     if (!p) {
-      p = api.censusFeature(level, index).then((doc) => {
+      const req =
+        tileId != null
+          ? api.censusTileFeature(level, tileId, index)
+          : api.censusFeature(level, index)
+      p = req.then((doc) => {
         const feature = doc?.feature ?? null
         const rings = Array.isArray(doc?.rings)
           ? doc.rings
@@ -2093,7 +2519,7 @@
             ? feature.rings
             : []
         const bbox = ringsBbox(rings) ?? (Array.isArray(feature?.bbox) ? feature.bbox : null)
-        const data = { feature, rings, bbox }
+        const data = { feature, rings, bbox, tile: tileId }
         censusFeatureCache.set(key, data)
         return data
       })
@@ -2106,11 +2532,12 @@
     try {
       const data = await p
       if (!alive()) return
-      applyCensusDetail(level, index, data, { fit })
+      applyCensusDetail(level, index, data, { fit, tile: tileId })
     } catch (err) {
       if (!alive()) return
       censusDetail = {
         level,
+        tile: tileId,
         index,
         loading: false,
         error: errorText(err),
@@ -2122,11 +2549,17 @@
     }
   }
 
-  function selectCensusFeature(index, { feature = null, fit = false, open = true } = {}) {
+  function selectCensusFeature(
+    index,
+    { feature = null, fit = false, open = true, tile = null } = {}
+  ) {
     if (!hasCensusLayer) return false
     const idx = Number(index)
     if (!Number.isFinite(idx) || idx < 0) return false
     const level = censusLevel
+    const tiled = censusTiled
+    const tileId = tiled ? (tile != null && tile !== '' ? String(tile) : null) : null
+    if (tiled && tileId == null) return false
     transitPending = null
     // Single selection focus across layers: clear riding/alert/station/transit.
     if (selectedEd != null || detail != null || pollsDrawn) dropRidingState()
@@ -2137,26 +2570,33 @@
     clearTempHover()
     transitHover = null
     clearCensusHover()
-    const listFeature =
-      Array.isArray(censusFeatures) && censusFeaturesLevel === level ? censusFeatures[idx] : null
-    const same = censusSel?.level === level && censusSel?.index === idx
-    const f =
-      feature ||
-      listFeature ||
-      (same ? censusSel?.feature ?? null : null)
+    const listFeature = !tiled && Array.isArray(censusFeatures) && censusFeaturesLevel === level
+      ? censusFeatures[idx]
+      : null
+    const same =
+      censusSel?.level === level &&
+      censusSel?.index === idx &&
+      (censusSel?.tile ?? null) === tileId
+    const f = feature || listFeature || (same ? censusSel?.feature ?? null : null)
     const uid = f?.uid != null ? String(f.uid) : same ? (censusSel?.uid ?? null) : null
+    const cacheKey = tileId != null ? `${level}:${tileId}:${idx}` : `${level}:${idx}`
     if (same) {
       if (f) censusSel = { ...censusSel, feature: f, uid }
       if (open) openLeftPanel()
       if (fit) {
-        let bbox = censusDetail?.level === level && censusDetail?.index === idx ? censusDetail.bbox : null
-        const cached = censusFeatureCache.get(`${level}:${idx}`)
+        let bbox =
+          censusDetail?.level === level &&
+          censusDetail?.index === idx &&
+          (censusDetail?.tile ?? null) === tileId
+            ? censusDetail.bbox
+            : null
+        const cached = censusFeatureCache.get(cacheKey)
         if (!bbox && cached) bbox = cached.bbox
         if (bbox) {
           target = { kind: 'census', bbox }
           fitTarget('census', bbox)
         } else {
-          loadCensusFeatureDetail(level, idx, { fit: true })
+          loadCensusFeatureDetail(level, idx, { fit: true, tile: tileId })
           return true
         }
       }
@@ -2164,9 +2604,10 @@
       drawOverlay()
       return true
     }
-    censusSel = { level, index: idx, uid, feature: f }
+    censusSel = { level, tile: tileId, index: idx, uid, feature: f }
     censusDetail = {
       level,
+      tile: tileId,
       index: idx,
       loading: true,
       error: '',
@@ -2177,7 +2618,7 @@
     if (open) openLeftPanel()
     drawOverlay()
     syncUrl()
-    loadCensusFeatureDetail(level, idx, { fit })
+    loadCensusFeatureDetail(level, idx, { fit, tile: tileId })
     return true
   }
 
@@ -2232,9 +2673,46 @@
       return
     }
     const level = censusLevel
+    const tiled = censusTiled
     censusHoverBusy = true
     const seq = ++censusHoverSeq
     try {
+      if (tiled) {
+        if (!censusTileManifest || censusTileTooWide) {
+          if (seq === censusHoverSeq && censusHover) censusHover = null
+          return
+        }
+        const tileId = censusTileAtPoint(level, req.wx, req.wy)
+        if (!tileId) {
+          if (seq === censusHoverSeq && censusHover) censusHover = null
+          return
+        }
+        const hit = await api.censusTilePick(level, tileId, req.wx, req.wy)
+        if (
+          seq !== censusHoverSeq ||
+          !hasCensusLayer ||
+          censusLevel !== level ||
+          !censusTiled
+        ) {
+          return
+        }
+        if (hit && hit.feature && Number.isFinite(Number(hit.index))) {
+          const idx = Number(hit.index)
+          const hid = String(hit.tile || tileId)
+          const same =
+            censusHover &&
+            censusHover.level === level &&
+            censusHover.tile === hid &&
+            censusHover.index === idx &&
+            censusHover.feature?.uid === hit.feature.uid
+          censusHover = same
+            ? { ...censusHover, x: req.x, y: req.y }
+            : { level, tile: hid, index: idx, feature: hit.feature, x: req.x, y: req.y }
+        } else if (censusHover) {
+          censusHover = null
+        }
+        return
+      }
       const hit = await api.censusPick(level, req.wx, req.wy)
       if (seq !== censusHoverSeq || !hasCensusLayer || censusLevel !== level) return
       if (hit && hit.feature && Number.isFinite(Number(hit.index))) {
@@ -2263,21 +2741,90 @@
   function pickCensusAt(wx, wy, { seq = null, fit = false, open = true } = {}) {
     const mySeq = seq ?? ++pickSeq
     const level = censusLevel
-    api
-      .censusPick(level, wx, wy)
-      .then((hit) => {
-        if (mySeq !== pickSeq || !hasCensusLayer || censusLevel !== level) return
-        notice = ''
-        if (hit && hit.feature && Number.isFinite(Number(hit.index))) {
-          selectCensusFeature(Number(hit.index), { feature: hit.feature, fit, open })
-        } else {
+    if (censusTiled) {
+      if (!censusTileManifest) {
+        if (mySeq === pickSeq) {
+          if (censusTileManifestError) {
+            setNotice(`census tiles unavailable — ${censusTileManifestError}`)
+          } else if (censusSel || censusDetail) {
+            notice = ''
+            clearAllSelections(true)
+          }
+        }
+        return
+      }
+      if (censusTileTooWide) {
+        // Tiles are not drawn when zoomed out past the threshold; treat the
+        // click as empty so selections clear instead of picking hidden blocks.
+        if (mySeq === pickSeq) {
+          notice = ''
           clearAllSelections(true)
         }
-      })
-      .catch(() => {
-        if (mySeq !== pickSeq) return
-        if (hasCensusLayer && censusLevel === level) clearAllSelections(true)
-      })
+        return
+      }
+      const tileId = censusTileAtPoint(level, wx, wy)
+      if (!tileId) {
+        if (mySeq === pickSeq) {
+          notice = ''
+          clearAllSelections(true)
+        }
+        return
+      }
+      api
+        .censusTilePick(level, tileId, wx, wy)
+        .then(
+          (hit) => {
+            if (
+              mySeq !== pickSeq ||
+              !hasCensusLayer ||
+              censusLevel !== level ||
+              !censusTiled
+            ) {
+              return
+            }
+            notice = ''
+            if (hit && hit.feature && Number.isFinite(Number(hit.index))) {
+              selectCensusFeature(Number(hit.index), {
+                feature: hit.feature,
+                fit,
+                open,
+                tile: String(hit.tile || tileId)
+              })
+            } else {
+              clearAllSelections(true)
+            }
+          },
+          (err) => {
+            if (
+              mySeq !== pickSeq ||
+              !hasCensusLayer ||
+              censusLevel !== level ||
+              !censusTiled
+            ) {
+              return
+            }
+            setNotice(`could not pick census boundary — ${errorText(err)}`)
+          }
+        )
+      return
+    }
+    api
+      .censusPick(level, wx, wy)
+      .then(
+        (hit) => {
+          if (mySeq !== pickSeq || !hasCensusLayer || censusLevel !== level || censusTiled) return
+          notice = ''
+          if (hit && hit.feature && Number.isFinite(Number(hit.index))) {
+            selectCensusFeature(Number(hit.index), { feature: hit.feature, fit, open })
+          } else {
+            clearAllSelections(true)
+          }
+        },
+        (err) => {
+          if (mySeq !== pickSeq || !hasCensusLayer || censusLevel !== level) return
+          setNotice(`could not pick census boundary — ${errorText(err)}`)
+        }
+      )
   }
 
   function initMap() {
@@ -2290,6 +2837,7 @@
           onRender: () => {
             syncTransitView()
             syncCityWaterView()
+            scheduleCensusTiles()
             drawOverlay()
           },
           onError: (message) => {
@@ -2610,7 +3158,7 @@
     }
     if (hasCensusLayer) {
       parts.push('census_level=' + encodeURIComponent(censusLevel))
-      const censusUid = censusPending?.uid || censusSel?.uid
+      const censusUid = censusTiled ? null : censusPending?.uid || censusSel?.uid
       if (censusUid != null && censusUid !== '') {
         parts.push('census=' + encodeURIComponent(String(censusUid)))
       }
@@ -2815,7 +3363,27 @@
       censusBordersError = ''
       censusFeaturesLoading = false
       censusFeaturesError = ''
+      censusTiled = false
+      censusTileManifest = null
+      censusTileManifestLoading = false
+      censusTileManifestError = ''
+      censusTileTooWide = false
+      censusTileWanted = new Set()
+      censusTileWantedKeys = new Set()
+      censusTileQueue = []
+      censusTileFetching.clear()
+      censusTileUploaded.clear()
+      censusTileState.clear()
+      censusTileWantedCount = 0
+      censusTileLoadingCount = 0
+      censusTileErrorCount = 0
+      censusTileErrorText = ''
+      if (censusTileTimer) {
+        clearTimeout(censusTileTimer)
+        censusTileTimer = null
+      }
       map?.clearCensusBorders()
+      map?.clearCensusTiles()
     }
     enabledLayers = enabledLayers.filter((l) => l !== id)
     applyLayerModes()
@@ -5303,10 +5871,15 @@
         clearCensusHover()
         censusLevel = lvl
         resetCensusLevelData(lvl)
-        censusPending = uid ? { level: lvl, uid } : null
+        censusPending = uid && !censusTiled ? { level: lvl, uid } : null
         loadCensusLevelData(lvl)
         syncUrl()
       } else if (uid) {
+        if (censusTiled) {
+          censusPending = null
+          syncUrl()
+          return
+        }
         if (censusSel && String(censusSel.uid) === String(uid)) return
         if (Array.isArray(censusFeatures) && censusFeaturesLevel === censusLevel) {
           const idx = censusFeatures.findIndex(
@@ -5377,6 +5950,8 @@
     censusHoverSeq++
     if (censusHoverTimer) clearTimeout(censusHoverTimer)
     censusHoverTimer = null
+    if (censusTileTimer) clearTimeout(censusTileTimer)
+    censusTileTimer = null
     if (noticeTimer) clearTimeout(noticeTimer)
     if (transitTimer) clearInterval(transitTimer)
     transitTimer = null
@@ -5522,6 +6097,14 @@
           featuresError={censusFeaturesError}
           selected={censusSel}
           detail={censusDetail}
+          tiled={censusTiled}
+          tileManifestLoading={censusTileManifestLoading}
+          tileManifestError={censusTileManifestError}
+          tileZoomTooWide={censusTileTooWide}
+          tileWantedCount={censusTileWantedCount}
+          tileLoadingCount={censusTileLoadingCount}
+          tileErrorCount={censusTileErrorCount}
+          tileErrorText={censusTileErrorText}
           width={leftW}
           oncollapse={toggleLeft}
           onlevel={setCensusLevel}
@@ -5531,11 +6114,14 @@
           onretrymeta={retryCensusMeta}
           onretryborders={retryCensusBorders}
           onretryfeatures={retryCensusFeatures}
+          onretrytilemanifest={retryCensusTileManifest}
+          onretrytiles={retryCensusTiles}
           onretrydetail={() => {
             if (censusSel) {
               loadCensusFeatureDetail(censusSel.level, censusSel.index, {
                 force: true,
-                fit: target?.kind === 'census'
+                fit: target?.kind === 'census',
+                tile: censusSel.tile ?? null
               })
             }
           }}

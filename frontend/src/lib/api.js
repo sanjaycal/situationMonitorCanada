@@ -218,6 +218,27 @@ export const api = {
     getJSON(
       `/api/census/2026/pick?level=${enc(level)}&x=${enc(Number(x))}&y=${enc(Number(y))}`
     ),
+  // Tiled 2026 Census levels (e.g. dissemination blocks): tile manifest and
+  // per-tile borders / pick / feature detail (Addendum 28).
+  censusTiles: (level) => getJSON(`/api/census/2026/tiles/${enc(level)}`, 'default'),
+  censusTileBorders: (level, tileId) =>
+    getBinary(
+      `/api/census/2026/tile/${enc(level)}/${enc(String(tileId))}/borders`,
+      'default'
+    ),
+  censusTilePick: (level, tileId, x, y) =>
+    getJSON(
+      `/api/census/2026/tile/${enc(level)}/${enc(String(tileId))}/pick?x=${enc(
+        Number(x)
+      )}&y=${enc(Number(y))}`
+    ),
+  censusTileFeature: (level, tileId, index) =>
+    getJSON(
+      `/api/census/2026/tile/${enc(level)}/${enc(String(tileId))}/feature/${enc(
+        String(index)
+      )}`,
+      'default'
+    ),
 
   // eid omitted → alerts-only pick (weather layer without an election layer).
   pick: (x, y, eid = null) =>

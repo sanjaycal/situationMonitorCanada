@@ -10,11 +10,12 @@ export const CENSUS_OPEN_DATA_URL =
 export const CENSUS_LICENCE = 'Open Government Licence – Canada'
 export const CENSUS_LICENCE_URL = 'https://open.canada.ca/en/open-government-licence-canada'
 
-// Contract level order / groups (Addendum 27). `da` is included only when the
-// manifest advertises it (dissemination areas / blocks are optional).
+// Contract group order (Addenda 27–28). Chips are built dynamically from the
+// manifest levels in manifest order within each group (all 10 released 2026
+// Census levels when the manifest lists them, including DA and tiled DB).
 export const CENSUS_LEVEL_GROUPS = [
   { name: 'Administrative', ids: ['pr', 'cd', 'csd'] },
-  { name: 'Statistical', ids: ['er', 'car', 'ccs', 'ada', 'da'] },
+  { name: 'Statistical', ids: ['car', 'er', 'ccs', 'ada', 'da', 'db'] },
   { name: 'Federal', ids: ['fed'] }
 ]
 
@@ -27,17 +28,41 @@ export const CENSUS_LEVEL_INFO = {
   ccs: { name: 'Census consolidated subdivisions', short: 'Census consolidated subdivisions', group: 'Statistical' },
   ada: { name: 'Aggregate dissemination areas', short: 'Aggregate dissemination areas', group: 'Statistical' },
   da: { name: 'Dissemination areas', short: 'Dissemination areas', group: 'Statistical' },
+  db: { name: 'Dissemination blocks', short: 'Dissemination blocks', group: 'Statistical' },
   fed: { name: 'Federal electoral districts (2023)', short: 'Federal electoral districts (2023)', group: 'Federal' }
 }
 
+// Singular feature type labels used when a feature record has no `type`
+// (e.g. DA / DB / ADA records carry only name/uid/dguid/province/land area).
+export const CENSUS_LEVEL_TYPE = {
+  pr: 'Province / territory',
+  car: 'Census agricultural region',
+  er: 'Economic region',
+  fed: 'Federal electoral district',
+  cd: 'Census division',
+  ccs: 'Census consolidated subdivision',
+  csd: 'Census subdivision',
+  ada: 'Aggregate dissemination area',
+  da: 'Dissemination area',
+  db: 'Dissemination block'
+}
+
 export const CENSUS_FALLBACK_LEVELS = CENSUS_LEVEL_GROUPS.flatMap((g) =>
-  g.ids.filter((id) => id !== 'da').map((id) => ({
+  g.ids.map((id) => ({
     id,
     name: CENSUS_LEVEL_INFO[id].name,
     group: g.name,
     count: null
   }))
 )
+
+/** True when the manifest marks this level as tiled (DB, or DA if tiled).
+ *  DB is always tiled per contract, even before the manifest has loaded. */
+export function censusLevelIsTiled(id, levels = []) {
+  const hit = Array.isArray(levels) ? levels.find((l) => l && l.id === id) : null
+  if (hit) return hit.tiled === true || hit.tiled === 'true'
+  return id === 'db'
+}
 
 /** Level label from the manifest (falling back to the contract names). */
 export function censusLevelName(id, levels = []) {
@@ -53,39 +78,25 @@ export function censusLevelShort(id, levels = []) {
 }
 
 /** Group manifest levels into Administrative / Statistical / Federal chips in
- *  the contract order; unknown manifest levels are appended to their manifest
- *  group (or Statistical) so a future level still surfaces. */
+ *  the contract group order, preserving the manifest order of levels within
+ *  each group. Every level in the manifest is shown (10 released levels incl.
+ *  DA and DB); unknown manifest levels are placed in their manifest group (or
+ *  Statistical) so future levels still surface. When the manifest is not loaded
+ *  yet the static 10-level fallback is returned. */
 export function censusLevelGroups(levels = []) {
   const list = Array.isArray(levels) && levels.length ? levels : CENSUS_FALLBACK_LEVELS
-  const byId = new Map(list.filter((l) => l && l.id).map((l) => [l.id, l]))
-  const used = new Set()
-  const groups = []
-  for (const def of CENSUS_LEVEL_GROUPS) {
-    const items = []
-    for (const id of def.ids) {
-      const lv = byId.get(id)
-      if (!lv) continue
-      used.add(id)
-      items.push({
-        id,
-        name: censusLevelName(id, list),
-        short: censusLevelShort(id, list),
-        group: def.name,
-        count: Number.isFinite(Number(lv.count)) ? Number(lv.count) : null,
-        description: lv.description || ''
-      })
+  const order = CENSUS_LEVEL_GROUPS.map((g) => g.name)
+  const groups = new Map()
+  const seen = new Set()
+  for (const lv of list) {
+    if (!lv || !lv.id || seen.has(lv.id)) continue
+    seen.add(lv.id)
+    const gname = CENSUS_LEVEL_INFO[lv.id]?.group || String(lv.group || 'Statistical')
+    if (!groups.has(gname)) {
+      groups.set(gname, { name: gname, levels: [] })
+      if (!order.includes(gname)) order.push(gname)
     }
-    if (items.length) groups.push({ name: def.name, levels: items })
-  }
-  const extras = list.filter((l) => l && l.id && !used.has(l.id))
-  for (const lv of extras) {
-    const gname = String(lv.group || CENSUS_LEVEL_INFO[lv.id]?.group || 'Statistical')
-    let g = groups.find((x) => x.name === gname)
-    if (!g) {
-      g = { name: gname, levels: [] }
-      groups.push(g)
-    }
-    g.levels.push({
+    groups.get(gname).levels.push({
       id: lv.id,
       name: censusLevelName(lv.id, list),
       short: censusLevelShort(lv.id, list),
@@ -94,7 +105,7 @@ export function censusLevelGroups(levels = []) {
       description: lv.description || ''
     })
   }
-  return groups
+  return order.map((n) => groups.get(n)).filter(Boolean)
 }
 
 /** Human display name for a census feature (falls back to UID for unnamed
@@ -114,7 +125,7 @@ export function featureSubtitle(feature, level = '') {
   const parts = []
   const type = String(feature.type || '').trim()
   if (type) parts.push(type)
-  else if (level) parts.push(censusLevelShort(level))
+  else if (level) parts.push(CENSUS_LEVEL_TYPE[level] || censusLevelShort(level))
   if (feature.province) parts.push(String(feature.province))
   return parts.join(' · ')
 }
