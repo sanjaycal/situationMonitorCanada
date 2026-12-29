@@ -14,6 +14,7 @@ export const WEATHER_ID = 'weather-alerts'
 export const WEATHER_URL_ALIAS = 'weather'
 export const TEMPERATURE_ID = 'temperature'
 export const TRANSIT_ID = 'transit'
+export const CENSUS_ID = 'census-2026'
 export const BASE_MAP_ID = 'base-map'
 export const DEFAULT_MAP_ID = 'election-2025'
 export const DEFAULT_LAYER = DEFAULT_MAP_ID
@@ -28,6 +29,7 @@ export function kindOfMap(id) {
   if (id === WEATHER_ID || id === WEATHER_URL_ALIAS) return 'weather'
   if (id === TEMPERATURE_ID) return 'temperature'
   if (id === TRANSIT_ID) return 'transit'
+  if (id === CENSUS_ID || id === 'census') return 'census'
   if (id === BASE_MAP_ID) return 'basemap'
   if (typeof id === 'string' && id.startsWith('election-') && id.length > 'election-'.length) {
     return 'election'
@@ -52,6 +54,7 @@ export function canonicalLayerId(token) {
   if (v === WEATHER_URL_ALIAS || v === WEATHER_ID) return WEATHER_ID
   if (v === TEMPERATURE_ID) return TEMPERATURE_ID
   if (v === TRANSIT_ID) return TRANSIT_ID
+  if (v === CENSUS_ID || v === 'census') return CENSUS_ID
   if (v === 'election-2025' || v === 'election') return 'election-2025'
   if (v === 'election-2021') return 'election-2021'
   return null
@@ -103,15 +106,21 @@ export function parseLayerState(params) {
   const hasTransitParam = [transitCity, transitStop, transitAlert, transitVehicle, transitRoute].some(
     (v) => v != null && v !== ''
   )
+  const censusLevel = params.get('census_level')
+  const censusUid = params.get('census')
+  const hasCensusParam = [censusLevel, censusUid].some((v) => v != null && v !== '')
   const hasLayersParam = params.has('layers')
   let layers
   if (hasLayersParam) {
     layers = normalizeLayers(String(params.get('layers') ?? '').split(','))
   } else {
     const hasAny =
-      ['map', 'ed', 'alert', 'election', 'station'].some((k) => params.has(k)) || hasTransitParam
+      ['map', 'ed', 'alert', 'election', 'station'].some((k) => params.has(k)) ||
+      hasTransitParam ||
+      hasCensusParam
     const raw = []
     if (hasTransitParam) raw.push(TRANSIT_ID)
+    if (hasCensusParam) raw.push(CENSUS_ID)
     const mapParam = params.get('map')
     if (mapParam != null && mapParam !== '') {
       for (const part of String(mapParam).split(',')) {
@@ -155,6 +164,8 @@ export function parseLayerState(params) {
     stop: transitStop || null,
     transit_alert: transitAlert || null,
     vehicle: transitVehicle || null,
-    route: transitRoute || null
+    route: transitRoute || null,
+    census_level: censusLevel || null,
+    census: censusUid || null
   }
 }

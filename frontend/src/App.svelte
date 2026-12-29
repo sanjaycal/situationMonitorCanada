@@ -8,6 +8,7 @@
   import {
     BASE_MAP_ID,
     MAP_EXTENT,
+    CENSUS_ID,
     TEMPERATURE_ID,
     TRANSIT_ID,
     WEATHER_ID,
@@ -26,6 +27,14 @@
   import TemperatureTooltip from './lib/components/TemperatureTooltip.svelte'
   import TransitPanel from './lib/components/TransitPanel.svelte'
   import TransitTooltip from './lib/components/TransitTooltip.svelte'
+  import CensusPanel from './lib/components/CensusPanel.svelte'
+  import CensusTooltip from './lib/components/CensusTooltip.svelte'
+  import {
+    CENSUS_DEFAULT_LEVEL,
+    censusLevelName,
+    featureDisplayName,
+    ringsBbox
+  } from './lib/census.js'
   import {
     isRailish,
     modeColour,
@@ -228,6 +237,39 @@
   let transitAlertDetailSeq = 0
   let transitRefreshSeq = 0
 
+  // --- 2026 Census boundaries state (Addendum 27; lazy on layer enable,
+  //     manifest + per-level borders/features cached for the session)
+  let censusMeta = $state(null)
+  let censusMetaLoading = $state(false)
+  let censusMetaError = $state('')
+  let censusMetaPromise = null
+  let censusLevel = $state(initialLayerState.census_level || CENSUS_DEFAULT_LEVEL)
+  let censusBordersLevel = $state(null)
+  let censusBordersLoading = $state(false)
+  let censusBordersError = $state('')
+  const censusBorderCache = new Map() // level -> ArrayBuffer
+  const censusBorderPromises = new Map() // level -> Promise<ArrayBuffer>
+  let censusFeatures = $state(null)
+  let censusFeaturesLevel = $state(null)
+  let censusFeaturesLoading = $state(false)
+  let censusFeaturesError = $state('')
+  const censusFeaturesCache = new Map() // level -> feature[]
+  const censusFeaturesPromises = new Map() // level -> Promise<feature[]>
+  let censusSel = $state(null) // { level, index, uid, feature }
+  let censusDetail = $state(null) // { level, index, loading, error, feature, rings, bbox }
+  const censusFeatureCache = new Map() // `${level}:${index}` -> { feature, rings, bbox }
+  const censusFeaturePromises = new Map()
+  let censusDetailSeq = 0
+  let censusHover = $state(null) // { level, index, feature, x, y }
+  let censusHoverDue = null // latest map coords waiting for the throttled pick
+  let censusHoverTimer = null
+  let censusHoverBusy = false
+  let censusHoverSeq = 0
+  let censusPending =
+    initialLayerState.census && initialLayerState.layers.includes(CENSUS_ID)
+      ? { level: initialLayerState.census_level || null, uid: initialLayerState.census }
+      : null
+
   // --- system / data-source status (drives the MAP selector + DATA SOURCES)
   let statusDoc = $state(null)
   let statusLoading = $state(false)
@@ -248,6 +290,7 @@
   const hasWeatherLayer = $derived(enabledLayers.includes(WEATHER_ID))
   const hasTempLayer = $derived(enabledLayers.includes(TEMPERATURE_ID))
   const hasTransitLayer = $derived(enabledLayers.includes(TRANSIT_ID))
+  const hasCensusLayer = $derived(enabledLayers.includes(CENSUS_ID))
   const newestLayer = $derived(enabledLayers.length ? enabledLayers[enabledLayers.length - 1] : null)
   const newestKind = $derived(newestLayer ? kindOfMap(newestLayer) : 'none')
   const layerModes = $derived({
@@ -326,6 +369,7 @@
     if (kind === 'election') return 'POLITICAL'
     if (kind === 'weather' || kind === 'temperature') return 'WEATHER'
     if (kind === 'transit') return 'TRANSIT'
+    if (kind === 'census') return 'CENSUS'
     return 'OTHER'
   }
   const mapOptions = $derived.by(() => {
@@ -389,6 +433,19 @@
           } else {
             sub = 'Live GTFS-RT · live transit'
           }
+        } else if (kind === 'census') {
+          if (censusMeta) {
+            const n = Array.isArray(censusMeta.levels) ? censusMeta.levels.length : 0
+            sub = `Statistics Canada · ${formatNumber(n)} boundary levels`
+          } else if (s.detail) {
+            sub = `Statistics Canada · ${s.detail}`
+          } else if (censusMetaLoading) {
+            sub = 'Statistics Canada · loading boundaries…'
+          } else if (censusMetaError) {
+            sub = 'Statistics Canada · boundaries unavailable'
+          } else {
+            sub = 'Statistics Canada · 2026 Census boundary files'
+          }
         } else if (kind === 'basemap') {
           sub = 'Natural Resources Canada · Atlas 1:1M — no dataset'
         } else {
@@ -416,7 +473,8 @@
     election: hasElectionLayer,
     weather: hasWeatherLayer,
     temperature: hasTempLayer,
-    transit: hasTransitLayer
+    transit: hasTransitLayer,
+    census: hasCensusLayer
   })
 
   const banner = $derived.by(() => {
@@ -444,9 +502,11 @@
         ? 'TEMP ▸'
         : newestKind === 'transit'
           ? 'TRANSIT ▸'
-          : newestKind === 'election'
-            ? 'ELECTION ▸'
-            : 'MAP ▸'
+          : newestKind === 'census'
+            ? 'CENSUS ▸'
+            : newestKind === 'election'
+              ? 'ELECTION ▸'
+              : 'MAP ▸'
   )
   const leftPanelLabel = $derived(
     newestKind === 'weather'
@@ -455,9 +515,11 @@
         ? 'Open temperature panel'
         : newestKind === 'transit'
           ? 'Open transit panel'
-          : newestKind === 'election'
-            ? 'Open election panel'
-            : 'Open map panel'
+          : newestKind === 'census'
+            ? 'Open census panel'
+            : newestKind === 'election'
+              ? 'Open election panel'
+              : 'Open map panel'
   )
   const mapAriaLabel = $derived.by(() => {
     const parts = []
@@ -465,6 +527,7 @@
     if (hasTempLayer) parts.push('current station temperatures')
     if (hasWeatherLayer) parts.push('Environment Canada weather alerts')
     if (hasTransitLayer) parts.push('live transit vehicles, stops and service alerts')
+    if (hasCensusLayer) parts.push('Statistics Canada 2026 Census boundary lines')
     return parts.length
       ? `Map of Canada: ${parts.join(' + ')} over the NRCan Atlas of Canada 1:1M land base map`
       : 'Map of Canada: NRCan Atlas of Canada 1:1M land base map, no dataset layer'
@@ -788,7 +851,8 @@
     poll: { ink: 2.0, halo: 4.0 },
     alert: { ink: 2.5, halo: 5.0 },
     station: { ink: 2.4, halo: 4.6 },
-    transit: { ink: 2.4, halo: 4.8 }
+    transit: { ink: 2.4, halo: 4.8 },
+    census: { ink: 2.6, halo: 5.2 }
   }
 
   function clearOverlay() {
@@ -1446,6 +1510,22 @@
         }
       }
     }
+    // Selected census boundary outline: stroked absolutely last (topmost,
+    // above road labels, transit markers and all other outlines). Never
+    // land-clipped; rings come from /api/census/2026/feature/<level>/<index>.
+    if (
+      hasCensusLayer &&
+      censusSel &&
+      censusDetail &&
+      censusDetail.level === censusSel.level &&
+      censusDetail.index === censusSel.index &&
+      Array.isArray(censusDetail.rings) &&
+      censusDetail.rings.length
+    ) {
+      if (strokeRings(ctx, censusDetail.rings, 0, 0, view, W, H, OUTLINE_STYLE.census, dpr)) {
+        drawn.push('census')
+      }
+    }
     canvas.dataset.outlines = drawn.join(',')
   }
 
@@ -1536,7 +1616,8 @@
     map?.setActiveLayers({
       temperature: hasTempLayer,
       election: hasElectionLayer,
-      weather: hasWeatherLayer
+      weather: hasWeatherLayer,
+      census: hasCensusLayer
     })
     drawOverlay()
   }
@@ -1679,6 +1760,526 @@
     map.setCityWaterVisible(wanted)
   }
 
+  // ---------------------------------------------- 2026 Census boundaries
+  let censusStartSeq = 0
+
+  function censusLevelsList(meta = censusMeta) {
+    return Array.isArray(meta?.levels) ? meta.levels : []
+  }
+
+  function censusLevelValid(level, meta = censusMeta) {
+    return censusLevelsList(meta).some((l) => l && l.id === level)
+  }
+
+  function loadCensusMeta() {
+    if (censusMeta) return Promise.resolve(censusMeta)
+    if (censusMetaPromise) return censusMetaPromise
+    censusMetaLoading = true
+    censusMetaError = ''
+    const p = api.censusMeta().then(
+      (doc) => {
+        if (!doc || !Array.isArray(doc.levels) || !doc.levels.length) {
+          throw new Error('unexpected census manifest')
+        }
+        censusMeta = doc
+        censusMetaLoading = false
+        censusMetaError = ''
+        censusMetaPromise = null
+        return doc
+      },
+      (err) => {
+        censusMetaLoading = false
+        censusMetaError = errorText(err)
+        censusMetaPromise = null
+        return null
+      }
+    )
+    censusMetaPromise = p
+    return p
+  }
+
+  function resetCensusLevelData(level) {
+    censusBordersLevel = null
+    censusBordersLoading = false
+    censusBordersError = ''
+    censusFeatures = null
+    censusFeaturesLevel = null
+    censusFeaturesLoading = false
+    censusFeaturesError = ''
+    map?.clearCensusBorders()
+    void level
+  }
+
+  function censusLevelEntry(level) {
+    return censusLevelsList().find((l) => l && l.id === level) ?? null
+  }
+
+  function censusBorderUrl(level) {
+    const lv = censusLevelEntry(level)
+    return lv?.borders_url || lv?.border_url || null
+  }
+
+  function censusFeaturesUrl(level) {
+    const lv = censusLevelEntry(level)
+    return lv?.features_url || null
+  }
+
+  function uploadCensusBorders(level, buf) {
+    if (!map || !mapUp || !hasCensusLayer || censusLevel !== level) return
+    try {
+      map.setCensusBorders(buf)
+      censusBordersLevel = level
+      censusBordersLoading = false
+      censusBordersError = ''
+    } catch (err) {
+      censusBordersLoading = false
+      censusBordersError = errorText(err)
+    }
+  }
+
+  function loadCensusBorders(level) {
+    if (!hasCensusLayer || !level) return
+    const cached = censusBorderCache.get(level)
+    if (cached) {
+      uploadCensusBorders(level, cached)
+      return
+    }
+    if (censusLevel === level) {
+      censusBordersLoading = true
+      censusBordersError = ''
+    }
+    let p = censusBorderPromises.get(level)
+    if (!p) {
+      p = api.censusBorders(level, censusBorderUrl(level) || undefined).then((buf) => {
+        censusBorderCache.set(level, buf)
+        return buf
+      })
+      censusBorderPromises.set(level, p)
+      p.then(
+        () => censusBorderPromises.delete(level),
+        () => censusBorderPromises.delete(level)
+      )
+    }
+    p.then(
+      (buf) => {
+        if (censusLevel !== level || !hasCensusLayer) return
+        uploadCensusBorders(level, buf)
+      },
+      (err) => {
+        if (censusLevel !== level || !hasCensusLayer) return
+        censusBordersLoading = false
+        censusBordersError = errorText(err)
+      }
+    )
+  }
+
+  function normalizeCensusFeatures(doc) {
+    if (Array.isArray(doc)) return doc
+    return Array.isArray(doc?.features) ? doc.features : []
+  }
+
+  function applyCensusFeatures(level, features) {
+    if (!hasCensusLayer || censusLevel !== level) return
+    censusFeatures = features
+    censusFeaturesLevel = level
+    censusFeaturesLoading = false
+    censusFeaturesError = ''
+    maybeResolveCensusPending()
+  }
+
+  function loadCensusFeatures(level) {
+    if (!hasCensusLayer || !level) return
+    const cached = censusFeaturesCache.get(level)
+    if (cached) {
+      applyCensusFeatures(level, cached)
+      return
+    }
+    if (censusLevel === level) {
+      censusFeaturesLoading = true
+      censusFeaturesError = ''
+      if (censusFeaturesLevel !== level) {
+        censusFeatures = null
+        censusFeaturesLevel = null
+      }
+    }
+    let p = censusFeaturesPromises.get(level)
+    if (!p) {
+      p = api.censusFeatures(level, censusFeaturesUrl(level) || undefined).then((doc) => {
+        const features = normalizeCensusFeatures(doc)
+        censusFeaturesCache.set(level, features)
+        return features
+      })
+      censusFeaturesPromises.set(level, p)
+      p.then(
+        () => censusFeaturesPromises.delete(level),
+        () => censusFeaturesPromises.delete(level)
+      )
+    }
+    p.then(
+      (features) => {
+        if (censusLevel !== level || !hasCensusLayer) return
+        applyCensusFeatures(level, features)
+      },
+      (err) => {
+        if (censusLevel !== level || !hasCensusLayer) return
+        censusFeaturesLoading = false
+        censusFeaturesError = errorText(err)
+      }
+    )
+  }
+
+  function loadCensusLevelData(level) {
+    loadCensusBorders(level)
+    loadCensusFeatures(level)
+  }
+
+  /** Enable / boot entry: load the manifest once, validate the active level
+   *  (or the deep-linked census_level), then load borders + features for it. */
+  async function startCensusLayer() {
+    if (!hasCensusLayer) return
+    const seq = ++censusStartSeq
+    const meta = await loadCensusMeta()
+    if (seq !== censusStartSeq || !hasCensusLayer) return
+    if (!meta) return
+    const levels = censusLevelsList(meta)
+    let level = censusLevel
+    if (censusPending?.level && levels.some((l) => l && l.id === censusPending.level)) {
+      level = censusPending.level
+    }
+    if (!levels.some((l) => l && l.id === level)) {
+      level = levels.some((l) => l && l.id === CENSUS_DEFAULT_LEVEL)
+        ? CENSUS_DEFAULT_LEVEL
+        : levels[0]?.id || CENSUS_DEFAULT_LEVEL
+    }
+    if (level !== censusLevel) {
+      dropCensusState({ keepPending: true })
+      censusLevel = level
+      resetCensusLevelData(level)
+    }
+    loadCensusLevelData(level)
+    maybeResolveCensusPending()
+    syncUrl()
+  }
+
+  function retryCensusMeta() {
+    if (!hasCensusLayer) return
+    censusMetaPromise = null
+    censusMetaError = ''
+    startCensusLayer()
+  }
+
+  function retryCensusBorders() {
+    if (!hasCensusLayer) return
+    censusBorderPromises.delete(censusLevel)
+    censusBordersError = ''
+    loadCensusBorders(censusLevel)
+  }
+
+  function retryCensusFeatures() {
+    if (!hasCensusLayer) return
+    censusFeaturesPromises.delete(censusLevel)
+    censusFeaturesError = ''
+    loadCensusFeatures(censusLevel)
+  }
+
+  function setCensusLevel(level) {
+    if (!hasCensusLayer || !level || level === censusLevel) return
+    if (censusMeta && !censusLevelValid(level)) return
+    dropCensusState()
+    clearCensusHover()
+    censusLevel = level
+    resetCensusLevelData(level)
+    if (target?.kind === 'census') target = { kind: 'extent', bbox: null }
+    loadCensusLevelData(level)
+    syncUrl()
+    drawOverlay()
+  }
+
+  /** Resolve a pending deep-link `census=<uid>` once the level's feature list
+   *  is available (uid or DGUID match → feature index). */
+  function maybeResolveCensusPending() {
+    if (!censusPending || !hasCensusLayer || !censusMeta) return
+    // Deep-linked census features fit (and open the panel) only after the
+    // boot extent fit, mirroring riding/alert/station deep links.
+    if (!mapUp || !baseReady) return
+    const levels = censusLevelsList()
+    const wantedLevel =
+      censusPending.level && levels.some((l) => l && l.id === censusPending.level)
+        ? censusPending.level
+        : censusLevel
+    if (wantedLevel !== censusLevel) {
+      dropCensusState({ keepPending: true })
+      censusLevel = wantedLevel
+      resetCensusLevelData(wantedLevel)
+      loadCensusLevelData(wantedLevel)
+      syncUrl()
+      return
+    }
+    if (censusFeaturesLevel !== censusLevel || !Array.isArray(censusFeatures)) return
+    if (censusFeaturesError) return
+    const uid = String(censusPending.uid)
+    const idx = censusFeatures.findIndex(
+      (f) => f && (String(f.uid) === uid || String(f.dguid) === uid)
+    )
+    censusPending = null
+    if (idx >= 0) {
+      selectCensusFeature(idx, { feature: censusFeatures[idx], fit: true, open: true })
+    } else {
+      syncUrl()
+    }
+  }
+
+  function applyCensusDetail(level, index, data, { fit = false } = {}) {
+    if (!hasCensusLayer || censusSel?.level !== level || censusSel?.index !== index) return
+    const feature = data.feature || censusSel.feature || null
+    censusDetail = {
+      level,
+      index,
+      loading: false,
+      error: '',
+      feature,
+      rings: data.rings,
+      bbox: data.bbox
+    }
+    if (feature) {
+      censusSel = {
+        ...censusSel,
+        uid: feature.uid != null ? String(feature.uid) : censusSel.uid,
+        feature
+      }
+    }
+    if (fit && data.bbox) {
+      target = { kind: 'census', bbox: data.bbox }
+      fitTarget('census', data.bbox)
+    }
+    syncUrl()
+    drawOverlay()
+  }
+
+  async function loadCensusFeatureDetail(level, index, { force = false, fit = false } = {}) {
+    if (!hasCensusLayer) return
+    const key = `${level}:${index}`
+    const seq = ++censusDetailSeq
+    const alive = () =>
+      seq === censusDetailSeq &&
+      hasCensusLayer &&
+      censusLevel === level &&
+      censusSel?.level === level &&
+      censusSel?.index === index
+    if (!force) {
+      const cached = censusFeatureCache.get(key)
+      if (cached) {
+        applyCensusDetail(level, index, cached, { fit })
+        return
+      }
+    }
+    censusDetail = {
+      level,
+      index,
+      loading: true,
+      error: '',
+      feature: censusSel?.feature ?? null,
+      rings: null,
+      bbox: null
+    }
+    drawOverlay()
+    let p = !force ? censusFeaturePromises.get(key) : null
+    if (!p) {
+      p = api.censusFeature(level, index).then((doc) => {
+        const feature = doc?.feature ?? null
+        const rings = Array.isArray(doc?.rings)
+          ? doc.rings
+          : Array.isArray(feature?.rings)
+            ? feature.rings
+            : []
+        const bbox = ringsBbox(rings) ?? (Array.isArray(feature?.bbox) ? feature.bbox : null)
+        const data = { feature, rings, bbox }
+        censusFeatureCache.set(key, data)
+        return data
+      })
+      censusFeaturePromises.set(key, p)
+      p.then(
+        () => censusFeaturePromises.delete(key),
+        () => censusFeaturePromises.delete(key)
+      )
+    }
+    try {
+      const data = await p
+      if (!alive()) return
+      applyCensusDetail(level, index, data, { fit })
+    } catch (err) {
+      if (!alive()) return
+      censusDetail = {
+        level,
+        index,
+        loading: false,
+        error: errorText(err),
+        feature: censusSel?.feature ?? null,
+        rings: null,
+        bbox: null
+      }
+      drawOverlay()
+    }
+  }
+
+  function selectCensusFeature(index, { feature = null, fit = false, open = true } = {}) {
+    if (!hasCensusLayer) return false
+    const idx = Number(index)
+    if (!Number.isFinite(idx) || idx < 0) return false
+    const level = censusLevel
+    transitPending = null
+    // Single selection focus across layers: clear riding/alert/station/transit.
+    if (selectedEd != null || detail != null || pollsDrawn) dropRidingState()
+    if (alertId != null) dropAlertState()
+    if (tempSelectedId != null) dropTempState()
+    if (transitSel != null || transitPending) dropTransitState()
+    clearPollHover()
+    clearTempHover()
+    transitHover = null
+    clearCensusHover()
+    const listFeature =
+      Array.isArray(censusFeatures) && censusFeaturesLevel === level ? censusFeatures[idx] : null
+    const same = censusSel?.level === level && censusSel?.index === idx
+    const f =
+      feature ||
+      listFeature ||
+      (same ? censusSel?.feature ?? null : null)
+    const uid = f?.uid != null ? String(f.uid) : same ? (censusSel?.uid ?? null) : null
+    if (same) {
+      if (f) censusSel = { ...censusSel, feature: f, uid }
+      if (open) openLeftPanel()
+      if (fit) {
+        let bbox = censusDetail?.level === level && censusDetail?.index === idx ? censusDetail.bbox : null
+        const cached = censusFeatureCache.get(`${level}:${idx}`)
+        if (!bbox && cached) bbox = cached.bbox
+        if (bbox) {
+          target = { kind: 'census', bbox }
+          fitTarget('census', bbox)
+        } else {
+          loadCensusFeatureDetail(level, idx, { fit: true })
+          return true
+        }
+      }
+      syncUrl()
+      drawOverlay()
+      return true
+    }
+    censusSel = { level, index: idx, uid, feature: f }
+    censusDetail = {
+      level,
+      index: idx,
+      loading: true,
+      error: '',
+      feature: f,
+      rings: null,
+      bbox: null
+    }
+    if (open) openLeftPanel()
+    drawOverlay()
+    syncUrl()
+    loadCensusFeatureDetail(level, idx, { fit })
+    return true
+  }
+
+  function dropCensusState({ keepPending = false } = {}) {
+    censusDetailSeq++
+    censusSel = null
+    censusDetail = null
+    clearCensusHover()
+    if (!keepPending) censusPending = null
+    drawOverlay()
+  }
+
+  function clearCensusSelection({ refit = true } = {}) {
+    if (!censusSel && !censusDetail && !censusPending) return
+    dropCensusState()
+    if (refit) {
+      target = { kind: 'extent', bbox: null }
+      fitTarget('extent', null)
+    }
+    syncUrl()
+    drawOverlay()
+  }
+
+  function clearCensusHover() {
+    if (censusHoverTimer) {
+      clearTimeout(censusHoverTimer)
+      censusHoverTimer = null
+    }
+    censusHoverDue = null
+    censusHoverSeq++
+    if (censusHover) censusHover = null
+  }
+
+  function queueCensusHover(wx, wy, clientX, clientY) {
+    if (!hasCensusLayer) {
+      clearCensusHover()
+      return
+    }
+    censusHoverDue = { wx, wy, x: clientX, y: clientY }
+    if (censusHoverTimer || censusHoverBusy) return
+    censusHoverTimer = setTimeout(runCensusHover, 110)
+  }
+
+  async function runCensusHover() {
+    censusHoverTimer = null
+    const req = censusHoverDue
+    censusHoverDue = null
+    if (!req || !hasCensusLayer) return
+    if (censusHoverBusy) {
+      censusHoverDue = req
+      censusHoverTimer = setTimeout(runCensusHover, 110)
+      return
+    }
+    const level = censusLevel
+    censusHoverBusy = true
+    const seq = ++censusHoverSeq
+    try {
+      const hit = await api.censusPick(level, req.wx, req.wy)
+      if (seq !== censusHoverSeq || !hasCensusLayer || censusLevel !== level) return
+      if (hit && hit.feature && Number.isFinite(Number(hit.index))) {
+        const idx = Number(hit.index)
+        const same =
+          censusHover &&
+          censusHover.level === level &&
+          censusHover.index === idx &&
+          censusHover.feature?.uid === hit.feature.uid
+        censusHover = same
+          ? { ...censusHover, x: req.x, y: req.y }
+          : { level, index: idx, feature: hit.feature, x: req.x, y: req.y }
+      } else if (censusHover) {
+        censusHover = null
+      }
+    } catch {
+      if (seq === censusHoverSeq && censusHover) censusHover = null
+    } finally {
+      censusHoverBusy = false
+      if (censusHoverDue && hasCensusLayer && !censusHoverTimer) {
+        censusHoverTimer = setTimeout(runCensusHover, 110)
+      }
+    }
+  }
+
+  function pickCensusAt(wx, wy, { seq = null, fit = false, open = true } = {}) {
+    const mySeq = seq ?? ++pickSeq
+    const level = censusLevel
+    api
+      .censusPick(level, wx, wy)
+      .then((hit) => {
+        if (mySeq !== pickSeq || !hasCensusLayer || censusLevel !== level) return
+        notice = ''
+        if (hit && hit.feature && Number.isFinite(Number(hit.index))) {
+          selectCensusFeature(Number(hit.index), { feature: hit.feature, fit, open })
+        } else {
+          clearAllSelections(true)
+        }
+      })
+      .catch(() => {
+        if (mySeq !== pickSeq) return
+        if (hasCensusLayer && censusLevel === level) clearAllSelections(true)
+      })
+  }
+
   function initMap() {
     if (mapUp) return Promise.resolve(map)
     if (!mapInit) {
@@ -1750,6 +2351,7 @@
       if (hasTempLayer) loadTemperature()
       if (hasWeatherLayer) loadWeather({ initial: true })
       if (hasTransitLayer) loadTransitCities()
+      if (hasCensusLayer) startCensusLayer()
 
       // Paint as soon as the land fill is in (ridings fill / temperature grid
       // / weather geometry are applied by their own loaders as soon as ready).
@@ -1769,6 +2371,7 @@
       fitTarget('extent', null)
       maybeResolveDeepLink()
       maybeApplyTransitPending()
+      maybeResolveCensusPending()
       // Non-election views have nothing else critical to paint: persisted-on
       // base toggles may fetch after the first frame. (The election loader
       // triggers this once the ridings fill is painted.)
@@ -1795,6 +2398,7 @@
     if (kind === 'riding' && bbox) map.fitRiding(bbox, ins)
     else if (kind === 'alert' && bbox) map.fitAlert(bbox, ins)
     else if (kind === 'station' && bbox) map.fitStation(bbox, ins)
+    else if (kind === 'census' && bbox) map.fitBbox(bbox, ins, 36)
     else if (kind === 'transit-city' && bbox) map.fitBbox(bbox, ins, 36)
     else if (kind === 'transit-stop' && bbox) map.fitBbox(bbox, ins, 36)
     else if (kind === 'transit-route' && bbox) {
@@ -2004,6 +2608,13 @@
     } else if (tempSelectedId != null && hasTempLayer) {
       parts.push('station=' + encodeURIComponent(tempSelectedId))
     }
+    if (hasCensusLayer) {
+      parts.push('census_level=' + encodeURIComponent(censusLevel))
+      const censusUid = censusPending?.uid || censusSel?.uid
+      if (censusUid != null && censusUid !== '') {
+        parts.push('census=' + encodeURIComponent(String(censusUid)))
+      }
+    }
     const query = parts.join('&')
     const next = url.pathname + (query ? `?${query}` : '') + url.hash
     const current = window.location.pathname + window.location.search + window.location.hash
@@ -2086,6 +2697,7 @@
     dropAlertState()
     dropTempState()
     dropTransitState()
+    dropCensusState()
     clearPollHover()
     clearTempHover()
     if (refit) {
@@ -2143,6 +2755,8 @@
         loadTemperature()
       } else if (kind === 'transit') {
         loadTransitCities()
+      } else if (kind === 'census') {
+        startCensusLayer()
       }
     }
     loadStatus()
@@ -2188,6 +2802,20 @@
     } else if (kind === 'transit') {
       hadSelection = false // keep the current view; clearing a transit selection must not zoom out
       disableTransitLayer()
+    } else if (kind === 'census') {
+      hadSelection = censusSel != null
+      censusStartSeq++
+      dropCensusState()
+      clearCensusHover()
+      censusBorderPromises.clear()
+      censusFeaturesPromises.clear()
+      censusFeaturePromises.clear()
+      censusBordersLevel = null
+      censusBordersLoading = false
+      censusBordersError = ''
+      censusFeaturesLoading = false
+      censusFeaturesError = ''
+      map?.clearCensusBorders()
     }
     enabledLayers = enabledLayers.filter((l) => l !== id)
     applyLayerModes()
@@ -2224,8 +2852,10 @@
     syncUrl()
   }
 
-  /** Map click (not drag). Priority: temperature station dot → election
-   *  /api/pick riding → weather /api/pick alerts → clear selection. */
+  /** Map click (not drag). Priority: transit marker hit → census boundary
+   *  pick when census is the most recent enabled layer → temperature station
+   *  dot → election /api/pick riding → weather /api/pick alerts → census
+   *  fallback when enabled → clear selection. */
   function handlePick(wx, wy) {
     // 0. Transit marker hit first when the transit layer is enabled.
     if (hasTransitLayer) {
@@ -2240,7 +2870,14 @@
         return
       }
     }
-    // 1. Station dot (≤10 px) when temperature is enabled.
+    // 1. Census is the most recently enabled layer: census pick takes
+    //    precedence over station/election/weather picks.
+    if (hasCensusLayer && newestKind === 'census') {
+      const seq = ++pickSeq
+      pickCensusAt(wx, wy, { seq, fit: false, open: true })
+      return
+    }
+    // 2. Station dot (≤10 px) when temperature is enabled.
     if (hasTempLayer) {
       const hit = stationAtWorld(wx, wy, 10)
       if (hit) {
@@ -2249,44 +2886,58 @@
         return
       }
     }
-    // 2. Election layer enabled: pick a riding (alerts are selected in the list).
+    // 3. Election layer enabled: pick a riding; fall back to census on a miss.
     if (hasElectionLayer) {
       if (electionLoading || !meta || loadedEid !== activeEid) return
       const eid = activeEid
       const seq = ++pickSeq
       api
         .pick(wx, wy, eid)
-        .then((hit) => {
-          if (seq !== pickSeq || !hasElectionLayer || activeEid !== eid) return
-          notice = ''
-          if (hit?.riding != null) selectRiding(hit.riding, { fit: true, open: true })
-          else clearAllSelections(true)
-        })
-        .catch((err) => {
-          if (seq !== pickSeq || activeEid !== eid) return
-          setNotice(`could not pick location — ${errorText(err)}`)
-        })
+        .then(
+          (hit) => {
+            if (seq !== pickSeq || !hasElectionLayer || activeEid !== eid) return
+            notice = ''
+            if (hit?.riding != null) selectRiding(hit.riding, { fit: true, open: true })
+            else if (hasCensusLayer) pickCensusAt(wx, wy, { seq, fit: false, open: true })
+            else clearAllSelections(true)
+          },
+          (err) => {
+            if (seq !== pickSeq || activeEid !== eid) return
+            if (hasCensusLayer) pickCensusAt(wx, wy, { seq, fit: false, open: true })
+            else setNotice(`could not pick location — ${errorText(err)}`)
+          }
+        )
       return
     }
-    // 3. Weather alerts only: /api/pick alerts (most severe first).
+    // 4. Weather alerts only: /api/pick alerts; fall back to census on a miss.
     if (hasWeatherLayer) {
       const seq = ++pickSeq
       api
         .pick(wx, wy)
-        .then((hit) => {
-          if (seq !== pickSeq || hasElectionLayer || !hasWeatherLayer) return
-          notice = ''
-          const ids = Array.isArray(hit?.alerts) ? hit.alerts : []
-          if (ids.length) selectAlert(ids[0], { fit: true, open: true })
-          else clearAllSelections(true)
-        })
-        .catch((err) => {
-          if (seq !== pickSeq || hasElectionLayer) return
-          setNotice(`could not pick location — ${errorText(err)}`)
-        })
+        .then(
+          (hit) => {
+            if (seq !== pickSeq || hasElectionLayer || !hasWeatherLayer) return
+            notice = ''
+            const ids = Array.isArray(hit?.alerts) ? hit.alerts : []
+            if (ids.length) selectAlert(ids[0], { fit: true, open: true })
+            else if (hasCensusLayer) pickCensusAt(wx, wy, { seq, fit: false, open: true })
+            else clearAllSelections(true)
+          },
+          (err) => {
+            if (seq !== pickSeq || hasElectionLayer) return
+            if (hasCensusLayer) pickCensusAt(wx, wy, { seq, fit: false, open: true })
+            else setNotice(`could not pick location — ${errorText(err)}`)
+          }
+        )
       return
     }
-    // 4. Temperature only without a station hit, or no layers: clear (no pick).
+    // 5. Census fallback when enabled (not the newest layer, no higher pick).
+    if (hasCensusLayer) {
+      const seq = ++pickSeq
+      pickCensusAt(wx, wy, { seq, fit: false, open: true })
+      return
+    }
+    // 6. Temperature only without a station hit, or no layers: clear.
     pickSeq++
     clearAllSelections(true)
   }
@@ -2303,13 +2954,15 @@
 
   /** Called by the map (rAF-throttled) with map-space coordinates while the
    *  pointer moves over the canvas, or null when it leaves / drags / zooms.
-   *  A station dot under the cursor (temperature enabled) takes priority over
-   *  poll hover. */
+   *  Station dots (temperature) and transit markers take priority; otherwise
+   *  the census throttled pick shows a feature tooltip when census is enabled;
+   *  poll hover (selected riding) still works. */
   function handleHover(wx, wy, clientX, clientY) {
     if (wx == null) {
       clearPollHover()
       clearTempHover()
       transitHover = null
+      clearCensusHover()
       return
     }
     if (hasTempLayer) {
@@ -2317,6 +2970,7 @@
       if (st) {
         clearPollHover()
         transitHover = null
+        clearCensusHover()
         if (st !== tempHover) {
           tempHover = st
           drawOverlay()
@@ -2330,6 +2984,7 @@
       const th = transitHitAt(wx, wy, 11)
       if (th) {
         clearPollHover()
+        clearCensusHover()
         let data = th.data
         if (th.kind === 'route') {
           data = {
@@ -2346,26 +3001,27 @@
       if (transitHover) transitHover = null
     }
     if (
-      !hasElectionLayer ||
-      selectedEd == null ||
-      !pollsDrawn ||
-      !hoverPolls.length ||
-      !hoverCenter
+      hasElectionLayer &&
+      selectedEd != null &&
+      pollsDrawn &&
+      hoverPolls.length &&
+      hoverCenter
     ) {
-      clearPollHover()
-      return
+      const hit = pollAt(hoverPolls, hoverCenter[0], hoverCenter[1], wx, wy)
+      if (hit) {
+        clearCensusHover()
+        if (hit !== hoveredPoll) {
+          hoveredPoll = hit
+          hoverPoll = hit
+          drawOverlay()
+        }
+        hoverPos = { x: clientX, y: clientY }
+        return
+      }
     }
-    const hit = pollAt(hoverPolls, hoverCenter[0], hoverCenter[1], wx, wy)
-    if (!hit) {
-      clearPollHover()
-      return
-    }
-    if (hit !== hoveredPoll) {
-      hoveredPoll = hit
-      hoverPoll = hit
-      drawOverlay()
-    }
-    hoverPos = { x: clientX, y: clientY }
+    clearPollHover()
+    if (hasCensusLayer) queueCensusHover(wx, wy, clientX, clientY)
+    else clearCensusHover()
   }
 
   // --------------------------------------------------------- riding detail
@@ -2381,6 +3037,7 @@
     }
     transitPending = null
     if (transitSel != null) dropTransitSelectionState()
+    if (censusSel != null || censusDetail != null || censusPending) dropCensusState()
     if (selectedEd === num) {
       // Re-selecting the selected riding re-centres it without refetching.
       if (fit) {
@@ -2792,6 +3449,7 @@
     if (selectedEd != null || detail != null || pollsDrawn) dropRidingState()
     if (tempSelectedId != null) dropTempState()
     if (transitSel != null) dropTransitSelectionState()
+    if (censusSel != null || censusDetail != null || censusPending) dropCensusState()
     if (alertId === id) {
       loadAlertDetail(id)
       if (fit) {
@@ -3370,6 +4028,7 @@
     if (selectedEd != null || detail != null || pollsDrawn) dropRidingState()
     if (alertId != null) dropAlertState()
     if (transitSel != null) dropTransitSelectionState()
+    if (censusSel != null || censusDetail != null || censusPending) dropCensusState()
     if (tempSelectedId === id) {
       if (fit) {
         target = { kind: 'station', bbox: stationBbox(st) }
@@ -3986,6 +4645,7 @@
     if (selectedEd != null || detail != null || pollsDrawn) dropRidingState()
     if (alertId != null) dropAlertState()
     if (tempSelectedId != null) dropTempState()
+    if (censusSel != null || censusDetail != null || censusPending) dropCensusState()
     transitCityId = cityId
     dropTransitSelectionState()
     transitSel = { cityId, kind: 'vehicle', id: vehicle.id }
@@ -4001,6 +4661,7 @@
     if (selectedEd != null || detail != null || pollsDrawn) dropRidingState()
     if (alertId != null) dropAlertState()
     if (tempSelectedId != null) dropTempState()
+    if (censusSel != null || censusDetail != null || censusPending) dropCensusState()
     transitCityId = cityId
     const same = transitSel?.kind === 'stop' && transitSel.cityId === cityId && transitSel.id === stop.id
     if (!same) {
@@ -4029,6 +4690,7 @@
     if (selectedEd != null || detail != null || pollsDrawn) dropRidingState()
     if (alertId != null) dropAlertState()
     if (tempSelectedId != null) dropTempState()
+    if (censusSel != null || censusDetail != null || censusPending) dropCensusState()
     transitCityId = cityId
     const same = transitSel?.kind === 'alert' && transitSel.cityId === cityId && transitSel.id === alertId
     if (!same) {
@@ -4048,6 +4710,7 @@
     if (selectedEd != null || detail != null || pollsDrawn) dropRidingState()
     if (alertId != null) dropAlertState()
     if (tempSelectedId != null) dropTempState()
+    if (censusSel != null || censusDetail != null || censusPending) dropCensusState()
     transitCityId = cityId
     const same =
       transitSel?.kind === 'route' &&
@@ -4579,6 +5242,7 @@
     else if (selectedEd != null) clearRiding()
     else if (tempSelectedId != null) clearStation()
     else if (transitSel != null) clearTransitSelection()
+    else if (censusSel != null || censusPending != null) clearCensusSelection()
   }
 
   // Crossing the narrow-panel breakpoint changes the uncovered strip; re-centre
@@ -4614,21 +5278,54 @@
   function onPopState() {
     if (isCreditsPage) return
     const st = parseLayerState(new URLSearchParams(window.location.search))
-    if (!hasTransitLayer) return
-    if (st.city || st.stop || st.transit_alert || st.vehicle || st.route) {
-      transitPending = {
-        city: st.city || transitCityId,
-        stop: st.stop || null,
-        transit_alert: st.transit_alert || null,
-        vehicle: st.vehicle || null,
-        route: st.route || null,
-        started: false
+    if (hasTransitLayer) {
+      if (st.city || st.stop || st.transit_alert || st.vehicle || st.route) {
+        transitPending = {
+          city: st.city || transitCityId,
+          stop: st.stop || null,
+          transit_alert: st.transit_alert || null,
+          vehicle: st.vehicle || null,
+          route: st.route || null,
+          started: false
+        }
+        maybeApplyTransitPending()
+      } else if (transitSel || transitPending) {
+        transitPending = null
+        dropTransitSelectionState()
+        drawOverlay()
       }
-      maybeApplyTransitPending()
-    } else if (transitSel || transitPending) {
-      transitPending = null
-      dropTransitSelectionState()
-      drawOverlay()
+    }
+    if (hasCensusLayer) {
+      const lvl = st.census_level
+      const uid = st.census
+      if (lvl && lvl !== censusLevel && (!censusMeta || censusLevelValid(lvl))) {
+        dropCensusState({ keepPending: true })
+        clearCensusHover()
+        censusLevel = lvl
+        resetCensusLevelData(lvl)
+        censusPending = uid ? { level: lvl, uid } : null
+        loadCensusLevelData(lvl)
+        syncUrl()
+      } else if (uid) {
+        if (censusSel && String(censusSel.uid) === String(uid)) return
+        if (Array.isArray(censusFeatures) && censusFeaturesLevel === censusLevel) {
+          const idx = censusFeatures.findIndex(
+            (f) => f && (String(f.uid) === String(uid) || String(f.dguid) === String(uid))
+          )
+          if (idx >= 0) {
+            selectCensusFeature(idx, { feature: censusFeatures[idx], fit: true, open: true })
+          } else {
+            clearCensusSelection({ refit: false })
+            syncUrl()
+          }
+        } else {
+          censusPending = { level: censusLevel, uid }
+          maybeResolveCensusPending()
+          syncUrl()
+        }
+      } else if (censusSel || censusDetail || censusPending) {
+        clearCensusSelection({ refit: false })
+      }
     }
   }
 
@@ -4675,6 +5372,11 @@
     pickSeq++
     statusSeq++
     electionSeq++
+    censusStartSeq++
+    censusDetailSeq++
+    censusHoverSeq++
+    if (censusHoverTimer) clearTimeout(censusHoverTimer)
+    censusHoverTimer = null
     if (noticeTimer) clearTimeout(noticeTimer)
     if (transitTimer) clearInterval(transitTimer)
     transitTimer = null
@@ -4746,6 +5448,14 @@
       />
     {/if}
 
+    {#if censusHover && hasCensusLayer}
+      <CensusTooltip
+        hover={censusHover}
+        insetLeft={insets.left}
+        insetRight={insets.right}
+      />
+    {/if}
+
     <div class={['panel-shell', 'left', leftOpen && 'open']} inert={!leftOpen} aria-hidden={!leftOpen}>
       {#if newestKind === 'weather'}
         <WeatherPanel
@@ -4797,6 +5507,38 @@
           onretryfeed={(feed) => retryTransitFeed(feed)}
           onretrystop={retryTransitStopArrivals}
           onretryalert={retryTransitAlertDetail}
+        />
+      {:else if newestKind === 'census'}
+        <CensusPanel
+          meta={censusMeta}
+          metaLoading={censusMetaLoading}
+          metaError={censusMetaError}
+          level={censusLevel}
+          levels={censusMeta?.levels ?? []}
+          bordersLoading={censusBordersLoading}
+          bordersError={censusBordersError}
+          features={censusFeatures}
+          featuresLoading={censusFeaturesLoading}
+          featuresError={censusFeaturesError}
+          selected={censusSel}
+          detail={censusDetail}
+          width={leftW}
+          oncollapse={toggleLeft}
+          onlevel={setCensusLevel}
+          onselect={(index, feature) =>
+            selectCensusFeature(index, { feature, fit: true, open: true })}
+          onclear={() => clearCensusSelection()}
+          onretrymeta={retryCensusMeta}
+          onretryborders={retryCensusBorders}
+          onretryfeatures={retryCensusFeatures}
+          onretrydetail={() => {
+            if (censusSel) {
+              loadCensusFeatureDetail(censusSel.level, censusSel.index, {
+                force: true,
+                fit: target?.kind === 'census'
+              })
+            }
+          }}
         />
       {:else if newestKind === 'election'}
         <LeftPanel

@@ -210,6 +210,39 @@ fn point_in_rings_bytes(x: f64, y: f64, data: [u8], rings_off: u64, ring_count: 
     inside
 }
 
+/// Number of pick records/features parsed from the file.
+pub fn PickIndex.feature_count(p: PickIndex) -> u64 {
+    p.ridings.len()
+}
+
+/// Even-odd polygon rings for the feature whose `ed`/feature index equals
+/// `index`, extracted from the SMCP data (empty rings if absent).
+pub fn PickIndex.feature_rings(p: PickIndex, index: u64) -> Option<Vec<Vec<Pt>>> {
+    for r in p.ridings {
+        if r.ed.to_u64() == index {
+            let data = p.data
+            let out: Vec<Vec<Pt>> = []
+            let off = r.rings_off
+            for _ in 0..r.ring_count.to_u64() {
+                if off + 4 > data.len() { return .None }
+                let n = read_u32_le(data, off).to_u64()
+                let pts_off = off + 4
+                if pts_off + n * 8 > data.len() { return .None }
+                let ring: Vec<Pt> = []
+                for i in 0..n {
+                    let x = read_f32_le(data, pts_off + i * 8).to_f64()
+                    let y = read_f32_le(data, pts_off + i * 8 + 4).to_f64()
+                    ring.push(Pt { x, y })
+                }
+                out.push(ring)
+                off = pts_off + n * 8
+            }
+            return .Some(out)
+        }
+    }
+    .None
+}
+
 /// `ed` of the riding containing map-space (x, y), if any (bbox prefilter +
 /// even-odd point-in-polygon).
 pub fn PickIndex.pick(p: PickIndex, x: f64, y: f64) -> Option<u32> {

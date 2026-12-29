@@ -117,7 +117,7 @@ export class ElectionMap {
     // Enabled data layers (can combine; drawn bottom → top: temperature,
     // election, weather). The land base is always shared. `activeMap` is a
     // legacy getter kept for single-layer callers/tests.
-    this.activeLayers = { temperature: false, election: true, weather: false }
+    this.activeLayers = { temperature: false, election: true, weather: false, census: false }
     // Base-map layer toggles (apply in every map mode): lakes on by default,
     // rivers/roads off. Toggling only marks the frame dirty.
     this.baseLayers = { lakes: true, rivers: false, roads: false }
@@ -528,6 +528,18 @@ export class ElectionMap {
     this.markDirty()
   }
 
+  /** Upload the 2026 Census boundary lines for the active level (SMCG kind
+   *  17, pre-coloured indigo lines in map space). Replaces any previous level. */
+  setCensusBorders(buffer) {
+    this._expect(buffer, 17)
+    this._setRaw('censusBorder', buffer, 'LINES')
+  }
+
+  /** Remove the census boundary lines (layer disabled / level switching). */
+  clearCensusBorders() {
+    if (this._dropRaw('censusBorder')) this.markDirty()
+  }
+
   /** Upload the current-temperature Voronoi-style nearest-station blended
    *  colour grid (kind 12, triangles with   *  ramp vertex colours, opaque). Drawn stencil-clipped to land. */
   setTemperatureGeometry(buffer) {
@@ -540,7 +552,7 @@ export class ElectionMap {
    *  (translucent polygons, topmost). All false = pure base map. */
   setActiveLayers(modes = {}) {
     let changed = false
-    for (const key of ['temperature', 'election', 'weather']) {
+    for (const key of ['temperature', 'election', 'weather', 'census']) {
       const next = modes?.[key] === true
       if (this.activeLayers[key] !== next) {
         this.activeLayers[key] = next
@@ -1132,6 +1144,11 @@ export class ElectionMap {
         for (const id of this.cityWaterVisible) this._draw(`cw:${id}:rivers`, 0, 0, 0)
       }
     }
+
+    // 7c. 2026 Census boundary lines (kind 17, pre-coloured indigo): above
+    //     the land/election/city-water layers, below the translucent weather
+    //     layer. One level is uploaded at a time.
+    if (this.activeLayers.census) this._draw('censusBorder', 0, 0, 0)
 
     // 8. Weather layer (topmost data layer, translucent): weather fill ->
     //    weather borders (never clipped; sits on top of everything else).

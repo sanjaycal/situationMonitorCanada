@@ -198,6 +198,27 @@ export const api = {
       (r) => r.doc
     ),
 
+  // 2026 Census boundary files (Addendum 27): manifest, per-level SMCG
+  // kind-17 border lines, feature attributes list, map-space pick, and full
+  // feature detail (attributes + rings for the selection outline).
+  censusMeta: () => getJSON('/api/census/2026/meta', 'default'),
+  censusBorders: (level, url) =>
+    getBinary(
+      apiPath(url, `/api/census/2026/geometry/${enc(level)}/borders`),
+      'default'
+    ),
+  censusFeatures: (level, url) =>
+    getJSON(apiPath(url, `/api/census/2026/features/${enc(level)}`), 'default'),
+  censusFeature: (level, index) =>
+    getJSON(
+      `/api/census/2026/feature/${enc(level)}/${enc(String(index))}`,
+      'default'
+    ),
+  censusPick: (level, x, y) =>
+    getJSON(
+      `/api/census/2026/pick?level=${enc(level)}&x=${enc(Number(x))}&y=${enc(Number(y))}`
+    ),
+
   // eid omitted → alerts-only pick (weather layer without an election layer).
   pick: (x, y, eid = null) =>
     getJSON(

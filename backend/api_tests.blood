@@ -69,6 +69,27 @@ test "API paths route to their handlers" {
     assert match_api("/api/base/city-water/../etc/passwd") is .Unknown
     assert match_api("/api/base/city-water/Toronto/fill") is .Unknown
     assert match_api("/api/base/city-water/toronto.png") is .Unknown
+    assert match_api("/api/census/2026/meta") is .CensusMeta
+    assert match_api("/api/census/2026/pick") is .CensusPick
+    if match_api("/api/census/2026/geometry/cd/borders") is .CensusBorders { level } { assert level == "cd" } else { assert false }
+    if match_api("/api/census/2026/features/pr") is .CensusFeatures { level } { assert level == "pr" } else { assert false }
+    if match_api("/api/census/2026/feature/cd/12") is .CensusFeature { level, index } { assert level == "cd" && index == "12" } else { assert false }
+    assert match_api("/api/census/2026/meta/extra") is .Unknown
+    assert match_api("/api/census/2026/geometry/cd") is .Unknown
+    assert match_api("/api/census/2026/geometry/cd/borders/extra") is .Unknown
+    assert match_api("/api/census/2026/geometry/CD/borders") is .Unknown
+    assert match_api("/api/census/2026/geometry/../cd/borders") is .Unknown
+    assert match_api("/api/census/2026/features") is .Unknown
+    assert match_api("/api/census/2026/features/cd/extra") is .Unknown
+    assert match_api("/api/census/2026/features/CD") is .Unknown
+    assert match_api("/api/census/2026/feature/cd") is .Unknown
+    assert match_api("/api/census/2026/feature/cd/1/extra") is .Unknown
+    assert match_api("/api/census/2026/feature/CD/1") is .Unknown
+    assert match_api("/api/census/2026/feature/../cd/1") is .Unknown
+    assert match_api("/api/census/2026/") is .Unknown
+    assert match_api("/api/census/2025/meta") is .Unknown
+    assert match_api("/api/census/2026") is .Unknown
+    assert match_api("/api/census/2026/other") is .Unknown
     assert match_api("/api/pick") is .Pick
     assert match_api("/api/nope") is .Unknown
     assert match_api("/api/status/") is .Unknown
@@ -302,6 +323,13 @@ test "status sources carry group, map, label and kind fields" {
         let base_provider: str = "".clone()
         let base_url: str = "".clone()
         let base_detail: str = "".clone()
+        let census_name: str = "".clone()
+        let census_provider: str = "".clone()
+        let census_url: str = "".clone()
+        let census_updated: str = "".clone()
+        let census_detail: str = "".clone()
+        let census_ready_present: bool = false
+        let census_ready: bool = false
         loop {
             let nxt = it.next_elem()?
             if nxt is .Some(src) {
@@ -318,16 +346,36 @@ test "status sources carry group, map, label and kind fields" {
                     base_url = str_or(src, "url")?
                     base_detail = str_or(src, "detail")?
                 }
+                if sid == "census-2026" {
+                    census_name = str_or(src, "name")?
+                    census_provider = str_or(src, "provider")?
+                    census_url = str_or(src, "url")?
+                    census_updated = str_or(src, "updated")?
+                    census_detail = str_or(src, "detail")?
+                    let rv = src.opt_bool("ready")?
+                    if rv is .Some(b) {
+                        census_ready_present = true
+                        census_ready = b
+                    }
+                }
             } else {
                 break
             }
         }
-        assert ids.len() == 6
-        assert ids[0] == "election-2025" && ids[1] == "election-2021" && ids[2] == "weather-alerts" && ids[3] == "temperature" && ids[4] == "transit" && ids[5] == "base-map"
-        assert kinds[0] == "election" && kinds[1] == "election" && kinds[2] == "weather" && kinds[3] == "temperature" && kinds[4] == "transit" && kinds[5] == "basemap"
-        assert maps[0] && maps[1] && maps[2] && maps[3] && maps[4] && !maps[5]
-        assert labels[0] == "2025 GENERAL ELECTION" && labels[1] == "2021 GENERAL ELECTION" && labels[2] == "WEATHER WARNINGS" && labels[3] == "TEMPERATURE" && labels[4] == "LIVE TRANSIT" && labels[5] == "CANADA BASE MAP"
-        assert groups[0] == "POLITICAL" && groups[1] == "POLITICAL" && groups[2] == "WEATHER" && groups[3] == "WEATHER" && groups[4] == "TRANSIT" && groups[5] == ""
+        assert ids.len() == 7
+        assert ids[0] == "election-2025" && ids[1] == "election-2021" && ids[2] == "weather-alerts" && ids[3] == "temperature" && ids[4] == "transit" && ids[5] == "census-2026" && ids[6] == "base-map"
+        assert kinds[0] == "election" && kinds[1] == "election" && kinds[2] == "weather" && kinds[3] == "temperature" && kinds[4] == "transit" && kinds[5] == "census" && kinds[6] == "basemap"
+        assert maps[0] && maps[1] && maps[2] && maps[3] && maps[4] && maps[5] && !maps[6]
+        assert labels[0] == "2025 GENERAL ELECTION" && labels[1] == "2021 GENERAL ELECTION" && labels[2] == "WEATHER WARNINGS" && labels[3] == "TEMPERATURE" && labels[4] == "LIVE TRANSIT" && labels[5] == "2026 CENSUS BOUNDARIES" && labels[6] == "CANADA BASE MAP"
+        assert groups[0] == "POLITICAL" && groups[1] == "POLITICAL" && groups[2] == "WEATHER" && groups[3] == "WEATHER" && groups[4] == "TRANSIT" && groups[5] == "CENSUS" && groups[6] == ""
+        assert census_name == "2026 Census boundary files"
+        assert census_provider == "Statistics Canada"
+        assert census_url == "https://www12.statcan.gc.ca/census-recensement/2026/geo/sip-pis/boundary-limites/index2026-eng.cfm?year=26"
+        assert census_updated == "2026-11-18"
+        assert census_detail == "Provinces, regions, FED, CD, CCS, CSD, ADA · 2026 Census Boundary Files"
+        assert census_ready_present
+        let expected_census_ready = path_exists("data/derived/census/2026/index.json")
+        assert census_ready == expected_census_ready
         // base map source metadata is official Government of Canada / provincial; no legacy wording
         assert base_provider == "Natural Resources Canada · Statistics Canada · provincial hydrography"
         assert base_url == "https://open.canada.ca/data/en/dataset/6a8e6c9f-72a7-4bae-8613-40d39c8a1520"
@@ -574,4 +622,196 @@ test "ready pointer metadata carries versioned dir and failure state" {
     assert legacy.exists && legacy.ready && legacy.dir.is_empty() && !legacy.stale && legacy.last_error.is_empty()
     assert ready_base("data/ready/weather", "g7") == "data/ready/weather/g7"
     assert ready_base("data/ready/weather", "") == "data/ready/weather"
+}
+
+
+fn cc_push_rect(mut out: std.bytes.Bytes, x0: f32, y0: f32, x1: f32, y1: f32) {
+    out.push_u32_le(4)
+    out.push_u32_le(std.f32.to_bits(x0))
+    out.push_u32_le(std.f32.to_bits(y0))
+    out.push_u32_le(std.f32.to_bits(x1))
+    out.push_u32_le(std.f32.to_bits(y0))
+    out.push_u32_le(std.f32.to_bits(x1))
+    out.push_u32_le(std.f32.to_bits(y1))
+    out.push_u32_le(std.f32.to_bits(x0))
+    out.push_u32_le(std.f32.to_bits(y1))
+}
+
+fn cc_push_feature(
+    mut out: std.bytes.Bytes,
+    ed: u32,
+    x0: f32,
+    y0: f32,
+    x1: f32,
+    y1: f32,
+    hole: bool,
+) {
+    out.push_u32_le(ed)
+    out.push_u32_le(std.f32.to_bits(x0))
+    out.push_u32_le(std.f32.to_bits(y0))
+    out.push_u32_le(std.f32.to_bits(x1))
+    out.push_u32_le(std.f32.to_bits(y1))
+    out.push_u32_le(if hole { 2 } else { 1 })
+    cc_push_rect(mut out, x0, y0, x1, y1)
+    if hole {
+        cc_push_rect(mut out, 4.0, 4.0, 6.0, 6.0)
+    }
+}
+
+fn cc_write_file(path: str, bytes: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.write_atomic(path, bytes)?
+}
+
+test "census 2026 endpoints: lazy load, pick, feature rings, features, borders, meta, errors" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live } {
+        let base = "data/transit/tmp/test-census-2026"
+        tr_fs_remove_tree(base)
+        std.sys.Fs.make_dir_all("${base}/cd")?
+        let srv = Server.load("../frontend/dist")
+        srv.census_base = base.clone()
+        // Before data arrives: meta 503; per-level endpoints quick JSON errors.
+        let m0 = srv.handle("GET", "/api/census/2026/meta", "")
+        assert m0.status == 503
+        let p0 = srv.handle("GET", "/api/census/2026/pick?level=cd&x=1&y=1", "")
+        assert p0.status == 404
+        let f0 = srv.handle("GET", "/api/census/2026/features/cd", "")
+        assert f0.status == 404
+        let g0 = srv.handle("GET", "/api/census/2026/geometry/cd/borders", "")
+        assert g0.status == 404
+        // Write synthetic fixture AFTER Server.load (tests lazy availability).
+        let meta = "{\"year\":2026,\"title\":\"2026 Census boundary files\",\"levels\":[{\"id\":\"cd\",\"name\":\"Census divisions\"}]}"
+        cc_write_file("${base}/index.json", std.bytes.of_str(meta))?
+        let gz_meta = std.compress.gzip.compress(std.bytes.of_str(meta))
+        cc_write_file("${base}/index.json.gz", gz_meta)?
+        let pick_bytes = std.bytes.Bytes.with_capacity(256)
+        pick_bytes.push_bytes(b"SMCP")
+        pick_bytes.push_byte(1)
+        pick_bytes.push_byte(0)
+        pick_bytes.push_u16_le(0)
+        pick_bytes.push_u32_le(2)
+        pick_bytes.push_u32_le(0)
+        cc_push_feature(mut pick_bytes, 0, 0.0, 0.0, 10.0, 10.0, true)
+        cc_push_feature(mut pick_bytes, 1, 20.0, 20.0, 30.0, 30.0, false)
+        cc_write_file("${base}/cd/pick.bin", std.bytes.Bytes.into_vec(move pick_bytes))?
+        let feats = "{\"level\":\"cd\",\"features\":[{\"uid\":\"2026-1\",\"dguid\":\"2026A0001\",\"name\":\"Alpha\",\"name_fr\":\"Alpha FR\",\"type\":\"CD\",\"province\":\"ON\",\"land_area_m2\":123456.5},{\"uid\":\"2026-2\",\"dguid\":\"2026A0002\",\"name\":\"Beta\",\"name_fr\":\"Bêta\",\"land_area_m2\":98765}]}"
+        cc_write_file("${base}/cd/features.json", std.bytes.of_str(feats))?
+        let borders = std.bytes.Bytes.with_capacity(64)
+        borders.push_bytes(b"SMCG")
+        borders.push_byte(1)
+        borders.push_byte(17)
+        borders.push_u16_le(0)
+        borders.push_u32_le(2)
+        borders.push_u32_le(0)
+        borders.push_u32_le(std.f32.to_bits(0.0))
+        borders.push_u32_le(std.f32.to_bits(0.0))
+        borders.push_byte(55)
+        borders.push_byte(65)
+        borders.push_byte(120)
+        borders.push_byte(210)
+        borders.push_u32_le(std.f32.to_bits(10.0))
+        borders.push_u32_le(std.f32.to_bits(10.0))
+        borders.push_byte(55)
+        borders.push_byte(65)
+        borders.push_byte(120)
+        borders.push_byte(210)
+        cc_write_file("${base}/cd/borders.bin", std.bytes.Bytes.into_vec(move borders))?
+        // meta: identity + gzip sibling + cache headers
+        let m = srv.handle("GET", "/api/census/2026/meta", "")
+        assert m.status == 200 && m.cache_control == CACHE_API_DATA
+        let mtxt = std.bytes.to_str(m.body) ?? ""
+        assert mtxt.contains("2026 Census boundary files")
+        let mgz = srv.handle("GET", "/api/census/2026/meta", "gzip")
+        assert mgz.status == 200 && mgz.content_encoding == "gzip"
+        let mdec = std.compress.gzip.decompress(mgz.body, 10000)?
+        assert (std.bytes.to_str(mdec) ?? "") == mtxt
+        // borders: SMCG kind 17 binary
+        let g = srv.handle("GET", "/api/census/2026/geometry/cd/borders", "")
+        assert g.status == 200 && g.cache_control == CACHE_API_DATA
+        let ghdr = parse_smcg_header(g.body) ?? SmcgHeader { version: 0, kind: 0, count: 0 }
+        assert ghdr.version == 1 && ghdr.kind == 17 && ghdr.count == 2
+        // features JSON list
+        let fl = srv.handle("GET", "/api/census/2026/features/cd", "")
+        assert fl.status == 200 && fl.cache_control == CACHE_API_DATA
+        let ftxt = std.bytes.to_str(fl.body) ?? ""
+        assert ftxt.contains("Alpha") && ftxt.contains("Beta")
+        // pick inside feature 0 (1,1), inside its hole (5,5), feature 1 (25,25), outside
+        let p1 = srv.handle("GET", "/api/census/2026/pick?level=cd&x=1&y=1", "")
+        assert p1.status == 200
+        let pr1 = std.json.Cursor.new(p1.body)
+        assert str_or(pr1, "level")? == "cd" && u64_or(pr1, "index")? == 0
+        let pf1 = pr1.field("feature")?
+        assert str_or(pf1, "uid")? == "2026-1" && str_or(pf1, "dguid")? == "2026A0001"
+        assert str_or(pf1, "name")? == "Alpha" && str_or(pf1, "name_fr")? == "Alpha FR"
+        assert str_or(pf1, "type")? == "CD" && str_or(pf1, "province")? == "ON"
+        let ph = srv.handle("GET", "/api/census/2026/pick?level=cd&x=5&y=5", "")
+        assert ph.status == 200
+        let phr = std.json.Cursor.new(ph.body)
+        assert phr.get_field("index")? is .Some(_)
+        // index is JSON null -> opt_u64 returns None
+        assert phr.opt_u64("index")? is .None
+        let p2 = srv.handle("GET", "/api/census/2026/pick?level=cd&x=25&y=25", "")
+        assert p2.status == 200
+        let pr2 = std.json.Cursor.new(p2.body)
+        assert u64_or(pr2, "index")? == 1
+        assert str_or(pr2.field("feature")?, "uid")? == "2026-2"
+        assert str_or(pr2.field("feature")?, "type")? == ""
+        assert str_or(pr2.field("feature")?, "province")? == ""
+        let pn = srv.handle("GET", "/api/census/2026/pick?level=cd&x=50&y=50", "")
+        assert pn.status == 200 && (std.json.Cursor.new(pn.body)).opt_u64("index")? is .None
+        // bad params / unknown levels / traversal / case
+        assert (srv.handle("GET", "/api/census/2026/pick?level=cd&x=1", "")).status == 400
+        assert (srv.handle("GET", "/api/census/2026/pick?x=1&y=1", "")).status == 400
+        assert (srv.handle("GET", "/api/census/2026/pick?level=&x=1&y=1", "")).status == 400
+        assert (srv.handle("GET", "/api/census/2026/pick?level=cd&x=abc&y=1", "")).status == 400
+        assert (srv.handle("GET", "/api/census/2026/pick?level=cd&x=nan&y=1", "")).status == 400
+        assert (srv.handle("GET", "/api/census/2026/pick?level=zz&x=1&y=1", "")).status == 404
+        assert (srv.handle("GET", "/api/census/2026/pick?level=../cd&x=1&y=1", "")).status == 404
+        assert (srv.handle("GET", "/api/census/2026/pick?level=CD&x=1&y=1", "")).status == 404
+        assert (srv.handle("GET", "/api/census/2026/pick?level=pr&x=1&y=1", "")).status == 404
+        // feature: attributes + rings (hole-aware) and error cases
+        let fr0 = srv.handle("GET", "/api/census/2026/feature/cd/0", "")
+        assert fr0.status == 200
+        let fro = std.json.Cursor.new(fr0.body)
+        assert str_or(fro, "level")? == "cd" && u64_or(fro, "index")? == 0
+        assert str_or(fro.field("feature")?, "name")? == "Alpha"
+        let rings_c = fro.field("rings")?
+        let ring_count: u64 = 0
+        let ring0_x: f64 = -1.0
+        loop {
+            let rn = rings_c.next_elem()?
+            if rn is .Some(rg) {
+                if ring_count == 0 { ring0_x = (rg.index(0)?.index(0)?).as_f64()? }
+                ring_count += 1
+            } else { break }
+        }
+        assert ring_count == 2 && ring0_x == 0.0
+        let fr1 = srv.handle("GET", "/api/census/2026/feature/cd/1", "")
+        assert fr1.status == 200
+        let fr1o = std.json.Cursor.new(fr1.body)
+        assert str_or(fr1o.field("feature")?, "name")? == "Beta"
+        let r1s = fr1o.field("rings")?
+        let r1_count: u64 = 0
+        loop {
+            let rn = r1s.next_elem()?
+            if rn is .Some(_) { r1_count += 1 } else { break }
+        }
+        assert r1_count == 1
+        assert (srv.handle("GET", "/api/census/2026/feature/cd/9", "")).status == 404
+        assert (srv.handle("GET", "/api/census/2026/feature/cd/abc", "")).status == 400
+        assert (srv.handle("GET", "/api/census/2026/feature/cd/-1", "")).status == 400
+        assert (srv.handle("GET", "/api/census/2026/feature/zz/0", "")).status == 404
+        assert (srv.handle("GET", "/api/census/2026/feature/pr/0", "")).status == 404
+        // unknown/deeper/case/traversal paths
+        assert (srv.handle("GET", "/api/census/2026/meta/extra", "")).status == 404
+        assert (srv.handle("GET", "/api/census/2026/geometry/zz/borders", "")).status == 404
+        assert (srv.handle("GET", "/api/census/2026/geometry/cd/borders/extra", "")).status == 404
+        assert (srv.handle("GET", "/api/census/2026/geometry/CD/borders", "")).status == 404
+        assert (srv.handle("GET", "/api/census/2026/features/zz", "")).status == 404
+        assert (srv.handle("GET", "/api/census/2026/features/cd/extra", "")).status == 404
+        assert (srv.handle("GET", "/api/census/2026/features/CD", "")).status == 404
+        assert (srv.handle("GET", "/api/census/2026/feature/CD/0", "")).status == 404
+        assert (srv.handle("GET", "/api/census/2026/feature/cd/0/extra", "")).status == 404
+        assert (srv.handle("GET", "/api/census/2026/feature/../cd/1", "")).status == 404
+        tr_fs_remove_tree(base)
+    }
 }

@@ -34,6 +34,18 @@ Canada land base (enable one map or several at once, or none for just the map) (
   zoom-activated: zoom into a city and its network loads progressively (vehicles + alerts
   first, then stops + route lines at street zoom). Click a stop for live arrivals, a
   vehicle for its route/next stop, an alert for full text and a highlighted map footprint.
+- **2026 Census boundaries** — official Statistics Canada 2026 Census Boundary Files
+  (Generalized cartographic boundary files, Open Government Licence – Canada) rendered as
+  an indigo WebGL line overlay: provinces and territories, census divisions (default),
+  census subdivisions, economic regions, census agricultural regions, census consolidated
+  subdivisions, aggregate dissemination areas and federal electoral districts (2023
+  representation order); dissemination areas only when the manifest includes them
+  (dissemination blocks are omitted). The left panel offers grouped level chips, a
+  debounced feature search (name, UID, DGUID, type or province), a selected-feature card
+  (name, type, UID, DGUID, province, land area km²) and loading/error/retry states. Hover
+  a boundary for a tooltip; click to select it with a topmost outline; deep links use
+  `census_level` and `census` (UID). Combines with elections, weather, temperature and
+  transit; credits list dataset/level details.
 
 The look is the light, square-cornered `Share Tech Mono` dashboard style; election
 geometry/results are rendered with a WebGL2 canvas fed by precomputed buffers (no WebGPU,
@@ -123,9 +135,11 @@ poll-by-poll files and 2013-representation-order boundary shapefiles in the same
   recorded"). Backed by the per-poll `polls` array in `/api/elections/<eid>/polls/<ed>`.
 - **Right panel = software/system panel.** Brand header, the **MAP** layer toggles grouped
   into subcategories — **POLITICAL** (2025 General Election, 2021 General Election; one
-  election at a time), **WEATHER** (Weather Warnings, Temperature) and **TRANSIT** (Live
-  Transit — zoom-based, city networks pop in as you zoom in) — turn on as many as you
-  like, or none for just the base map. The left panel describes the most recently enabled layer (disable and
+  election at a time), **WEATHER** (Weather Warnings, Temperature), **TRANSIT** (Live
+  Transit — zoom-based, city networks pop in as you zoom in) and **CENSUS** (2026 Census
+  Boundaries — Statistics Canada boundary lines with level chips, search, hover tooltip
+  and click selection) — turn on as many as you like, or none for just the base map.
+  The left panel describes the most recently enabled layer (disable and
   re-enable a layer to bring its panel back). **BASE MAP**
   toggles (Lakes on/off — off fills interior lakes as land while Hudson Bay and the
   Great Lakes stay water; Rivers blue lines; Roads grey lines; Road labels appears only
@@ -134,7 +148,8 @@ poll-by-poll files and 2013-representation-order boundary shapefiles in the same
   the credits page.
 - **Credits page at `/credits`** ("Credits & Sources") — data sources listed dynamically
   from the backend status (Elections Canada 2025 & 2021, Environment Canada weather
-  alerts and temperatures, live transit agencies, NRCan Atlas 1:1M government base map) with live
+  alerts and temperatures, live transit agencies, Statistics Canada 2026 Census Boundary
+  Files, NRCan Atlas 1:1M government base map, official provincial city hydrography) with live
   ready/updated/detail info, plus licences,
   software/tools, hosting notes and app/about info. `← BACK TO MAP` returns to `/`.
 - Drag to pan, scroll to zoom; on touch screens one-finger drag pans and **two-finger pinch
@@ -144,7 +159,10 @@ poll-by-poll files and 2013-representation-order boundary shapefiles in the same
   `/?layers=weather-alerts,temperature`, `/?layers=weather-alerts&alert=<id>`,
   `/?layers=temperature&station=<id>`, `/?layers=transit&city=toronto`,
   `/?layers=transit&city=toronto&stop=<stop_id>`, `/?layers=transit&city=toronto&route=<route_id>`,
-  `/?layers=transit&city=toronto&transit_alert=<id>`;
+  `/?layers=transit&city=toronto&transit_alert=<id>`,
+  `/?layers=census-2026&census_level=cd&census=<uid>`
+  (census level defaults to `cd`; `census_level` is kept in the URL whenever the census
+  layer is enabled);
   legacy `?ed=`, `?alert=`, `?map=weather`, `?map=temperature`, `?map=election-2021` are
   still accepted.
 - The browser talks to **nothing except the Blood backend** (same-origin `/api/...` and
@@ -226,6 +244,9 @@ backend/data/
             derived/city_water/       official provincial city hydrography: index.json manifest
                                       + per-city <city>.fill.bin / .land.bin / .shore.bin /
                                       .rivers.bin (+ .br/.gz)
+            derived/census/2026/      2026 Census boundary files: index.json manifest + per-level
+                                      borders.bin (SMCG kind 17) / pick.bin / features.json
+                                      (+ .br/.gz)
             weather/             live alert cache (alerts.json, fill.bin, borders.bin)
             temperature/         live temperature cache (doc.json, fill.bin, fill_low.bin)
             transit/<city>/      static GTFS cache per live city (extracted stops.txt,
@@ -416,6 +437,11 @@ Elections are addressed by year id `<eid>` = `2025` or `2021`.
 | `GET /api/transit/<city>/stops` | every stop for the city (id, code, name, x, y) — fetched lazily at street zoom |
 | `GET /api/transit/<city>/routes` | **all** routes (bus, streetcar, subway, rail/LRT, ferry) with label/name, colour, mode, route_type and simplified map-space polylines — fetched lazily at street zoom |
 | `GET /api/transit/<city>/stops/<stop_id>/arrivals` (`?refresh=1`) | live arrival predictions at that stop from all trip updates, sorted by time (`route`, `headsign`, `time`, `minutes`, `vehicle`, …) |
+| `GET /api/census/2026/meta` | 2026 Census boundary manifest: Statistics Canada source/licence/dataset URLs, level list (id, name, group, count, description, border bytes/points) and geometry metadata (SMCG kind 17) |
+| `GET /api/census/2026/geometry/<level>/borders` | SMCG kind 17 indigo boundary lines for one level (map space; precompressed `.br`/`.gz`, cacheable) |
+| `GET /api/census/2026/features/<level>` | per-level feature attribute list (`features.json`: uid, dguid, name, name_fr, type, province, land_area_m2) used for the left-panel search; attributes only |
+| `GET /api/census/2026/pick?level=&x=&y=` | map-space point → `{ level, index, feature }` or `feature: null` for that level's boundary polygons |
+| `GET /api/census/2026/feature/<level>/<index>` | full selected feature: attributes + map-space `rings` for the topmost outline and fit-to-feature |
 | `GET /api/pick?x=&y=&election=<eid>` | map-space point → riding `ed` (for that election) and containing alert ids (most severe first) |
 | `GET /` + static paths | built frontend from `frontend/dist` (SPA fallback serves `/credits` etc.) |
 
@@ -532,10 +558,23 @@ NRCan Atlas 1:1M base map are projected into the same space by the backend tooli
     side). US-side waters are omitted/outside-Canada background throughout. The browser
     only fetches the backend's manifest and pre-built buffers, lazily when zoomed into a
     covered city. Per-source attribution, licences and links are listed on `/credits`.
+- **2026 Census boundary files** — Statistics Canada, *2026 Census Boundary Files*
+  (Generalized cartographic boundary files; credit “Statistics Canada, 2026 Census
+  Boundary Files”), Open Government Licence – Canada:
+  <https://www12.statcan.gc.ca/census-recensement/2026/geo/sip-pis/boundary-limites/index2026-eng.cfm?year=26>
+  (open data: <https://open.canada.ca/data/en/dataset/edf21f3a-33c2-4602-9694-d6e1361692a9>).
+  Official Esri REST layers on `geo.statcan.gc.ca` (NAD83 Statistics Canada Lambert,
+  EPSG:3347) are projected offline into the shared map space; levels included are
+  provinces/territories, census divisions, census subdivisions, economic regions, census
+  agricultural regions, census consolidated subdivisions, aggregate dissemination areas
+  and federal electoral districts (2023 representation order), plus dissemination areas
+  only when prepared (dissemination blocks are omitted). Boundary lines are simplified and
+  served as indigo SMCG kind-17 buffers from `backend/data/derived/census/2026/`; data is
+  not stored in the repository. Listed on `/credits`.
 - Official sources are stored/prepared with the backend: derived rivers/roads/labels, city
-  water and all election/base layers live in `backend/data/derived/`; the running app never
-  fetches Natural Resources Canada, Statistics Canada, Elections Canada or the provincial
-  hydrography services at runtime.
+  water, census boundaries and all election/base layers live in `backend/data/derived/`;
+  the running app never fetches Natural Resources Canada, Statistics Canada, Elections
+  Canada or the provincial hydrography services at runtime.
 - **Triangulation** — election/base-map prep uses vendored
   [Mapbox earcut](https://github.com/mapbox/earcut) (ISC, `backend/scripts/vendor/`); the
   runtime weather triangulator is Blood code implementing ear clipping.

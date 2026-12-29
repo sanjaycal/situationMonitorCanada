@@ -2261,3 +2261,123 @@ repo vars/secrets); runtime env can override. Bootstrap skips when data is
 already present (mount/volume), uses `SMC_DATA_FORCE=1` to replace, validates
 gzip magic, normalises `storage.cloud.google.com` URLs. Weather/temperature
 dirs are created before writes so a fresh `derived/`-only archive works.
+
+## Addendum 27: Census part of the site — 2026 Census boundaries
+
+User: "I want to have a census part of the site, let's start by being able to
+add the census boundaries:
+https://www12.statcan.gc.ca/census-recensement/2026/geo/sip-pis/boundary-limites/index2026-eng.cfm?year=26".
+The StatCan page itself is behind a browser check, but the official 2026 Census
+boundary files are published as Esri REST services on geo.statcan.gc.ca
+(Generalized cartographic boundary files = best for web mapping):
+`https://geo.statcan.gc.ca/geo_wa/rest/services/2026/Generalized_cartographic_boundary_files/MapServer`
+(layers: 0 lpr_000c26s_e Provinces/territories 13, 1 lcar000c26s_e Census
+agricultural regions 72, 2 ler_000c26s_e Economic regions 76,
+3 lfed000c26s_e Federal electoral districts (2023 RO) 343,
+4 lcd_000c26s_e Census divisions 290, 5 lccs000c26s_e Census consolidated
+subdivisions 1711, 6 lcsd000c26s_e Census subdivisions 5046,
+7 lada000c26s_e Aggregate dissemination areas 5493,
+8 lda_000c26s_e Dissemination areas 59,606, 9 ldb000c26s_e Dissemination
+blocks 508,286). NAD83 Statistics Canada Lambert (EPSG:3347). Licence: Open
+Government Licence – Canada, credit "Statistics Canada, 2026 Census Boundary
+Files". Data is NOT committed to the repo (git-ignored); prep script + derived
+files live under `backend/data/derived/census/2026/` and are packed into the
+runtime data archive like other derived data.
+
+### Data preparation (new `backend/scripts/prepare_census_2026.py`)
+
+- Use the Generalized cartographic REST service (paginate `resultOffset` /
+  `resultRecordCount` with `orderByFields=OBJECTID`; supports `f=geojson`).
+  Fetch levels `pr, car, er, fed, cd, ccs, csd, ada` (8 layers). Evaluate
+  whether `da` can also fit modest budgets (≤ ~2.5 MB br, ~60k features);
+  include only if practical; omit DA/DB otherwise and say so in the manifest
+  / README (they are 59.6k / 508k polygons). Do not include DB.
+- Project EPSG:3347 → origin-relative Elections Canada 2025 LCC map space (the
+  same space as everything else). Simplify/dedupe/filter tiny coastal islands
+  & holes so per-level border buffers stay web-friendly (targets: br ≤ ~0.5 MB
+  for pr/car/er/fed/cd, ≤ ~1.5 MB for ccs/csd/ada; tune tolerance and ring
+  area thresholds; preserve every feature's main polygon and border lines;
+  validate picks/coverage with probes). 
+- Per level write under `backend/data/derived/census/2026/<level>/`:
+  - `borders.bin` — SMCG kind **17** LINES (pre-coloured, e.g. indigo
+    `RGB(55,65,120)` alpha ~210), each ring emitted as line pairs in the usual
+    SMCG 12-byte vertex format, map space.
+  - `pick.bin` — SMCP pick index (same format as
+    `elections/<eid>/ridings_pick.bin`, see `backend/smcg.blood`):
+    feature index 0..N-1 in the `ed` field, bbox + even-odd polygon rings for
+    each feature in map space; feature order matches `features.json`.
+  - `features.json` — `{level, features:[{uid, dguid, name, name_fr, type?,
+    province?, land_area_m2}]}` (normalize StatCan field names per layer;
+    ADA/DA have no names → label like "ADA 35250001"/uid; keep English name).
+- `backend/data/derived/census/2026/index.json` manifest: `{year:2026,
+  title:"2026 Census boundary files", source:{name:"Statistics Canada",
+  dataset_url:"https://www12.statcan.gc.ca/census-recensement/2026/geo/sip-pis/boundary-limites/index2026-eng.cfm?year=26",
+  open_data_url:"https://open.canada.ca/data/en/dataset/edf21f3a-33c2-4602-9694-d6e1361692a9",
+  service_url:"https://geo.statcan.gc.ca/geo_wa/rest/services/2026/Generalized_cartographic_boundary_files/MapServer",
+  licence:"Open Government Licence – Canada",
+  licence_url:"https://open.canada.ca/en/open-government-licence-canada"},
+  levels:[{id:"pr", name:"Provinces and territories", group:"Administrative",
+  count, description, border_bytes, border_br_bytes, point_count}, ...],
+  geometry:{crs, encoding, kind:17}}`. Run `compress_assets.mjs` to create
+  `.br/.gz` siblings.
+
+### Backend API (pure artifact server, ≤10 ms generation, gzip/br/precompressed siblings)
+
+- `/api/status` gains source `census-2026` in order after `transit`, before
+  `base-map`: `{id:"census-2026", kind:"census", map:true, group:"CENSUS",
+  label:"2026 CENSUS BOUNDARIES", name:"2026 Census boundary files",
+  provider:"Statistics Canada", url:<StatCan dataset URL>, ready:<index.json
+  exists>, updated:"2026-11-18", detail:"Provinces, regions, FED, CD, CCS,
+  CSD, ADA · 2026 Census Boundary Files"}`. (No runtime network.)
+- `GET /api/census/2026/meta` — the manifest (tiny, precompressed/negotiated).
+- `GET /api/census/2026/geometry/<level>/borders` — SMCG kind 17 binary with
+  precompressed `.br/.gz`, derived cache headers, 404 JSON unknown/deeper.
+- `GET /api/census/2026/pick?level=<level>&x=<f64>&y=<f64>` — map-space point
+  → `{level, index, feature:{uid,dguid,name,name_fr,type,province,
+  land_area_m2} | null}` using the level's `pick.bin` (lazy-load once per
+  level when data appears after container start, like `/api/pick`); 400 bad
+  params, 404 unknown level/loading.
+- `GET /api/census/2026/feature/<level>/<index>` — `{level, index,
+  feature:{...}, rings:[[[x,y],...]]}` (rings from `pick.bin`) for the
+  topmost selected-feature outline; 404 unknown.
+- `GET /api/census/2026/features/<level>` — the level's `features.json`
+  feature list (attributes only, precompressed siblings; used by left-panel
+  search/list); 404 unknown/loading; ≤10 ms.
+- Tests for routes, 404s, pick probes, lazy loading, timings.
+
+### Frontend
+
+- New right-panel group **CENSUS** (after TRANSIT) with toggle `2026 CENSUS
+  BOUNDARIES` (layer id `census-2026`), independent multi-layer layer; left
+  panel follows most-recent-layer rule. Works combined with elections/weather/
+  temperature/transit.
+- Left panel (CensusPanel): title "2026 CENSUS" / Statistics Canada · 2026
+  Census boundary files; level chips (Administrative: Provinces & territories,
+  Census divisions, Census subdivisions; Statistical: Economic regions,
+  Census agricultural regions, Census consolidated subdivisions, Aggregate
+  dissemination areas; Federal: Federal electoral districts (2023)); default
+  level `cd`; search box filtering features for levels with names (debounced,
+  result click zooms to feature & selects); selected feature card (name,
+  type, UID, DGUID, province, land area km², clear); loading/error/retry;
+  credit line with OGL-Canada note.
+- Map: when layer enabled fetch `/api/census/2026/meta` + current level's
+  `borders` buffer; draw census boundary lines in WebGL (new layer
+  `censusBorder`, kind 17, above city-water layers/elections, below weather;
+  pre-coloured); level change fetches on demand (cache per level in session).
+  Hover via throttled pick → tooltip with feature name/type; click selects
+  feature (ring outline topmost via the 2D overlay after fetching
+  `/feature/<level>/<index>`, above road labels/everything), shows card.
+  Click priority: transit marker hit first; when census is the most recent
+  enabled layer, census pick takes precedence over election/weather pick;
+  otherwise existing pick priority then census fallback. Empty click / Esc
+  clears. Deep link `?layers=census-2026&census_level=cd&census=<uid>`;
+  URL sync. Hover/selection highlight aligns at all zooms incl. new deep zoom.
+- Credits page: add Statistics Canada 2026 Census Boundary Files row
+  (Open Government Licence – Canada, dataset URL, note about generalized
+  cartographic files/levels included; dynamic from manifest/status + static
+  fallback); update credit-count assertions; README/CONTRACT docs.
+- Verify with headless Chrome: layer appears under CENSUS; level switching/
+  buffers; boundaries align with base map/elections; hover tooltip; click
+  pick + selected outline topmost; feature card; search; combos; URL deep
+  link; no data requests at boot; payload/timing; mobile usable; credits;
+  regression suites. QA pass.

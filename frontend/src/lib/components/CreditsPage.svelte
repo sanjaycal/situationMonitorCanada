@@ -2,6 +2,13 @@
   import { onMount } from 'svelte'
   import { api } from '../api.js'
   import { formatUpdated, safeHref } from '../format.js'
+  import {
+    CENSUS_DATASET_URL,
+    CENSUS_FALLBACK_LEVELS,
+    CENSUS_LICENCE,
+    CENSUS_LICENCE_URL,
+    CENSUS_OPEN_DATA_URL
+  } from '../census.js'
 
   // Editorial copy per /api/status source id (licence, what we use, extra
   // links, notes). Unknown ids get a generic fallback so a new backend source
@@ -149,6 +156,15 @@
       url: 'https://www.ttc.ca/',
       detail: 'live transit vehicles, arrivals & alerts (GTFS-RT)',
       updated: null,
+      ready: true
+    },
+    {
+      id: 'census-2026',
+      name: '2026 Census boundary files',
+      provider: 'Statistics Canada',
+      url: 'https://www12.statcan.gc.ca/census-recensement/2026/geo/sip-pis/boundary-limites/index2026-eng.cfm?year=26',
+      detail: 'Provinces, regions, FED, CD, CCS, CSD, ADA · 2026 Census Boundary Files',
+      updated: '2026-11-18',
       ready: true
     },
     {
@@ -308,6 +324,7 @@
   let transitCities = $state([])
   let transitCitiesError = $state('')
   let cityWaterManifest = $state(null)
+  let censusMeta = $state(null)
 
   function workerSummary(worker) {
     if (!worker || typeof worker !== 'object') return ''
@@ -494,6 +511,42 @@
     )
   }
 
+  const CENSUS_FALLBACK_SOURCE = FALLBACK_SOURCES.find((s) => s.id === 'census-2026')
+
+  function makeCensusRow(s) {
+    const m = censusMeta
+    const src = m && typeof m.source === 'object' && m.source ? m.source : {}
+    const dataset = safeHref(src.dataset_url) || safeHref(s.url) || CENSUS_DATASET_URL
+    const openData = safeHref(src.open_data_url) || CENSUS_OPEN_DATA_URL
+    const licenceUrl = safeHref(src.licence_url) || CENSUS_LICENCE_URL
+    const licence = src.licence || CENSUS_LICENCE
+    const levels = Array.isArray(m?.levels) && m.levels.length ? m.levels : CENSUS_FALLBACK_LEVELS
+    const levelNames = levels.map((l) => l?.name || l?.id).filter(Boolean)
+    const count = levels.length
+    const links = []
+    if (openData && openData !== dataset) {
+      links.push({ href: openData, label: 'Open Government open data — 2026 Census ↗' })
+    }
+    if (licenceUrl) links.push({ href: licenceUrl, label: 'Open Government Licence – Canada ↗' })
+    return makeRow(
+      {
+        ...s,
+        name: s.name || '2026 Census boundary files',
+        provider: s.provider || 'Statistics Canada',
+        url: dataset,
+        detail: `${count} boundary levels · generalized cartographic boundary files · ${licence}`,
+        updated: s.updated || '2026-11-18',
+        ready: s.ready !== false
+      },
+      {
+        licence,
+        what: `Statistics Canada — 2026 Census Boundary Files (Generalized cartographic boundary files): ${levelNames.join(', ')}. Official 2026 Census geography published as Esri REST services on geo.statcan.gc.ca, prepared offline in the Elections Canada Lambert Conformal Conic map space and rendered as an indigo WebGL boundary overlay with map pick, hover/click details, feature outline and per-level search.`,
+        links,
+        notes: `Statistics Canada, 2026 Census Boundary Files — ${licence}. Levels included: ${levelNames.join(', ')} (${count}). Data is not stored in this repository; prepared files live with the backend and are served same-origin from /api/census/2026/... (manifest, per-level kind-17 border lines, pick index, feature attributes/rings and feature list). The browser never calls geo.statcan.gc.ca directly.`
+      }
+    )
+  }
+
   const sourceRows = $derived.by(() => {
     const live = Array.isArray(liveStatus?.sources) && liveStatus.sources.length > 0
     const list = live ? liveStatus.sources : FALLBACK_SOURCES
@@ -504,10 +557,16 @@
           ? []
           : FALLBACK_TRANSIT_CITIES
     const cityRows = citySource.map(makeTransitCityRow)
+    const hasCensusRow = list.some((s) => s.id === 'census-2026')
     const rows = list.flatMap((s) => {
+      if (s.id === 'census-2026') return [makeCensusRow(s)]
       if (s.id !== 'base-map') {
         const row = makeRow(s, SOURCE_COPY[s.id] ?? {})
-        if (s.id === 'transit') return [row, ...cityRows]
+        if (s.id === 'transit') {
+          return hasCensusRow
+            ? [row, ...cityRows]
+            : [row, ...cityRows, makeCensusRow(CENSUS_FALLBACK_SOURCE)]
+        }
         return [row]
       }
       const ready = s.ready !== false
@@ -578,6 +637,18 @@
     }
     if (cwRes.status === 'fulfilled' && cwRes.value && Array.isArray(cwRes.value.cities)) {
       cityWaterManifest = cwRes.value
+    }
+    // Enrich the 2026 Census row from its manifest only when the live status
+    // reports the census source ready; otherwise the static official fallback
+    // (levels/licence/links) is shown without probing an unavailable endpoint.
+    const censusSource = liveStatus?.sources?.find((s) => s && s.id === 'census-2026')
+    if (censusSource && censusSource.ready !== false) {
+      try {
+        const cm = await api.censusMeta()
+        if (cm && Array.isArray(cm.levels)) censusMeta = cm
+      } catch {
+        // keep the static official fallback row
+      }
     }
     statusLoading = false
   })
@@ -747,10 +818,10 @@
           <div class="note-name">Hosting</div>
           <div class="note-desc">
             Static data (election results, geometry, the official Government of Canada base map
-            from Natural Resources Canada and Statistics Canada, and official provincial city
-            hydrography) is hosted by this backend so the app does not rely on source providers at
-            runtime. Only weather alerts, current temperatures and transit feeds are refreshed live
-            by the backend.
+            from Natural Resources Canada and Statistics Canada, official provincial city
+            hydrography, and the 2026 Census boundary files) is hosted by this backend so the app
+            does not rely on source providers at runtime. Only weather alerts, current
+            temperatures and transit feeds are refreshed live by the backend.
           </div>
         </div>
         <div class="note-row">

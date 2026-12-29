@@ -16,7 +16,8 @@
     onrefreshstatus
   } = $props()
 
-  // Map click priority: station dot (temperature) → election riding → alert.
+  // Map click priority hint: transit marker / station dot / election riding /
+  // alert / census boundary (census is newest only when no higher pick layer).
   const clickHint = $derived(
     capabilities?.election
       ? 'a riding'
@@ -26,7 +27,9 @@
           ? 'a map marker'
           : capabilities?.weather
             ? 'an alert'
-            : ''
+            : capabilities?.census
+              ? 'a census boundary'
+              : ''
   )
   const clickable = $derived(!!clickHint)
 
