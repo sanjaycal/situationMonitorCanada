@@ -659,6 +659,29 @@ fn handle_status(mut srv: Server) -> Response needs { std.sys.Clock, std.sys.Fs,
             srv.status_catalog_ok = mut_catalog_ok
         }
     }
+    let transit_ready = true
+    let transit_provider = "".clone()
+    let transit_detail = "".clone()
+    if db_mode {
+        if mut_catalog_ok {
+            let tr_state = db_transit_active_state(mut srv.store, 600)
+            let active_count = tr_state.cities.len()
+            if active_count > 0 {
+                transit_provider = tr_status_provider(tr_state)
+                transit_detail = tr_status_detail(tr_state)
+                transit_ready = true
+            } else {
+                transit_detail = "0 live cities".clone()
+                transit_ready = false
+            }
+        } else {
+            transit_detail = "0 live cities".clone()
+            transit_ready = false
+        }
+    } else {
+        transit_provider = tr_status_provider(srv.transit)
+        transit_detail = tr_status_detail(srv.transit)
+    }
     let election_2025_ready = if db_mode { mut_catalog_ok } else { path_exists("data/derived/elections/2025/meta.json") }
     let election_2021_ready = if db_mode { mut_catalog_ok } else { path_exists("data/derived/elections/2021/meta.json") }
     let base_ready = if db_mode { mut_catalog_ok } else { path_exists("data/derived/land_fill.bin") }
@@ -762,11 +785,11 @@ fn handle_status(mut srv: Server) -> Response needs { std.sys.Clock, std.sys.Fs,
     w.field_str("label", "LIVE TRANSIT")
     w.field_str("group", "TRANSIT")
     w.field_str("name", "Live Transit")
-    w.field_str("provider", tr_status_provider(srv.transit))
+    w.field_str("provider", transit_provider)
     w.field_str("url", "https://www.ttc.ca/")
-    w.field_bool("ready", true)
+    w.field_bool("ready", transit_ready)
     w.field_str("updated", now.clone())
-    w.field_str("detail", tr_status_detail(srv.transit))
+    w.field_str("detail", transit_detail)
     w.end_object()
     w.begin_object()
     w.field_str("id", "census-2026")

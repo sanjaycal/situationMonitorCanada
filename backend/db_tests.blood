@@ -146,6 +146,9 @@ test "LOCALDB: tiles/catalog/legacy/live endpoints from SMC_DB_DIR" {
             assert sdoc.contains("\"name\":\"situation-monitor-canada\"")
             assert sdoc.contains("\"id\":\"election-2025\"")
             assert sdoc.contains("\"ready\":true")
+            // Status transit source only advertises the city with a published ready pointer.
+            assert sdoc.contains("1 live city · Toronto")
+            assert !sdoc.contains("Montréal") && !sdoc.contains("STM")
             // catalog: br / gz / identity negotiation + headers
             let cbr = srv.handle("GET", "/api/tiles/catalog", "br, gzip")
             assert cbr.status == 200 && cbr.content_encoding == "br" && cbr.vary
@@ -266,16 +269,32 @@ test "LOCALDB: tiles/catalog/legacy/live endpoints from SMC_DB_DIR" {
             assert (srv.handle("GET", "/api/temperature/stations", "")).status == 200
             assert (srv.handle("GET", "/api/temperature/geometry/fill-low", "")).status == 200
             let tc = srv.handle("GET", "/api/transit/cities", "")
-            assert tc.status == 200 && (std.bytes.to_str(tc.body) ?? "").contains("vancouver")
+            assert tc.status == 200
+            let tc_doc = std.bytes.to_str(tc.body) ?? ""
+            assert tc_doc.contains("\"toronto\"") && !tc_doc.contains("\"vancouver\"") && !tc_doc.contains("\"montreal\"")
+            assert tc_doc.contains("\"count\":1")
             let ts = srv.handle("GET", "/api/transit/toronto/summary", "")
             assert ts.status == 200 && (std.bytes.to_str(ts.body) ?? "").contains("toronto")
             let stops = srv.handle("GET", "/api/transit/toronto/stops", "")
             assert stops.status == 200
             assert (srv.handle("GET", "/api/transit/nope/summary", "")).status == 404
+            assert (srv.handle("GET", "/api/transit/montreal/summary", "")).status == 404
             // cached second request is fast and hits store cache
             let before = store_cache_len(srv.store)
             assert before > 0
             assert (srv.handle("GET", "/api/tiles/base/land-fill/country/0_0", "br")).status == 200
+            // Publishing a new city snapshot makes it appear automatically.
+            std.sys.Fs.make_dir_all("${root}/data/derived/live/transit/ready/montreal/g4")?
+            db_test_write_str("${root}/data/derived/live/transit/ready/montreal/current.json", "{\"generation\":4,\"dir\":\"g4\",\"static_ready\":false,\"vehicles_ready\":false,\"trips_ready\":false,\"alerts_ready\":false,\"summary_ready\":true}")?
+            db_test_write_str("${root}/data/derived/live/transit/ready/montreal/g4/summary.json", "{\"city\":\"montreal\"}")?
+            store_clear_cache(mut srv.store)
+            let tc2 = srv.handle("GET", "/api/transit/cities", "")
+            let tc2_doc = std.bytes.to_str(tc2.body) ?? ""
+            assert tc2.status == 200 && tc2_doc.contains("\"montreal\"") && tc2_doc.contains("\"count\":2")
+            let st2 = srv.handle("GET", "/api/status", "")
+            let sdoc2 = std.bytes.to_str(st2.body) ?? ""
+            assert sdoc2.contains("2 live cities · Toronto, Montréal")
+            assert (srv.handle("GET", "/api/transit/montreal/summary", "")).status == 200
         }
         tr_fs_remove_tree(root)
     }
@@ -471,5 +490,59 @@ test "GCS unavailable: /api/status still answers immediately, API returns JSON e
             assert meta.status == 503
             assert (std.json.Cursor.new(meta.body)).opt_str("error")? == .Some("object store unavailable")
         }
+    }
+}
+
+
+test "LOCALDB: transit city list and status hide unpublished cities (7 of 8, no Montreal)" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live } {
+        let root = "data/transit/tmp/test-db-transit-7of8"
+        tr_fs_remove_tree(root)
+        std.sys.Fs.make_dir_all("${root}/tiles/v1")?
+        let empty_catalog = "{\"version\":1,\"generated_at\":\"t\",\"map_extent\":[0,0,1,1],\"levels\":{},\"layers\":{}}"
+        db_test_write_str("${root}/tiles/v1/catalog.json", empty_catalog)?
+        let ids: [str; 7] = ["toronto", "victoria", "calgary", "edmonton", "waterloo", "vancouver", "ottawa"]
+        for i in 0..ids.len() {
+            let id = ids[i]
+            std.sys.Fs.make_dir_all("${root}/data/derived/live/transit/ready/${id}")?
+            db_test_write_str(
+                "${root}/data/derived/live/transit/ready/${id}/current.json",
+                "{\"generation\":1,\"dir\":\"g1\",\"static_ready\":true,\"vehicles_ready\":true,\"trips_ready\":true,\"alerts_ready\":true,\"summary_ready\":true}",
+            )?
+        }
+        let env = db_test_env3("SMC_DB_DIR", root, "SMC_CACHE_MAX_BYTES", "1048576", "SMC_GCS_ENABLED", "")?
+        provide { std.sys.Env.Fixed(env), http.Client.Stub(http.ClientStubConfig.empty()) } {
+            let srv = Server.load("../frontend/dist")
+            let tc = srv.handle("GET", "/api/transit/cities", "")
+            assert tc.status == 200
+            let doc = std.bytes.to_str(tc.body) ?? ""
+            assert doc.contains("\"count\":7")
+            assert doc.contains("\"toronto\"") && doc.contains("\"victoria\"") && doc.contains("\"calgary\"")
+            assert doc.contains("\"edmonton\"") && doc.contains("\"waterloo\"")
+            assert doc.contains("\"vancouver\"") && doc.contains("\"ottawa\"")
+            assert !doc.contains("\"montreal\"") && !doc.contains("Montréal") && !doc.contains("STM")
+            let st = srv.handle("GET", "/api/status", "")
+            assert st.status == 200
+            let sdoc = std.bytes.to_str(st.body) ?? ""
+            assert sdoc.contains("7 live cities · Toronto, Victoria, Calgary, Edmonton, Kitchener–Waterloo, Vancouver, Ottawa")
+            assert sdoc.contains("TTC · BC Transit · Calgary Transit · ETS · GRT · TransLink · OC Transpo")
+            assert !sdoc.contains("Montréal") && !sdoc.contains("STM")
+            // Direct request for the unpublished city is unknown, not a loading city.
+            assert (srv.handle("GET", "/api/transit/montreal/summary", "")).status == 404
+            // Once a Montreal snapshot exists it appears without restart.
+            std.sys.Fs.make_dir_all("${root}/data/derived/live/transit/ready/montreal/g2")?
+            db_test_write_str(
+                "${root}/data/derived/live/transit/ready/montreal/current.json",
+                "{\"generation\":2,\"dir\":\"g2\",\"static_ready\":true,\"vehicles_ready\":true,\"trips_ready\":true,\"alerts_ready\":false,\"summary_ready\":true}",
+            )?
+            store_clear_cache(mut srv.store)
+            let tc2 = srv.handle("GET", "/api/transit/cities", "")
+            let doc2 = std.bytes.to_str(tc2.body) ?? ""
+            assert tc2.status == 200 && doc2.contains("\"count\":8") && doc2.contains("\"montreal\"")
+            let st2 = srv.handle("GET", "/api/status", "")
+            let sdoc2 = std.bytes.to_str(st2.body) ?? ""
+            assert sdoc2.contains("8 live cities") && sdoc2.contains("Montréal") && sdoc2.contains("STM")
+        }
+        tr_fs_remove_tree(root)
     }
 }

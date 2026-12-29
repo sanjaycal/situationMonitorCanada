@@ -776,7 +776,7 @@ pub fn store_exists(mut s: Store, rel: str, timeout_ms: u64) -> bool needs { std
     }
 }
 
-pub fn store_clear_cache(mut s: Store) {
+priv fn store_clear_cache(mut s: Store) {
     s.cache.clear()
     s.cache_bytes = 0
     s.exists_known.clear()

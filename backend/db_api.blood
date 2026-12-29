@@ -798,6 +798,36 @@ fn db_tr_state_all() -> TransitState {
     transit_state_with_keys("reader", "reader", "reader")
 }
 
+fn db_transit_known_ids() -> [str; 8] {
+    ["toronto", "victoria", "calgary", "edmonton", "waterloo", "vancouver", "ottawa", "montreal"]
+}
+
+/// Cities with a published live ready pointer in the object DB. Uses HEAD
+/// checks through store_exists (positive results cached, negatives retried
+/// after 15s) so the list appears when a writer with STM/other keys publishes
+/// a snapshot and stays cheap on cached requests.
+pub fn db_transit_active_state(
+    mut store: Store,
+    timeout_ms: u64,
+) -> TransitState needs { std.sys.Fs, std.sys.Clock, std.sys.Env, http.Client } {
+    let state = TransitState {
+        vancouver_key: "reader".clone(),
+        ottawa_key: "reader".clone(),
+        montreal_key: "reader".clone(),
+        prefetch_enabled: false,
+        cities: [],
+    }
+    let ids = db_transit_known_ids()
+    for i in 0..ids.len() {
+        let id = ids[i]
+        let key = "data/derived/live/transit/ready/${id}/current.json"
+        if store_exists(mut store, key, timeout_ms) {
+            state.cities.push(tr_city_state(id.clone()))
+        }
+    }
+    state
+}
+
 fn db_tr_serve_opt(
     mut store: Store,
     key: str,
@@ -1048,7 +1078,7 @@ pub fn db_handle_transit_city(
 ) -> Response needs { std.sys.Fs, std.sys.Clock, std.sys.Env, http.Client } {
     if force { db_signal_refresh() }
     let _ = now_epoch
-    let state = db_tr_state_all()
+    let state = db_transit_active_state(mut srv.store, DB_SMALL_TIMEOUT_MS)
     if transit_state_city_idx(state, city) is .None {
         return json_error(404, "unknown city")
     }
@@ -1137,12 +1167,6 @@ pub fn db_handle_transit_city(
 }
 
 pub fn db_handle_transit_cities(mut srv: Server) -> Response needs { std.sys.Fs, std.sys.Clock, std.sys.Env, http.Client } {
-    // Prefer a writer-published cities list if present (pins exact metadata);
-    // otherwise the static registry with all cities enabled.
-    if store_is_db(srv.store) {
-        if db_get_raw_str(mut srv.store, "data/derived/live/transit/cities.json", DB_SMALL_TIMEOUT_MS) is .Some(txt) {
-            return Response.json_text(200, txt)
-        }
-    }
-    tr_handle_cities(db_tr_state_all())
+    let state = db_transit_active_state(mut srv.store, DB_SMALL_TIMEOUT_MS)
+    tr_handle_cities(state)
 }

@@ -749,7 +749,7 @@ services selected by `SMC_SERVICE_ROLE`:
   Local testing supports `SMC_DB_DIR=<dir>` and `SMC_GCS_UPLOAD_MOCK=1`.
 
 Both Cloud Run services run with **`--min-instances=0 --max-instances=1
---no-cpu-throttling --cpu-boost`**: the reader uses 2 CPU / 1 GiB (cache
+--no-cpu-throttling --cpu-boost`**: the reader uses 2 CPU / 2 GiB (cache
 headroom), the writer 4 CPU / 8 GiB with `--timeout=3600` for the full build +
 upload (subsequent runs skip unchanged GCS objects). Neither has min-instances
 set to 1. On a cold reader start the server answers immediately from the DB; the
@@ -797,13 +797,13 @@ gcloud run deploy situationmonitorcanada-writer \
   --region northamerica-northeast2 --allow-unauthenticated \
   --min-instances=0 --max-instances=1 --no-cpu-throttling --cpu-boost \
   --cpu=4 --memory=8Gi --timeout=3600 \
-  --set-env-vars SMC_SERVICE_ROLE=writer,SMC_GCS_BUCKET=situation-monitor-canada-bucket,SMC_GCS_PREFIX=smc-db,SMC_SOURCE_URL=https://storage.googleapis.com/situation-monitor-canada-bucket/smc-data.tar.gz \
+  --set-env-vars SMC_SERVICE_ROLE=writer,SMC_GCS_BUCKET=situation-monitor-canada-bucket,SMC_GCS_PREFIX=smc-db,SMC_SOURCE_URL=https://storage.googleapis.com/situation-monitor-canada-bucket/smc-data.tar.gz,SMC_UPLOAD_CONCURRENCY=32 \
   --set-secrets SMC_WRITER_SECRET=SMC_WRITER_SECRET:latest,SMC_TRANSLINK_API_KEY=SMC_TRANSLINK_API_KEY:latest,SMC_OCTRANSPO_KEY=SMC_OCTRANSPO_KEY:latest
 
 gcloud run services update situationmonitorcanada \
   --region northamerica-northeast2 \
   --min-instances=0 --max-instances=1 --no-cpu-throttling --cpu-boost \
-  --cpu=2 --memory=1Gi \
+  --cpu=2 --memory=2Gi \
   --set-env-vars SMC_SERVICE_ROLE=reader,SMC_GCS_ENABLED=1,SMC_GCS_BUCKET=situation-monitor-canada-bucket,SMC_GCS_PREFIX=smc-db,SMC_WRITER_URL=https://<writer-url> \
   --set-secrets SMC_WRITER_SECRET=SMC_WRITER_SECRET:latest
 ```

@@ -45,4 +45,4 @@ if command -v sha256sum >/dev/null 2>&1; then
 else
   node -e "const c=require('crypto'),f=require('fs');const h=c.createHash('sha256');h.update(f.readFileSync(process.argv[1]));console.log(h.digest('hex')+'  '+process.argv[1])" "$OUT"
 fi
-echo ">> set SMC_DATA_URL to a URL serving this archive and SMC_DATA_SHA256 to the hash above"
+echo ">> host this archive and point the writer's SMC_SOURCE_URL (and optional SMC_SOURCE_SHA256) at it"
