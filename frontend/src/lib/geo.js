@@ -15,18 +15,41 @@ export function hexToRgb01(hex) {
 
 /**
  * The view: `scale` device pixels per map metre, (`cx`, `cy`) the map point at
- * the centre of the canvas. Screen y grows downwards, map y (LCC northing)
- * grows upwards, hence the flip:
+ * the centre of the canvas, and optional `rotation` (radians, clockwise on
+ * screen; default 0 = north up). Screen y grows downwards, map y (LCC
+ * northing) grows upwards. With c = cos(rotation), s = sin(rotation):
  *
- *   sx = (wx - cx) * scale + W / 2
- *   sy = H / 2 - (wy - cy) * scale
+ *   dx = wx - cx, dy = wy - cy
+ *   sx = W / 2 + (dx * c + dy * s) * scale
+ *   sy = H / 2 + (dx * s - dy * c) * scale
  */
 export function worldToScreen(wx, wy, view, W, H) {
-  return [(wx - view.cx) * view.scale + W / 2, H / 2 - (wy - view.cy) * view.scale]
+  const rot = Number.isFinite(view?.rotation) ? view.rotation : 0
+  const c = Math.cos(rot)
+  const s = Math.sin(rot)
+  const dx = wx - view.cx
+  const dy = wy - view.cy
+  return [W / 2 + (dx * c + dy * s) * view.scale, H / 2 + (dx * s - dy * c) * view.scale]
 }
 
 export function screenToWorld(sx, sy, view, W, H) {
-  return [(sx - W / 2) / view.scale + view.cx, view.cy + (H / 2 - sy) / view.scale]
+  const rot = Number.isFinite(view?.rotation) ? view.rotation : 0
+  const c = Math.cos(rot)
+  const s = Math.sin(rot)
+  const u = (sx - W / 2) / view.scale
+  const v = (sy - H / 2) / view.scale
+  return [view.cx + u * c + v * s, view.cy + u * s - v * c]
+}
+
+/** Axis-aligned map-space bounds of the rotated viewport (conservative
+ *  culling/fetch window; exact AABB of the rotated screen rectangle). */
+export function visibleMapBounds(view, W, H) {
+  const rot = Number.isFinite(view?.rotation) ? view.rotation : 0
+  const c = Math.abs(Math.cos(rot))
+  const s = Math.abs(Math.sin(rot))
+  const halfW = (W * c + H * s) / (2 * view.scale)
+  const halfH = (W * s + H * c) / (2 * view.scale)
+  return [view.cx - halfW, view.cy - halfH, view.cx + halfW, view.cy + halfH]
 }
 
 // SMCG kinds (CONTRACT.md): 1 riding fill, 2 riding borders, 3 poll fill,

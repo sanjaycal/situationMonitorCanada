@@ -18,10 +18,15 @@ layout(location = 0) in vec2 a_pos; // land fill vertices (map metres)
 uniform float u_scale;   // device pixels per map metre
 uniform vec2 u_center;   // map point at canvas centre (cx, cy)
 uniform vec2 u_res;      // mask canvas size in device pixels
+uniform float u_rot_cos; // cos(view rotation)
+uniform float u_rot_sin; // sin(view rotation)
 
 void main() {
-  float sx = (a_pos.x - u_center.x) * u_scale + u_res.x * 0.5;
-  float sy = u_res.y * 0.5 - (a_pos.y - u_center.y) * u_scale;
+  vec2 w = a_pos - u_center;
+  float rx = w.x * u_rot_cos + w.y * u_rot_sin;
+  float ry = w.x * u_rot_sin - w.y * u_rot_cos;
+  float sx = rx * u_scale + u_res.x * 0.5;
+  float sy = ry * u_scale + u_res.y * 0.5;
   gl_Position = vec4(sx / u_res.x * 2.0 - 1.0, 1.0 - sy / u_res.y * 2.0, 0.0, 1.0);
 }`
 
@@ -99,7 +104,9 @@ export class LandMaskRenderer {
       this.uniforms = {
         scale: gl.getUniformLocation(program, 'u_scale'),
         center: gl.getUniformLocation(program, 'u_center'),
-        res: gl.getUniformLocation(program, 'u_res')
+        res: gl.getUniformLocation(program, 'u_res'),
+        rotCos: gl.getUniformLocation(program, 'u_rot_cos'),
+        rotSin: gl.getUniformLocation(program, 'u_rot_sin')
       }
       this.ok = true
       return true
@@ -181,9 +188,12 @@ export class LandMaskRenderer {
     gl.disable(gl.BLEND)
     gl.clear(gl.COLOR_BUFFER_BIT)
     gl.useProgram(this.program)
+    const rot = Number.isFinite(view.rotation) ? view.rotation : 0
     gl.uniform1f(this.uniforms.scale, view.scale)
     gl.uniform2f(this.uniforms.center, view.cx, view.cy)
     gl.uniform2f(this.uniforms.res, W, H)
+    gl.uniform1f(this.uniforms.rotCos, Math.cos(rot))
+    gl.uniform1f(this.uniforms.rotSin, Math.sin(rot))
     gl.bindVertexArray(layer.vao)
     gl.drawArrays(gl.TRIANGLES, 0, layer.count)
     gl.bindVertexArray(null)

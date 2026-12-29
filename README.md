@@ -160,7 +160,14 @@ poll-by-poll files and 2013-representation-order boundary shapefiles in the same
   ready/updated/detail info, plus licences,
   software/tools, hosting notes and app/about info. `← BACK TO MAP` returns to `/`.
 - Drag to pan, scroll to zoom; on touch screens one-finger drag pans and **two-finger pinch
-  zooms** (anchored at the finger midpoint, two-finger drag pans while pinching; no rotation).
+  zooms** (anchored at the finger midpoint, two-finger drag pans while pinching) and
+  **two-finger rotate** turns the map around the gesture midpoint. Map labels, overlays,
+  outlines and picking rotate with the data. When rotated off north a small square compass
+  button appears at the bottom-left of the map strip; clicking it snaps back to north-up
+  without changing centre/zoom/selection. `reset view` also resets rotation.
+- With the census layer on, zooming all the way in (wheel or pinch) automatically switches
+  the active level to the deepest available level (Dissemination blocks); zooming back out
+  and in again re-arms it, and a manual chip choice at max zoom is respected.
   Deep links: `/?layers=election-2025,weather-alerts&ed=35099` (2025 ridings + weather
   warnings, riding selected), `/?layers=election-2021&ed=35099`, `/?layers=temperature`,
   `/?layers=weather-alerts,temperature`, `/?layers=weather-alerts&alert=<id>`,

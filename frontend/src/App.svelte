@@ -1,6 +1,7 @@
 <script>
   import { onDestroy, onMount, tick } from 'svelte'
   import { ElectionMap } from './lib/map.js'
+  import { visibleMapBounds, worldToScreen } from './lib/geo.js'
   import { api } from './lib/api.js'
   import { formatNumber } from './lib/format.js'
   import { pollAt } from './lib/polls.js'
@@ -85,6 +86,7 @@
   let mapInit = null // shared init promise
   let mapUp = $state(false)
   let baseReady = $state(false)
+  let mapRotationDeg = $state(0)
   let mapError = $state('')
   let booting = $state(true)
   let bootError = $state('')
@@ -270,6 +272,9 @@
     initialLayerState.census && initialLayerState.layers.includes(CENSUS_ID)
       ? { level: initialLayerState.census_level || null, uid: initialLayerState.census }
       : null
+  // Auto-switch to the deepest census level when a user zoom gesture reaches
+  // max zoom (Addendum 29); re-armed only after zooming back below the top.
+  let autoCensusArmed = true
   // Tiled census levels (DB, or DA when tiled): tile manifest fetched on level
   // selection; individual tile buffers only when viewport ≤ ~90 km.
   const CENSUS_TILE_MAX_VIEW_M = 90000
@@ -338,6 +343,7 @@
     left: leftOpen && !drawerLayout ? leftW : 0,
     right: rightOpen && !drawerLayout ? rightW : 0
   })
+  const mapRotated = $derived(Math.min(mapRotationDeg, 360 - mapRotationDeg) > 0.4)
   // Lazy layers are "available" until a fetch actually fails (disabled n/a);
   // baseLoading marks in-flight fetches so toggles show a loading state.
   const baseAvailability = $derived({
@@ -940,8 +946,11 @@
     if (!hasTransitLayer || !transitCitiesDoc) return
     const { cx, cy, scale } = view
     if (!(scale > 0)) return
-    const sxOf = (x) => (x - cx) * scale + W * 0.5
-    const syOf = (y) => H * 0.5 - (y - cy) * scale
+    const rot = Number.isFinite(view.rotation) ? view.rotation : 0
+    const rc = Math.cos(rot)
+    const rs = Math.sin(rot)
+    const sxOf = (x, y) => W * 0.5 + ((x - cx) * rc + (y - cy) * rs) * scale
+    const syOf = (x, y) => H * 0.5 + ((x - cx) * rs - (y - cy) * rc) * scale
     const inView = (x, y, pad) => x >= -pad && x <= W + pad && y >= -pad && y <= H + pad
     const activeCities = (transitCitiesDoc.cities || []).filter(
       (c) => transitState[c.id]?.active
@@ -1018,7 +1027,14 @@
     for (const pass of routePasses) {
       ctx.save()
       ctx.globalAlpha = pass.alpha
-      ctx.transform(scale, 0, 0, -scale, W * 0.5 - cx * scale, H * 0.5 + cy * scale)
+      ctx.transform(
+        scale * rc,
+        scale * rs,
+        scale * rs,
+        -scale * rc,
+        W * 0.5 - scale * (cx * rc + cy * rs),
+        H * 0.5 - scale * (cx * rs - cy * rc)
+      )
       ctx.lineWidth = (pass.width * zoomK * dpr) / scale
       for (const city of activeCities) {
         const st = transitState[city.id]
@@ -1077,8 +1093,8 @@
       for (let i = 0; i < stops.length; i++) {
         const s = stops[i]
         if (!Number.isFinite(s?.x) || !Number.isFinite(s?.y)) continue
-        const x = sxOf(s.x)
-        const y = syOf(s.y)
+        const x = sxOf(s.x, s.y)
+        const y = syOf(s.x, s.y)
         if (!inView(x, y, 5 * dpr)) continue
         ctx.fillStyle = 'rgba(244, 243, 238, 0.85)'
         ctx.fillRect(x - r - halo, y - r - halo, (r + halo) * 2, (r + halo) * 2)
@@ -1097,8 +1113,8 @@
       for (const v of vs) {
         if (!modeMatchesFilter(v?.mode, transitModeFilter)) continue
         if (!Number.isFinite(v?.x) || !Number.isFinite(v?.y)) continue
-        const x = sxOf(v.x)
-        const y = syOf(v.y)
+        const x = sxOf(v.x, v.y)
+        const y = syOf(v.x, v.y)
         if (!inView(x, y, 20 * dpr)) continue
         const route = v.route_id != null ? routeMap?.get(String(v.route_id)) : null
         const col = sanitizeColour(route?.colour) || modeColour(v.mode)
@@ -1121,7 +1137,9 @@
           const br = Number.isFinite(v.bearing) ? (v.bearing * Math.PI) / 180 : 0
           ctx.save()
           ctx.translate(x, y)
-          ctx.rotate(br)
+          // Bearing is clockwise from north; canvas +x points east, so map
+          // north (0) is -π/2, plus the map's own view rotation.
+          ctx.rotate(br + rot - Math.PI / 2)
           ctx.beginPath()
           ctx.moveTo(vr * 1.25, 0)
           ctx.lineTo(-vr * 0.85, vr * 0.8)
@@ -1148,8 +1166,8 @@
       for (const a of alerts) {
         for (const m of a.markers || []) {
           if (!Array.isArray(m) || !Number.isFinite(m[0]) || !Number.isFinite(m[1])) continue
-          const x = sxOf(m[0])
-          const y = syOf(m[1])
+          const x = sxOf(m[0], m[1])
+          const y = syOf(m[0], m[1])
           if (!inView(x, y, 14 * dpr)) continue
           drawTransitAlertMarker(ctx, x, y, dpr)
         }
@@ -1182,8 +1200,8 @@
             let started = false
             for (const pt of line) {
               if (!Array.isArray(pt)) continue
-              const x = sxOf(pt[0])
-              const y = syOf(pt[1])
+              const x = sxOf(pt[0], pt[1])
+              const y = syOf(pt[0], pt[1])
               if (!started) {
                 ctx.moveTo(x, y)
                 started = true
@@ -1198,8 +1216,8 @@
       ctx.globalAlpha = 1
       for (const s of det.stops || []) {
         if (!Number.isFinite(s?.x) || !Number.isFinite(s?.y)) continue
-        const x = sxOf(s.x)
-        const y = syOf(s.y)
+        const x = sxOf(s.x, s.y)
+        const y = syOf(s.x, s.y)
         if (!inView(x, y, 14 * dpr)) continue
         ctx.beginPath()
         ctx.arc(x, y, 4.2 * dpr, 0, Math.PI * 2)
@@ -1267,8 +1285,7 @@
     for (let i = 0; i < stations.length; i++) {
       const st = stations[i]
       if (!Number.isFinite(st?.x) || !Number.isFinite(st?.y)) continue
-      const sx = (st.x - cx) * scale + W * 0.5
-      const sy = H * 0.5 - (st.y - cy) * scale
+      const [sx, sy] = worldToScreen(st.x, st.y, view, W, H)
       if (sx < -cull || sx > W + cull || sy < -cull || sy > H + cull) continue
       if (st.id === hoverId) {
         hovered = [sx, sy]
@@ -1308,8 +1325,7 @@
 
     for (let li = 0; li < roadLabels.length; li++) {
       const label = roadLabels[li]
-      const sx = (label.x - view.cx) * view.scale + W * 0.5
-      const sy = H * 0.5 - (label.y - view.cy) * view.scale
+      const [sx, sy] = worldToScreen(label.x, label.y, view, W, H)
       // Anchors under an open panel or far outside the viewport are skipped.
       if (sx < leftBound || sx > rightBound) continue
       if (sx < -260 * dpr || sx > W + 260 * dpr || sy < -90 * dpr || sy > H + 90 * dpr) continue
@@ -1325,8 +1341,10 @@
       // and more local roads automatically.
       const arcPx = label.length * view.scale
       if (arcPx < Math.max(5 * dpr, tw * 0.08)) continue
-      // Canvas rotate(-angle): map y is up, screen y is down.
-      const rad = (-label.angle * Math.PI) / 180
+      // Canvas rotate(-angle): map y is up, screen y is down; plus the map's
+      // own view rotation (clockwise on screen).
+      const rot = Number.isFinite(view.rotation) ? view.rotation : 0
+      const rad = (-label.angle * Math.PI) / 180 + rot
       const cos = Math.abs(Math.cos(rad))
       const sin = Math.abs(Math.sin(rad))
       const halfW = (cos * (tw + stroke) + sin * fontH) * 0.5 + padX
@@ -1367,6 +1385,12 @@
    *  (ox, oy) is a map-space offset (poll centre for poll-local rings). */
   function strokeRings(ctx, rings, ox, oy, view, W, H, style, dpr) {
     if (!Array.isArray(rings) || !rings.length) return false
+    const rot = Number.isFinite(view.rotation) ? view.rotation : 0
+    const rc = Math.cos(rot)
+    const rs = Math.sin(rot)
+    const cx = view.cx
+    const cy = view.cy
+    const scale = view.scale
     let any = false
     ctx.beginPath()
     for (const ring of rings) {
@@ -1378,8 +1402,10 @@
           started = false
           continue
         }
-        const sx = (p[0] + ox - view.cx) * view.scale + W * 0.5
-        const sy = H * 0.5 - (p[1] + oy - view.cy) * view.scale
+        const dx = p[0] + ox - cx
+        const dy = p[1] + oy - cy
+        const sx = W * 0.5 + (dx * rc + dy * rs) * scale
+        const sy = H * 0.5 + (dx * rs - dy * rc) * scale
         if (started) ctx.lineTo(sx, sy)
         else {
           ctx.moveTo(sx, sy)
@@ -1599,6 +1625,9 @@
     const lines = Array.isArray(route?.polylines) ? route.polylines : null
     if (!lines || !lines.length || !(view.scale > 0)) return false
     const { cx, cy, scale } = view
+    const rot = Number.isFinite(view.rotation) ? view.rotation : 0
+    const rc = Math.cos(rot)
+    const rs = Math.sin(rot)
     const drawPath = () => {
       ctx.beginPath()
       let startedAny = false
@@ -1607,8 +1636,10 @@
         let started = false
         for (const pt of line) {
           if (!Array.isArray(pt)) continue
-          const x = (pt[0] - cx) * scale + W * 0.5
-          const y = H * 0.5 - (pt[1] - cy) * scale
+          const dx = pt[0] - cx
+          const dy = pt[1] - cy
+          const x = W * 0.5 + (dx * rc + dy * rs) * scale
+          const y = H * 0.5 + (dx * rs - dy * rc) * scale
           if (!started) {
             ctx.moveTo(x, y)
             started = true
@@ -1760,7 +1791,8 @@
     const W = map.W
     const H = map.H
     if (!(W > 0) || !(H > 0) || !(view?.scale > 0)) return
-    const key = `${view.cx.toFixed(1)},${view.cy.toFixed(1)},${view.scale.toExponential(8)},${W},${H}`
+    const rotation = Number.isFinite(view.rotation) ? view.rotation : 0
+    const key = `${view.cx.toFixed(1)},${view.cy.toFixed(1)},${view.scale.toExponential(8)},${rotation.toFixed(5)},${W},${H}`
     if (!force && key === cityWaterLastViewKey) return
     cityWaterLastViewKey = key
     const vw = W / view.scale
@@ -1770,12 +1802,7 @@
       if (vw <= CITY_WATER_MANIFEST_VIEW_M) ensureCityWaterManifest()
       return
     }
-    const halfW = W / 2 / view.scale
-    const halfH = H / 2 / view.scale
-    const vx0 = view.cx - halfW
-    const vx1 = view.cx + halfW
-    const vy0 = view.cy - halfH
-    const vy1 = view.cy + halfH
+    const [vx0, vy0, vx1, vy1] = visibleMapBounds(view, W, H)
     const wanted = []
     for (const city of manifest.cities || []) {
       const bb = city?.map_bbox
@@ -1827,6 +1854,50 @@
     )
     censusMetaPromise = p
     return p
+  }
+
+  function deepestCensusLevelId() {
+    const levels = censusLevelsList()
+    if (!levels.length) return ''
+    const db = levels.find((l) => l && l.id === 'db')
+    return db?.id || levels[levels.length - 1]?.id || ''
+  }
+
+  /** Auto-switch to the deepest census level when a user zoom gesture reaches
+   *  max zoom (scale within 0.5% of the ceiling). Re-arms only after zooming
+   *  back below that threshold; programmatic fits never call this. */
+  function maybeAutoDeepCensus() {
+    if (!hasCensusLayer || !mapUp || !map || !censusMeta) return false
+    const scale = Number(map.view?.scale)
+    const maxScale = Number(map.maxScale)
+    if (!(scale > 0) || !(maxScale > 0)) return false
+    if (scale < maxScale * 0.995) {
+      autoCensusArmed = true
+      return false
+    }
+    if (!autoCensusArmed) return false
+    const deepest = deepestCensusLevelId()
+    if (!deepest || !censusLevelValid(deepest)) return false
+    autoCensusArmed = false
+    if (censusLevel === deepest) return false
+    setCensusLevel(deepest)
+    return true
+  }
+
+  function handleUserZoom(info) {
+    if (!hasCensusLayer || !mapUp || !map) return
+    const scale = Number(info?.scale)
+    const maxScale = Number(info?.maxScale)
+    if (!(scale > 0) || !(maxScale > 0)) return
+    if (scale < maxScale * 0.995) {
+      autoCensusArmed = true
+      return
+    }
+    // Only a crossing into max zoom counts: two-finger rotation at max zoom
+    // can jitter scale slightly and must not re-trigger the level switch.
+    const prevScale = Number(info?.prevScale)
+    if (Number.isFinite(prevScale) && prevScale >= maxScale * 0.995) return
+    maybeAutoDeepCensus()
   }
 
   function resetCensusLevelData(level) {
@@ -2112,14 +2183,13 @@
     }
     censusTileTooWide = false
     const tiles = Array.isArray(censusTileManifest.tiles) ? censusTileManifest.tiles : []
-    const halfW = W / 2 / view.scale
-    const halfH = H / 2 / view.scale
     const tileM = Number(censusTileManifest.grid?.tile_m) || 30000
     const margin = Math.max(2000, Math.min(tileM, vw * 0.08))
-    const vx0 = view.cx - halfW - margin
-    const vx1 = view.cx + halfW + margin
-    const vy0 = view.cy - halfH - margin
-    const vy1 = view.cy + halfH + margin
+    const [bx0, by0, bx1, by1] = visibleMapBounds(view, W, H)
+    const vx0 = bx0 - margin
+    const vx1 = bx1 + margin
+    const vy0 = by0 - margin
+    const vy1 = by1 + margin
     const cand = []
     for (const t of tiles) {
       if (!t || !t.id || !Array.isArray(t.bbox) || t.bbox.length < 4) continue
@@ -2360,6 +2430,7 @@
     // Tiled levels cannot restore a deep-linked feature uid: keep the level,
     // drop census=<uid> quietly and canonicalise the URL.
     if (censusTiled && censusPending) censusPending = null
+    if (!censusPending) maybeAutoDeepCensus()
     maybeResolveCensusPending()
     syncUrl()
   }
@@ -2834,7 +2905,11 @@
         map = new ElectionMap(canvasEl, {
           onPick: handlePick,
           onHover: handleHover,
+          onUserZoom: handleUserZoom,
           onRender: () => {
+            const rot = Number.isFinite(map?.view?.rotation) ? map.view.rotation : 0
+            const deg = Math.round(((((rot * 180) / Math.PI) % 360 + 360) % 360) * 10) / 10
+            if (deg !== mapRotationDeg) mapRotationDeg = deg
             syncTransitView()
             syncCityWaterView()
             scheduleCensusTiles()
@@ -3416,8 +3491,19 @@
     pickSeq++
     clearAllSelections(false)
     target = { kind: 'extent', bbox: null }
+    map?.resetRotation()
+    mapRotationDeg = 0
+    autoCensusArmed = true
     fitTarget('extent', null)
     syncUrl()
+  }
+
+  /** Snap to north-up without changing centre, zoom, selections or data. */
+  function resetMapRotation() {
+    if (!map || !mapUp) return
+    map.resetRotation()
+    mapRotationDeg = 0
+    drawOverlay()
   }
 
   /** Map click (not drag). Priority: transit marker hit → census boundary
@@ -4071,25 +4157,20 @@
   function stationAtWorld(wx, wy, maxCssPx = 10) {
     const stations = tempStations
     if (!map || !Array.isArray(stations) || !stations.length) return null
-    const { cx, cy, scale } = map.view
-    const W = map.W
-    const H = map.H
+    const scale = map.view?.scale
     const dpr = map.dpr || 1
-    if (!(scale > 0) || !(W > 0) || !(H > 0)) return null
-    const px = (wx - cx) * scale + W * 0.5
-    const py = H * 0.5 - (wy - cy) * scale
-    const maxD = maxCssPx * dpr
+    if (!(scale > 0)) return null
+    // Screen-pixel radius in map metres: rotation preserves distances, so a
+    // world-space nearest search is exact for every view rotation.
+    const maxD = (maxCssPx * dpr) / scale
     const maxD2 = maxD * maxD
     let best = null
     let bestD = maxD2
     for (let i = 0; i < stations.length; i++) {
       const st = stations[i]
       if (!Number.isFinite(st?.x) || !Number.isFinite(st?.y)) continue
-      const sx = (st.x - cx) * scale + W * 0.5
-      const sy = H * 0.5 - (st.y - cy) * scale
-      if (sx < -maxD || sx > W + maxD || sy < -maxD || sy > H + maxD) continue
-      const dx = sx - px
-      const dy = sy - py
+      const dx = st.x - wx
+      const dy = st.y - wy
       const d = dx * dx + dy * dy
       if (d <= bestD) {
         bestD = d
@@ -4746,15 +4827,11 @@
     const W = map.W
     const H = map.H
     if (!(W > 0) || !(H > 0) || !(view?.scale > 0)) return
-    const key = `${view.cx.toFixed(2)},${view.cy.toFixed(2)},${view.scale.toExponential(8)},${W},${H}`
+    const rotation = Number.isFinite(view.rotation) ? view.rotation : 0
+    const key = `${view.cx.toFixed(2)},${view.cy.toFixed(2)},${view.scale.toExponential(8)},${rotation.toFixed(5)},${W},${H}`
     if (key === transitLastViewKey) return
     transitLastViewKey = key
-    const halfW = W / 2 / view.scale
-    const halfH = H / 2 / view.scale
-    const vx0 = view.cx - halfW
-    const vx1 = view.cx + halfW
-    const vy0 = view.cy - halfH
-    const vy1 = view.cy + halfH
+    const [vx0, vy0, vx1, vy1] = visibleMapBounds(view, W, H)
     const vw = W / view.scale
     const activeIds = []
     for (const city of transitCitiesDoc.cities || []) {
@@ -5562,18 +5639,15 @@
   function transitHitAt(wx, wy, maxCss = 12) {
     if (!hasTransitLayer || !map || !mapUp || !transitCitiesDoc) return null
     const view = map.view
-    const W = map.W
-    const H = map.H
     const dpr = map.dpr || 1
-    if (!(W > 0) || !(H > 0) || !(view?.scale > 0)) return null
-    const px = (wx - view.cx) * view.scale + W * 0.5
-    const py = H * 0.5 - (wy - view.cy) * view.scale
+    const scale = view?.scale
+    if (!(scale > 0)) return null
+    // Screen-pixel hit radii expressed in map metres; distances and ordering
+    // are rotation-invariant (the map transform is a rigid scale + rotation).
     const dist = (x, y, radiusCss) => {
       if (!Number.isFinite(x) || !Number.isFinite(y)) return Infinity
-      const sx = (x - view.cx) * view.scale + W * 0.5
-      const sy = H * 0.5 - (y - view.cy) * view.scale
-      const d = Math.hypot(sx - px, sy - py)
-      return d <= Math.max(radiusCss, maxCss * 0.9) * dpr ? d : Infinity
+      const d = Math.hypot(x - wx, y - wy)
+      return d <= (Math.max(radiusCss, maxCss * 0.9) * dpr) / scale ? d : Infinity
     }
     let bestV = null
     let bestVD = Infinity
@@ -5982,6 +6056,20 @@
     <canvas bind:this={labelCanvasEl} class="labels" aria-hidden="true"></canvas>
     <div class="scanlines" aria-hidden="true"></div>
 
+    {#if mapUp && mapRotated}
+      <button
+        class="map-compass"
+        type="button"
+        style={`left:${insets.left + 12}px`}
+        onclick={resetMapRotation}
+        title="Reset map rotation to north"
+        aria-label={`Reset map rotation to north (${Math.round(mapRotationDeg)}° rotated)`}
+      >
+        <span class="compass-arrow" style={`transform: rotate(${mapRotationDeg}deg)`} aria-hidden="true">▲</span>
+        <span class="compass-n" aria-hidden="true">N</span>
+      </button>
+    {/if}
+
     <div class="banner-strip" style="left:{insets.left}px; right:{insets.right}px">
       {#if banner}
         <div class={['banner', banner.kind === 'error' && 'error']} role="status">
@@ -6320,6 +6408,46 @@
     border-color: var(--accent);
     background: var(--panel-hi);
     outline: none;
+  }
+
+  .map-compass {
+    position: fixed;
+    bottom: 12px;
+    z-index: 34;
+    display: inline-flex;
+    align-items: center;
+    gap: 0.32rem;
+    padding: 0.34rem 0.48rem;
+    font: inherit;
+    font-size: 0.68rem;
+    line-height: 1;
+    letter-spacing: 0.08em;
+    color: var(--accent);
+    background: var(--panel);
+    border: 1px solid var(--accent-dim);
+    box-shadow: 0 1px 0 rgba(27, 33, 29, 0.16);
+    cursor: pointer;
+  }
+
+  .map-compass:hover,
+  .map-compass:focus-visible {
+    border-color: var(--accent);
+    background: var(--panel-hi);
+    outline: none;
+  }
+
+  .compass-arrow {
+    display: inline-block;
+    width: 0.78rem;
+    text-align: center;
+    transform-origin: 50% 50%;
+    font-size: 0.78rem;
+    line-height: 1;
+  }
+
+  .compass-n {
+    font-size: 0.62rem;
+    letter-spacing: 0.12em;
   }
 
   .banner-strip {

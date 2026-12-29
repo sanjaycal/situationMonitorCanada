@@ -19,7 +19,7 @@
 // drawn here: the host draws them on the top 2D overlay canvas above the
 // labels, so nothing in the WebGL pass can cover or break them up.
 
-import { clamp, hexToRgb01, parseSmcg } from './geo.js'
+import { clamp, hexToRgb01, parseSmcg, screenToWorld } from './geo.js'
 
 const BG = hexToRgb01('#f4f3ee') // --bg from app.css (water + empty canvas)
 
@@ -34,6 +34,13 @@ const DRAG_SLOP = 4 // CSS px: movement below this is a click
 const WEATHER_HATCH = 0.55
 const HATCH_PITCH_CSS = 7
 
+function wrapAngle(a) {
+  if (!Number.isFinite(a)) return 0
+  let x = (a + Math.PI) % (Math.PI * 2)
+  if (x < 0) x += Math.PI * 2
+  return x - Math.PI
+}
+
 const VERTEX_SHADER = `#version 300 es
 precision highp float;
 
@@ -44,14 +51,19 @@ uniform float u_scale;   // device pixels per map metre
 uniform vec2 u_center;   // map point at canvas centre (cx, cy)
 uniform vec2 u_res;      // canvas size in device pixels
 uniform vec2 u_offset;   // layer offset (poll centre), map metres
+uniform float u_rot_cos; // cos(view rotation)
+uniform float u_rot_sin; // sin(view rotation)
 
 out vec4 v_col;
 out vec2 v_screen;
 
 void main() {
-  vec2 w = a_pos + u_offset;
-  float sx = (w.x - u_center.x) * u_scale + u_res.x * 0.5;
-  float sy = u_res.y * 0.5 - (w.y - u_center.y) * u_scale;
+  vec2 w = a_pos + u_offset - u_center;
+  // Rotate into screen-aligned (x right, y up) metres, then flip y for pixels.
+  float rx = w.x * u_rot_cos + w.y * u_rot_sin;
+  float ry = w.x * u_rot_sin - w.y * u_rot_cos;
+  float sx = rx * u_scale + u_res.x * 0.5;
+  float sy = ry * u_scale + u_res.y * 0.5;
   gl_Position = vec4(sx / u_res.x * 2.0 - 1.0, 1.0 - sy / u_res.y * 2.0, 0.0, 1.0);
   v_col = a_col;
   v_screen = vec2(sx, sy);
@@ -89,6 +101,7 @@ export class ElectionMap {
     this.onHover = callbacks.onHover ?? (() => {})
     this.onRender = callbacks.onRender ?? (() => {})
     this.onError = callbacks.onError ?? (() => {})
+    this.onUserZoom = callbacks.onUserZoom ?? (() => {})
 
     this.gl = null
     this.program = null
@@ -104,7 +117,7 @@ export class ElectionMap {
     // Tiled census boundary buffers (Addenda 28): tileKey -> layer `ct:<key>`.
     this.censusTileKeys = new Set()
 
-    this.view = { cx: 0, cy: 0, scale: 1e-4 }
+    this.view = { cx: 0, cy: 0, scale: 1e-4, rotation: 0 }
     this.W = 0
     this.H = 0
     this.dpr = 1
@@ -132,7 +145,7 @@ export class ElectionMap {
     // Active pointers (pointerId -> { id, x, y, type }) in client CSS pixels.
     this._pointers = new Map()
     this._drag = null // single-pointer drag/click baseline
-    this._pinch = null // two-pointer pinch baseline (no rotation)
+    this._pinch = null // two-pointer pinch/pan/rotate gesture baseline
     this._gestureUsed = false // a multi-pointer gesture suppresses click/hover
     this._hoverRaf = 0
     this._hoverEvent = null
@@ -196,7 +209,9 @@ export class ElectionMap {
       offset: gl.getUniformLocation(this.program, 'u_offset'),
       alpha: gl.getUniformLocation(this.program, 'u_alpha'),
       hatch: gl.getUniformLocation(this.program, 'u_hatch'),
-      pitch: gl.getUniformLocation(this.program, 'u_pitch')
+      pitch: gl.getUniformLocation(this.program, 'u_pitch'),
+      rotCos: gl.getUniformLocation(this.program, 'u_rot_cos'),
+      rotSin: gl.getUniformLocation(this.program, 'u_rot_sin')
     }
     this.layers = {}
     const range = gl.getParameter(gl.ALIASED_LINE_WIDTH_RANGE)
@@ -717,11 +732,9 @@ export class ElectionMap {
     const rcy = (top + availH / 2) * this.dpr
     const bcx = (Number(bbox[0]) + Number(bbox[2])) / 2
     const bcy = (Number(bbox[1]) + Number(bbox[3])) / 2
-    this.view = {
-      scale,
-      cx: bcx - (rcx - this.W / 2) / scale,
-      cy: bcy + (rcy - this.H / 2) / scale
-    }
+    const rotation = this.view.rotation || 0
+    this.view = { scale, cx: this.view.cx, cy: this.view.cy, rotation }
+    this._recenterOnAnchor(bcx, bcy, rcx, rcy, scale, rotation)
     this._clampView()
     this.markDirty()
   }
@@ -746,11 +759,17 @@ export class ElectionMap {
     const y1 = Number(bbox[3])
     const bw = Math.max(x1 - x0, 1)
     const bh = Math.max(y1 - y0, 1)
-    const desired = Math.min((availW - 2 * padX) / bw, (availH - 2 * padY) / bh) * this.dpr
+    const rotation = this.view.rotation || 0
+    const ac = Math.abs(Math.cos(rotation))
+    const as = Math.abs(Math.sin(rotation))
+    // Screen-axis extents of the map-space bbox under the current rotation.
+    const rw = Math.max(bw * ac + bh * as, 1)
+    const rh = Math.max(bw * as + bh * ac, 1)
+    const desired = Math.min((availW - 2 * padX) / rw, (availH - 2 * padY) / rh) * this.dpr
     if (!Number.isFinite(desired) || desired <= 0) return
     // Never clamp a fit above its desired strip fit: the lower bound can only
     // pull the scale up to the extent minimum when the target is larger than
-    // the country, and the upper bound is the 400x inspect-polls ceiling.
+    // the country, and the upper bound is the inspect-polls ceiling.
     const lower = this.minScale ? Math.min(this.minScale, desired) : desired
     const scale = this.maxScale ? Math.min(Math.max(desired, lower), this.maxScale) : desired
 
@@ -758,11 +777,8 @@ export class ElectionMap {
     const rcy = (top + availH / 2) * this.dpr
     const bcx = (x0 + x1) / 2
     const bcy = (y0 + y1) / 2
-    this.view = {
-      scale,
-      cx: bcx - (rcx - this.W / 2) / scale,
-      cy: bcy + (rcy - this.H / 2) / scale
-    }
+    this.view = { scale, cx: this.view.cx, cy: this.view.cy, rotation }
+    this._recenterOnAnchor(bcx, bcy, rcx, rcy, scale, rotation)
     this._clampView()
     this.markDirty()
   }
@@ -791,8 +807,28 @@ export class ElectionMap {
   }
 
   _worldAt(sx, sy) {
-    const { cx, cy, scale } = this.view
-    return [(sx - this.W / 2) / scale + cx, cy + (this.H / 2 - sy) / scale]
+    return screenToWorld(sx, sy, this.view, this.W, this.H)
+  }
+
+  /** Place world point (wx, wy) at device-pixel screen position (sx, sy) for
+   *  the given scale and rotation by moving the view centre only. */
+  _recenterOnAnchor(wx, wy, sx, sy, scale, rotation) {
+    const c = Math.cos(rotation || 0)
+    const s = Math.sin(rotation || 0)
+    const u = (sx - this.W / 2) / scale
+    const v = (sy - this.H / 2) / scale
+    this.view.cx = wx - (u * c + v * s)
+    this.view.cy = wy - (u * s - v * c)
+  }
+
+  /** Snap the map back to north-up without changing centre, zoom, selection
+   *  or data. `reset view` also refits the country; the compass button only
+   *  resets rotation. */
+  resetRotation() {
+    const rot = this.view.rotation || 0
+    if (Math.abs(rot) < 1e-12) return
+    this.view.rotation = 0
+    this.markDirty()
   }
 
   // ------------------------------------------------------------------ input
@@ -815,8 +851,8 @@ export class ElectionMap {
     })
     this.canvas.style.cursor = 'grabbing'
     if (this._pointers.size >= 2) {
-      // Two (or more) touch/pen pointers down: pinch zoom + two-finger pan.
-      // Rotation is ignored; click/hover stay suppressed for this gesture.
+      // Two (or more) touch/pen pointers down: pinch zoom + two-finger pan +
+      // two-finger rotate. Click/hover stay suppressed for this gesture.
       this._gestureUsed = true
       this._beginPinch()
       return
@@ -860,9 +896,17 @@ export class ElectionMap {
     if (moved > d.moved) d.moved = moved
     if (!d.dragging && d.moved >= DRAG_SLOP) d.dragging = true
     if (d.dragging && (dx !== 0 || dy !== 0)) {
-      // Client CSS pixels -> device pixels -> map metres.
-      this.view.cx -= (dx * this.dpr) / this.view.scale
-      this.view.cy += (dy * this.dpr) / this.view.scale
+      // Client CSS pixels -> device pixels -> map metres, along the rotated
+      // map axes so the point under the finger follows the drag.
+      const rot = this.view.rotation || 0
+      const c = Math.cos(rot)
+      const s = Math.sin(rot)
+      const dxd = dx * this.dpr
+      const dyd = dy * this.dpr
+      const wdx = (dxd * c + dyd * s) / this.view.scale
+      const wdy = (dxd * s - dyd * c) / this.view.scale
+      this.view.cx -= wdx
+      this.view.cy -= wdy
       this._clampView()
       this.markDirty()
     }
@@ -880,7 +924,7 @@ export class ElectionMap {
     const remaining = this._pointers.size
     if (remaining >= 2) {
       // Still a multi-pointer gesture: re-baseline on the two remaining
-      // pointers so the zoom/pan continues without a jump or rotation.
+      // pointers so zoom/pan/rotation continues without a jump.
       this._beginPinch()
       return
     }
@@ -924,8 +968,9 @@ export class ElectionMap {
     if (this._pointers.size === 0) this._clearHover()
   }
 
-  /** Capture the two-pointer pinch baseline: start distance, start scale and
-   *  the world point under the starting midpoint. Extra pointers are ignored. */
+  /** Capture the two-pointer gesture baseline: start distance, start scale,
+   *  current rotation and the world point under the starting midpoint. Extra
+   *  pointers are ignored. */
   _beginPinch() {
     const it = this._pointers.values()
     const a = it.next().value
@@ -936,6 +981,7 @@ export class ElectionMap {
     }
     this._drag = null
     const dist = Math.hypot(a.x - b.x, a.y - b.y)
+    const angle = Math.atan2(b.y - a.y, b.x - a.x)
     const [msx, msy] = this._screenToDevice((a.x + b.x) / 2, (a.y + b.y) / 2)
     const [wx, wy] = this._worldAt(msx, msy)
     this._pinch = {
@@ -944,14 +990,16 @@ export class ElectionMap {
       startDist: Math.max(dist, 1e-6),
       startScale: this.view.scale,
       wx,
-      wy
+      wy,
+      lastAngle: angle,
+      rotation: this.view.rotation || 0
     }
   }
 
-  /** Pinch zoom + two-finger pan: scale = startScale * dist/startDist (clamped
-   *  to the current strip-aware limits) and the world point that started under
-   *  the midpoint stays under the current midpoint. Finger angle is ignored —
-   *  the map never rotates. */
+  /** Pinch zoom + two-finger pan + rotate: scale = startScale * dist/startDist
+   *  (clamped to the current strip-aware limits), rotation accumulates the
+   *  finger-pair angle change, and the world point that started under the
+   *  midpoint stays under the current midpoint. */
   _updatePinch() {
     const pinch = this._pinch
     if (!pinch) return
@@ -959,15 +1007,33 @@ export class ElectionMap {
     const b = this._pointers.get(pinch.idB)
     if (!a || !b) return
     const dist = Math.hypot(a.x - b.x, a.y - b.y)
+    const angle = Math.atan2(b.y - a.y, b.x - a.x)
+    let dAngle = angle - pinch.lastAngle
+    if (dAngle > Math.PI) dAngle -= Math.PI * 2
+    else if (dAngle < -Math.PI) dAngle += Math.PI * 2
+    pinch.lastAngle = angle
+    pinch.rotation = wrapAngle(pinch.rotation + dAngle)
+
     const [msx, msy] = this._screenToDevice((a.x + b.x) / 2, (a.y + b.y) / 2)
     const minScale = this.minScale || 1e-9
     const maxScale = this.maxScale || 1e9
+    const prevScale = this.view.scale
     const scale = clamp(pinch.startScale * (dist / pinch.startDist), minScale, maxScale)
+    const rotation = pinch.rotation
     this.view.scale = scale
-    this.view.cx = pinch.wx - (msx - this.W / 2) / scale
-    this.view.cy = pinch.wy + (msy - this.H / 2) / scale
+    this.view.rotation = rotation
+    this._recenterOnAnchor(pinch.wx, pinch.wy, msx, msy, scale, rotation)
     this._clampView()
     this.markDirty()
+    if (scale !== prevScale) {
+      this.onUserZoom({
+        scale: this.view.scale,
+        prevScale,
+        minScale,
+        maxScale,
+        direction: scale > prevScale ? 1 : -1
+      })
+    }
   }
 
   _onGesture(e) {
@@ -1016,14 +1082,23 @@ export class ElectionMap {
     const factor = clamp(Math.exp(-dy * 0.0018), 0.2, 5)
     const minScale = this.minScale || 1e-9
     const maxScale = this.maxScale || 1e9
+    const prevScale = this.view.scale
     const scale = clamp(this.view.scale * factor, minScale, maxScale)
     if (scale === this.view.scale) return
+    const rotation = this.view.rotation || 0
     this.view.scale = scale
+    this.view.rotation = rotation
     // Keep the world point under the cursor fixed while zooming.
-    this.view.cx = wx - (sx - this.W / 2) / scale
-    this.view.cy = wy + (sy - this.H / 2) / scale
+    this._recenterOnAnchor(wx, wy, sx, sy, scale, rotation)
     this._clampView()
     this.markDirty()
+    this.onUserZoom({
+      scale: this.view.scale,
+      prevScale,
+      minScale,
+      maxScale,
+      direction: scale > prevScale ? 1 : -1
+    })
   }
 
   // ----------------------------------------------------------------- frame
@@ -1094,9 +1169,12 @@ export class ElectionMap {
     gl.useProgram(this.program)
 
     const u = this.uniforms
+    const rot = this.view.rotation || 0
     gl.uniform1f(u.scale, this.view.scale)
     gl.uniform2f(u.center, this.view.cx, this.view.cy)
     gl.uniform2f(u.res, W, H)
+    gl.uniform1f(u.rotCos, Math.cos(rot))
+    gl.uniform1f(u.rotSin, Math.sin(rot))
     gl.uniform1f(u.pitch, HATCH_PITCH_CSS * this.dpr)
 
     // 1. Land fill pass: colour from vertices (#e8e4d8) and stencil = 1

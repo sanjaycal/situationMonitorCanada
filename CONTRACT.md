@@ -2460,3 +2460,63 @@ both so every released boundary level is viewable:
   runs with 4 GiB memory (2 CPU, CPU always allocated, min-instances 0,
   max-instances 1, CPU boost); the server still answers immediately and all
   sources become ready ~17 s after a cold start. README documents `--memory 4Gi`.
+
+## Addendum 29: two-finger touch rotation + deepest census level at max zoom
+
+User: "ok, can we add the 2 finger touch rotate to mobile, as well as go to the
+deepest layer for census subdivisions when you zoom in all the way?"
+
+### Two-finger map rotation (touch)
+
+- The WebGL map gains a view rotation (radians, default 0 = north up), part of
+  `view.rotation`; all projections (main WebGL shader, offscreen land mask for
+  outline clipping, 2D overlay canvases: road labels, stations, transit routes/
+  stops/vehicles/alerts, riding/poll/alert/transit/census outlines, selected
+  route highlight), screen↔world picking/hover conversion, and drag panning
+  use the same rotation. Rotating is lossless at every zoom incl. deep zoom;
+  map data/selection/tooltip pick coordinates stay correct.
+- Two-finger touch gesture on the map canvas rotates around the gesture
+  midpoint while continuing to pinch-zoom and two-finger pan: baseline stores
+  start distance/scale, anchor world point under the start midpoint, and
+  cumulative finger angle. Single-finger drag pans along the rotated axes;
+  wheel zoom anchors the world point under the cursor with rotation preserved.
+  Pointer lift/re-baseline (2→1→2 fingers) continues without jumps; multi-touch
+  gestures suppress click/hover. Mouse/desktop wheel/drag behavior unchanged.
+- Fits preserve the current rotation (fitting the rotated bbox), except
+  `reset view` clears rotation to north-up along with selection/extent; a small
+  square Share Tech Mono compass button appears in the map's uncovered area
+  whenever rotation is not north-up (arrow points to north / rotates with the
+  map) and clicking it resets rotation to 0 without changing centre/scale/
+  selection. While rotated, viewport culling/fetch bounds for city water,
+  transit cities and census tiles use the rotated view AABB; cache keys
+  include rotation so overlays and loading update on rotation alone. URL
+  state/pick API are unchanged (no rotation query param).
+- Vehicle headings in the transit overlay rotate with the map (and use the
+  correct map-bearing-to-canvas orientation).
+
+### Auto deepest census level at maximum zoom
+
+- When the census layer is enabled and a user zoom gesture (wheel or touch
+  pinch) zooms in to the deepest zoom level (scale within ~0.5% of `maxScale`),
+  automatically switch the active census level to the deepest available level
+  from the manifest (Dissemination blocks / `db` in the current 10-level set).
+  This covers any current level (Census subdivisions etc.); already-deepest is
+  a no-op. Trigger once per zoom-in crossing (re-armed only after zooming back
+  out below the threshold), so panning/rotating at max zoom or manually
+  choosing another level chip at max zoom is respected; programmatic fits
+  (search/selection/deep links/boot) do not trigger it. Switching uses the
+  normal level switch path (clears old selection/hover, updates
+  `census_level=db` in the URL, loads DB tile manifest/visible tiles at the
+  deep view); no notice/error banner. Reset view re-arms the trigger.
+- Verify with headless Chrome (touch emulation + desktop): two-finger twist
+  rotates map/labels/overlays, pinch+pan+rotate simultaneously, single-finger
+  drag and pinch still work, compass reset restores north, hover/click/pick
+  and selected outlines align after rotation at country/city/deep zoom,
+  rotation survives fitting/selection/census level switches and clears on
+  reset view, no console errors/requests at boot changes; auto deepest census
+  triggers at max wheel/pinch zoom, updates chip/URL/tile rendering,
+  re-arms only after zooming out, respects manual chip choice at max zoom and
+  does not trigger on programmatic fits/with census off; phone drawer/touch and
+  existing regression suites pass; rebuild dist + compress assets, docs updated,
+  commit/push, CI image, data archive unchanged, Cloud Run redeployed and
+  verified.
