@@ -48,7 +48,12 @@ pub struct Store {
     pub exists_known: Map<str, bool>
     pub missing_until: Map<str, u64>
     pub tile_ext: Map<str, str>
-    pub catalog_exts_loaded: bool
+    pub layer_ext: Map<str, str>
+    pub layer_kind: Map<str, u64>
+    pub layer_levels: Map<str, u64>
+    pub catalog_meta_loaded: bool
+    pub catalog_available: bool
+    pub catalog_meta_retry_ns: u64
 }
 
 pub enum ObjResult {
@@ -126,7 +131,12 @@ pub fn store_from_env() -> Store needs { std.sys.Env } {
         exists_known: Map.new(),
         missing_until: Map.new(),
         tile_ext: Map.new(),
-        catalog_exts_loaded: false,
+        layer_ext: Map.new(),
+        layer_kind: Map.new(),
+        layer_levels: Map.new(),
+        catalog_meta_loaded: false,
+        catalog_available: false,
+        catalog_meta_retry_ns: 0,
     }
     let gcs_base_opt = store_env("SMC_GCS_BASE_URL")
     let enabled_opt = store_env("SMC_GCS_ENABLED")

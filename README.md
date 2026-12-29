@@ -86,8 +86,8 @@ only while ROADS and ROAD LABELS are both on). Pans/zooms/rotations/resizes sche
 throttled tile sync using the same rotation-aware `visibleMapBounds` culling as the
 overlays. Explicit weather/temperature refresh reloads the catalog (`?t=...`, no-store)
 and bumps cache-busting tile query versions (`?v=N`) after clearing the JS cache so
-updated live geometry is fetched. Missing/empty tiles (404) are cached as empty and do
-not retry. In the deployed reader/writer architecture the tile catalog and tiles are
+updated live geometry is fetched. Sparse/empty valid grid tiles return 200 with an empty SMCG
+header (or `{"labels":[]}` for label JSON); unknown/malformed tile requests remain 404. In the deployed reader/writer architecture the tile catalog and tiles are
 served from the GCS tile DB (`smc-db/tiles/v1/...`); locally the same API is served from
 `backend/data/tiled/tiles/v1/`.
 
@@ -489,7 +489,7 @@ Elections are addressed by year id `<eid>` = `2025` or `2021`.
 | --- | --- |
 | `GET /api/status` | server time + data-source registry: each source has `id,name,provider,url,ready,updated,detail` plus `kind` (`election`/`weather`/`basemap`), `map` (selectable as a map layer), `label` and `eid` — drives the right-panel MAP selector, the credits page rows and the active-map URL state |
 | `GET /api/tiles/catalog` | tiled data-plane catalog: `version`, `generated_at`, `map_extent`, level grids (`country` tile `0_0`, `region` 4×4 grid, `city` origin/tile_m/coverage boxes) and `layers` metadata (`label`, `kind`/`ext`, available `levels`, `url` template) for base/elections/weather/temperature/census layers; stored in GCS `smc-db/tiles/v1/catalog.json` in the deployed reader |
-| `GET /api/tiles/<layer>/<level>/<tileId>` | one SMCG buffer tile (`.bin`, precompressed `.br`/`.gz` siblings) or JSON road-label tile (`.json`), e.g. `base/land-fill/city/c119_12`, `base/road-labels/country/0_0`, `elections/2025/ridings-fill/region/r2_1`, `census/2026/cd/borders/country/0_0`; cacheable, 404 for missing/empty tiles |
+| `GET /api/tiles/<layer>/<level>/<tileId>` | one SMCG buffer tile (`.bin`, precompressed `.br`/`.gz` siblings) or JSON road-label tile (`.json`), e.g. `base/land-fill/city/c119_12`, `base/road-labels/country/0_0`, `elections/2025/ridings-fill/region/r2_1`, `census/2026/cd/borders/country/0_0`; cacheable; valid grid tiles with no features return 200 with an empty SMCG header or `{"labels":[]}` JSON (unknown/malformed tile paths remain 404) |
 | `GET /api/elections/<eid>/meta` | election metadata, parties/seats/vote, ridings summaries, extent |
 | `GET /api/elections/<eid>/ridings/<ed>` | riding detail: candidates, stats, rings, poll link |
 | `GET /api/elections/<eid>/geometry/ridings/fill` / `borders` | legacy whole-country SMCG buffers (kind 1 / 2) kept for compatibility; the frontend streams `elections/<eid>/ridings-fill` / `ridings-borders` tiles instead |

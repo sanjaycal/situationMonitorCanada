@@ -246,41 +246,145 @@ fn db_tile_ext_for(srv: Server, layer: str, level: str) -> Option<str> {
     srv.store.tile_ext.get_cloned(k)
 }
 
-fn db_load_catalog_exts(mut store: Store) needs { std.sys.Fs, std.sys.Clock, std.sys.Env, http.Client } {
-    if store.catalog_exts_loaded {
-        return
+fn db_level_bit(level: str) -> u64 {
+    if level == "country" {
+        1
+    } else if level == "region" {
+        2
+    } else if level == "city" {
+        4
+    } else {
+        0
     }
-    store.catalog_exts_loaded = true
-    match store_get_raw(mut store, "tiles/v1/catalog.json", DB_SMALL_TIMEOUT_MS) {
-        .Found { data, .. } => {
-            let parsed: Option<bool> = try {
-                let root = std.json.Cursor.new(data)
-                let layers_it = root.field("layers")?
-                loop {
-                    let nf = layers_it.next_field()?
-                    if nf is .Some(f) {
-                        let layer = f.key_str()?
-                        let lv = f.value
-                        if lv.opt_str("ext")? is .Some(ext) {
-                            let e = ext.trim()
-                            if e == "json" || e == "bin" {
-                                store.tile_ext.insert("${layer}/country", e.clone())
-                                store.tile_ext.insert("${layer}/region", e.clone())
-                                store.tile_ext.insert("${layer}/city", e.clone())
+}
+
+fn db_parse_catalog_meta(mut store: Store, data: [u8]) -> bool {
+    let parsed: Option<bool> = try {
+        let root = std.json.Cursor.new(data)
+        let layers_it = root.field("layers")?
+        loop {
+            let nf = layers_it.next_field()?
+            if nf is .Some(f) {
+                let layer = f.key_str()?.clone()
+                let lv = f.value
+                let ext_opt = lv.opt_str("ext")?
+                let enc_opt = lv.opt_str("encoding")?
+                let ext_raw = if ext_opt is .Some(v) {
+                    v.trim().clone()
+                } else if enc_opt is .Some(v) {
+                    v.trim().clone()
+                } else {
+                    "".clone()
+                }
+                let ext = ext_raw
+                if ext == "bin" || ext == "json" {
+                    let mask: u64 = 7
+                    if lv.get_field("levels")? is .Some(lc) {
+                        let m: u64 = 0
+                        let lit = lc
+                        loop {
+                            let nx = lit.next_elem()?
+                            if nx is .Some(v) {
+                                let s = v.as_str()?
+                                if s == "country" {
+                                    m |= 1
+                                } else if s == "region" {
+                                    m |= 2
+                                } else if s == "city" {
+                                    m |= 4
+                                }
+                            } else {
+                                break
                             }
                         }
-                    } else {
-                        break
+                        mask = m
+                    }
+                    store.layer_ext.insert(layer.clone(), ext.clone())
+                    store.layer_levels.insert(layer.clone(), mask)
+                    if ext == "bin" {
+                        let kind_opt = lv.opt_u64("kind")?
+                        if kind_opt is .Some(k) && k >= 1 && k <= 255 {
+                            store.layer_kind.insert(layer.clone(), k)
+                        }
                     }
                 }
-                .Some(true)
-            } catch {
-                std.json.Bad { .. } => .None
+            } else {
+                break
             }
-            let _ = parsed
-        },
-        _ => (),
+        }
+        .Some(true)
+    } catch {
+        std.json.Bad { .. } => .None
     }
+    if parsed is .Some(true) {
+        store.catalog_available = true
+        store.catalog_meta_loaded = true
+        store.catalog_meta_retry_ns = 0
+        true
+    } else {
+        false
+    }
+}
+
+fn db_load_catalog_meta(mut store: Store) needs { std.sys.Fs, std.sys.Clock, std.sys.Env, http.Client } {
+    if store.catalog_meta_loaded {
+        return
+    }
+    let now = std.sys.Clock.now()
+    if store.catalog_meta_retry_ns > now {
+        return
+    }
+    let data_opt: Option<Vec<u8>> = .None
+    if store_is_legacy(store) {
+        let p1 = "data/tiled/tiles/v1/catalog.json"
+        let p2 = "data/tiled/v1/catalog.json"
+        let b1 = read_file_opt(p1)
+        if b1 is .Some(b) {
+            data_opt = .Some(b)
+        } else {
+            data_opt = read_file_opt(p2)
+        }
+    } else {
+        match store_get_raw(mut store, "tiles/v1/catalog.json", DB_SMALL_TIMEOUT_MS) {
+            .Found { data, .. } => {
+                data_opt = .Some(data)
+            },
+            _ => (),
+        }
+    }
+    if data_opt is .Some(bytes) {
+        if db_parse_catalog_meta(mut store, bytes) {
+            return
+        }
+    }
+    store.catalog_meta_retry_ns = now + 5_000_000_000
+}
+
+fn db_smcg_empty_bytes(kind: u8) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(16)
+    b.push_bytes(b"SMCG")
+    b.push_byte(1)
+    b.push_byte(kind)
+    b.push_u16_le(0)
+    b.push_u32_le(0)
+    b.push_u32_le(0)
+    std.bytes.Bytes.into_vec(move b)
+}
+
+fn db_empty_tile_response(ext: str, kind: u8) -> Response needs { std.sys.Clock } {
+    let t0 = std.sys.Clock.now()
+    let body = if ext == "json" {
+        std.bytes.of_str("{\"labels\":[]}")
+    } else {
+        db_smcg_empty_bytes(kind)
+    }
+    let ct = if ext == "json" {
+        "application/json; charset=utf-8"
+    } else {
+        "application/octet-stream"
+    }
+    let r = Response.bytes(200, ct, body, true).with_cache(CACHE_API_DATA).with_vary()
+    db_with_timing(r, t0, "db")
 }
 
 pub fn handle_tile(
@@ -293,8 +397,41 @@ pub fn handle_tile(
 ) -> Response needs { std.sys.Fs, std.sys.Clock, std.sys.Env, http.Client } {
     let accept_gz = accepts_gzip(accept)
     let rel_base = "${layer}/${level}/${tile}"
+    db_load_catalog_meta(mut srv.store)
+    let catalog_known = srv.store.catalog_available
     if store_is_legacy(srv.store) {
         let roots: [str; 2] = ["data/tiled/tiles/v1", "data/tiled/v1"]
+        if catalog_known {
+            let ext_opt = srv.store.layer_ext.get_cloned(layer.clone())
+            let mask_opt = srv.store.layer_levels.get_cloned(layer.clone())
+            let bit = db_level_bit(level)
+            if ext_opt is .None || mask_opt is .None || bit == 0 || ((mask_opt ?? 0) & bit) == 0 {
+                return json_error(404, "tile not found")
+            }
+            let ext = ext_opt ?? "bin"
+            let is_json = ext == "json"
+            let ct = if is_json {
+                "application/json; charset=utf-8"
+            } else {
+                "application/octet-stream"
+            }
+            for ri in 0..roots.len() {
+                let path = "${roots[ri]}/${rel_base}.${ext}"
+                if db_path_exists(path) {
+                    if tile_legacy_serve(path, ct, want) is .Some(r) {
+                        return r
+                    }
+                }
+            }
+            if is_json {
+                return db_empty_tile_response("json", 0)
+            }
+            let kind_opt = srv.store.layer_kind.get_cloned(layer.clone())
+            if kind_opt is .Some(k) && k >= 1 && k <= 255 {
+                return db_empty_tile_response("bin", k.to_u8())
+            }
+            return json_error(404, "tile not found")
+        }
         for ri in 0..roots.len() {
             let base = "${roots[ri]}/${rel_base}"
             let bin_path = "${base}.bin"
@@ -315,7 +452,37 @@ pub fn handle_tile(
         return json_error(404, "tile not found")
     }
     let db_base = "tiles/v1/${rel_base}"
-    db_load_catalog_exts(mut srv.store)
+    if catalog_known {
+        let ext_opt = srv.store.layer_ext.get_cloned(layer.clone())
+        let mask_opt = srv.store.layer_levels.get_cloned(layer.clone())
+        let bit = db_level_bit(level)
+        if ext_opt is .None || mask_opt is .None || bit == 0 || ((mask_opt ?? 0) & bit) == 0 {
+            return json_error(404, "tile not found")
+        }
+        let ext = ext_opt ?? "bin"
+        let is_json = ext == "json"
+        let key = "${db_base}.${ext}"
+        let ct = if is_json {
+            "application/json; charset=utf-8"
+        } else {
+            "application/octet-stream"
+        }
+        match db_fetch_file_inner(mut srv.store, key, ct, true, want, accept_gz, CACHE_TILE_DB, DB_TILE_TIMEOUT_MS) {
+            .Ok { resp } => return resp,
+            .Error => return json_error(503, "object store unavailable"),
+            .Missing => {
+                if is_json {
+                    return db_empty_tile_response("json", 0)
+                }
+                let kind_opt = srv.store.layer_kind.get_cloned(layer.clone())
+                if kind_opt is .Some(k) && k >= 1 && k <= 255 {
+                    return db_empty_tile_response("bin", k.to_u8())
+                }
+                return json_error(404, "tile not found")
+            },
+        }
+    }
+    // Catalog unavailable: preserve previous probe/fallback behavior.
     let known = db_tile_ext_for(srv, layer, level)
     if known is .Some(ext) {
         let is_json = ext == "json"

@@ -78,7 +78,7 @@ fn db_test_make_fixture(root: str) needs { std.sys.Fs } fails { std.sys.IoError 
     std.sys.Fs.make_dir_all("${root}/data/derived/live/temperature/ready/g9")?
     std.sys.Fs.make_dir_all("${root}/data/derived/live/transit/ready/toronto/g3")?
 
-    let catalog = "{\"version\":1,\"generated_at\":\"t\",\"map_extent\":[0,0,1,1],\"levels\":{},\"layers\":{\"base/land-fill\":{\"ext\":\"bin\",\"levels\":[\"country\",\"region\",\"city\"]},\"base/road-labels\":{\"ext\":\"json\",\"levels\":[\"country\"]},\"elections/2025/ridings-fill\":{\"ext\":\"bin\",\"levels\":[\"country\",\"region\"]}}}"
+    let catalog = "{\"version\":1,\"generated_at\":\"t\",\"map_extent\":[0,0,1,1],\"levels\":{},\"layers\":{\"base/land-fill\":{\"kind\":7,\"ext\":\"bin\",\"levels\":[\"country\",\"region\",\"city\"]},\"base/road-labels\":{\"ext\":\"json\",\"levels\":[\"country\",\"region\",\"city\"]},\"elections/2025/ridings-fill\":{\"kind\":1,\"ext\":\"bin\",\"levels\":[\"country\",\"region\"]},\"base/only-country\":{\"kind\":7,\"ext\":\"bin\",\"levels\":[\"country\"]},\"base/no-kind\":{\"ext\":\"bin\",\"levels\":[\"country\"]}}}"
     db_test_write_str("${root}/tiles/v1/catalog.json", catalog)?
     db_test_write("${root}/tiles/v1/catalog.json.br", std.bytes.of_str("CATBR"))?
     db_test_write("${root}/tiles/v1/catalog.json.gz", std.compress.gzip.compress(std.bytes.of_str(catalog)))?
@@ -170,12 +170,43 @@ test "LOCALDB: tiles/catalog/legacy/live endpoints from SMC_DB_DIR" {
             let tslash = srv.handle("GET", "/api/tiles/elections/2025/ridings-fill/region/r0_0", "")
             assert tslash.status == 200 && tslash.cache_control == "public, max-age=300"
             assert (parse_smcg_header(tslash.body) ?? SmcgHeader { version: 0, kind: 0, count: 0 }).kind == 1
-            let tmiss = srv.handle("GET", "/api/tiles/elections/2025/ridings-fill/region/r3_3", "")
-            assert tmiss.status == 404
-            assert (std.json.Cursor.new(tmiss.body)).opt_str("error")? == .Some("tile not found")
+            // Sparse/empty valid tiles -> 200 empty valid payloads, not 404.
+            let tmiss = srv.handle("GET", "/api/tiles/elections/2025/ridings-fill/region/r3_3", "br, gzip")
+            assert tmiss.status == 200
+            assert tmiss.content_encoding == "" && tmiss.vary
+            assert tmiss.content_type == "application/octet-stream"
+            assert tmiss.cache_control == CACHE_API_DATA
+            assert tmiss.server_timing.contains("gen;dur=") && tmiss.server_timing.contains("db;dur=")
+            assert tmiss.body.len() == 16
+            let th = parse_smcg_header(tmiss.body) ?? SmcgHeader { version: 0, kind: 0, count: 0 }
+            assert th.version == 1 && th.kind == 1 && th.count == 0
+            assert read_u16_le(tmiss.body, 6) == 0 && read_u32_le(tmiss.body, 12) == 0
+            // Missing .bin layer uses catalog kind (land-fill kind 7).
+            let empty_bin = srv.handle("GET", "/api/tiles/base/land-fill/region/r2_2", "")
+            assert empty_bin.status == 200 && empty_bin.content_encoding == ""
+            assert empty_bin.content_type == "application/octet-stream"
+            assert empty_bin.cache_control == CACHE_API_DATA
+            let eh = parse_smcg_header(empty_bin.body) ?? SmcgHeader { version: 0, kind: 0, count: 0 }
+            assert eh.version == 1 && eh.kind == 7 && eh.count == 0
+            assert empty_bin.body.len() == 16
+            // Missing .json layer returns empty labels document.
+            let empty_json = srv.handle("GET", "/api/tiles/base/road-labels/region/r3_3", "br, gzip")
+            assert empty_json.status == 200 && empty_json.content_encoding == ""
+            assert empty_json.content_type == "application/json; charset=utf-8"
+            assert empty_json.cache_control == CACHE_API_DATA
+            assert (std.bytes.to_str(empty_json.body) ?? "") == "{\"labels\":[]}"
+            // Valid city tile format for known layer missing too.
+            let empty_city = srv.handle("GET", "/api/tiles/base/land-fill/city/c0_0", "")
+            assert empty_city.status == 200
+            let ch = parse_smcg_header(empty_city.body) ?? SmcgHeader { version: 0, kind: 0, count: 0 }
+            assert ch.version == 1 && ch.kind == 7 && ch.count == 0
+            // Unknown layer / unsupported level for a known layer / unknown kind still 404.
+            assert (srv.handle("GET", "/api/tiles/base/nope/country/0_0", "")).status == 404
+            assert (srv.handle("GET", "/api/tiles/base/only-country/region/r0_0", "")).status == 404
+            assert (srv.handle("GET", "/api/tiles/base/no-kind/country/0_0", "")).status == 404
+            // Invalid grid ids / traversal / case still 404.
             assert (srv.handle("GET", "/api/tiles/base/land-fill/region/r4_0", "")).status == 404
             assert (srv.handle("GET", "/api/tiles/base/land-fill/country/1_0", "")).status == 404
-            assert (srv.handle("GET", "/api/tiles/base/land-fill/city/c0_0", "")).status == 404
             assert (srv.handle("GET", "/api/tiles/base/land-fill/planet/0_0", "")).status == 404
             assert (srv.handle("GET", "/api/tiles/../x/country/0_0", "")).status == 404
             // legacy election artifacts + gzip sibling
@@ -287,9 +318,10 @@ test "GCS: object fetch sibling negotiation, redirects, caching, errors via mock
             http.ClientStubCtrl.set_default_reply(.Some(http.StubReply.Ok { status: 404 }))
             // HEAD used by /api/status probe.
             http.ClientStubCtrl.on(http.Method.Head, http.StubMatch.Exact { path: "/smc-db/tiles/v1/catalog.json" }, 200, "")
-            // Catalog siblings.
-            let catalog = "{\"version\":1,\"layers\":{\"base/land-fill\":{\"ext\":\"bin\"}}}"
+            // Catalog siblings + raw catalog (used for layer ext/kind/levels).
+            let catalog = "{\"version\":1,\"layers\":{\"base/land-fill\":{\"kind\":7,\"ext\":\"bin\",\"levels\":[\"country\",\"region\",\"city\"]},\"base/road-labels\":{\"ext\":\"json\",\"levels\":[\"country\",\"region\",\"city\"]}}}"
             let cat_gz = std.compress.gzip.compress(std.bytes.of_str(catalog))
+            http.ClientStubCtrl.on_get("/smc-db/tiles/v1/catalog.json", 200, catalog)
             http.ClientStubCtrl.on_bytes(
                 http.Method.Get,
                 http.StubMatch.Exact { path: "/smc-db/tiles/v1/catalog.json.br" },
@@ -373,11 +405,23 @@ test "GCS: object fetch sibling negotiation, redirects, caching, errors via mock
             let err = srv.handle("GET", "/api/elections/2021/meta", "")
             assert err.status == 503
             assert (std.json.Cursor.new(err.body)).opt_str("error")? == .Some("object store unavailable")
-            // Missing tile -> 404 JSON.
+            // Cached object still 200; missing valid grid tile -> 200 empty payload;
+            // unknown layer -> 404 JSON.
             let missing = srv.handle("GET", "/api/tiles/base/land-fill/country/0_0", "")
             assert missing.status == 200 // cached from earlier
             let missing_tile = srv.handle("GET", "/api/tiles/base/land-fill/region/r3_3", "")
-            assert missing_tile.status == 404
+            assert missing_tile.status == 200
+            let mh = parse_smcg_header(missing_tile.body) ?? SmcgHeader { version: 0, kind: 0, count: 0 }
+            assert mh.version == 1 && mh.kind == 7 && mh.count == 0
+            let missing_json = srv.handle("GET", "/api/tiles/base/road-labels/region/r3_3", "")
+            assert missing_json.status == 200
+            assert missing_json.content_type == "application/json; charset=utf-8"
+            assert missing_json.content_encoding == ""
+            assert missing_json.cache_control == CACHE_API_DATA
+            assert missing_json.server_timing.contains("gen;dur=") && missing_json.server_timing.contains("db;dur=")
+            assert (std.bytes.to_str(missing_json.body) ?? "") == "{\"labels\":[]}"
+            assert (srv.handle("GET", "/api/tiles/base/nope/country/0_0", "")).status == 404
+            assert (srv.handle("GET", "/api/tiles/base/land-fill/planet/0_0", "")).status == 404
             // Status probe: catalog exists -> derived sources ready; weather pointers 404 -> false.
             let st = srv.handle("GET", "/api/status", "")
             assert st.status == 200
